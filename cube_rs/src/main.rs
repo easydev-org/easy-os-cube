@@ -1,0 +1,160 @@
+//! cube_rs — easy-cube control plane server (ring 3).
+//!
+//! First interface: the `runtime` session. A caller asks cube_rs to run a
+//! command inside an already-provisioned OCI rootfs image:
+//!
+//!   * the image lives in a SharedRegion capability named `cube-image`
+//!     (CUBEIMG1, produced by tools/oci_import.py);
+//!   * the runtime spawns an easyos fs server (`imagefs_rs`, embedded) that
+//!     serves that image over FsSession;
+//!   * the runtime spawns `linuxserver` (embedded) in its own task with a
+//!     startup page carrying the command argv/env and a fs-open cap;
+//!   * it waits for the container task and reports the exit code in the reply.
+//!
+//! Session protocol (per-client session on the `cube-ctl` OPEN endpoint):
+//!   request words: [op, argc, len0..] — see RUN below; argv is sent in a
+//!   SharedBuffer cap: [u32 argc][u32 len_i][bytes_i]...
+//!   SOP_RUN (0x101): spawn the container, wait, reply exit code (low 32 bits)
+//!                    or u64::MAX on spawn failure.
+//!   SOP_VER (0x102): protocol version.
+//!
+//! The control plane holds no data itself: rootfs data stays in imagefs_rs and
+//! process state in linuxserver. cube_rs only orchestrates capabilities.
+#![no_std]
+#![no_main]
+#![allow(unsafe_code)]
+
+extern crate alloc;
+use easyrt as e;
+use alloc::vec::Vec;
+
+// Bump allocator for alloc::vec in no_std.
+struct Bump;
+static mut HEAP: [u8; 16 << 20] = [0; 16 << 20];
+static NEXT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+unsafe impl core::alloc::GlobalAlloc for Bump {
+    unsafe fn alloc(&self, layout: core::alloc::Layout) -> *mut u8 {
+        let base = core::ptr::addr_of_mut!(HEAP) as *mut u8;
+        let cur = NEXT.load(core::sync::atomic::Ordering::Relaxed);
+        let aligned = (cur + layout.align() - 1) & !(layout.align() - 1);
+        let end = aligned + layout.size();
+        if end > (16 << 20) { return core::ptr::null_mut(); }
+        NEXT.store(end, core::sync::atomic::Ordering::Relaxed);
+        base.add(aligned)
+    }
+    unsafe fn dealloc(&self, _p: *mut u8, _l: core::alloc::Layout) {}
+}
+#[global_allocator]
+static ALLOC: Bump = Bump;
+
+include!(concat!(env!("OUT_DIR"), "/cube_embed.rs"));
+
+const UP: u64 = 0xC0_C0_01;
+const BAD: u64 = 0xC0_C0_FF;
+const SOP_RUN: u32 = 0x101;
+const SOP_VER: u32 = 0x102;
+
+static mut IMG_REGION: usize = usize::MAX;
+static mut FS_OPEN_EP: usize = usize::MAX;
+
+/// Spawn one container task (imagefs_rs + linuxserver) running argv.
+/// Returns the exit code, or u64::MAX if the container could not start.
+fn run_container(argv: &[Vec<u8>]) -> u64 {
+    // Per-run fs OPEN endpoint (a fresh endpoint per container keeps sessions
+    // isolated when several containers share the control server).
+    let fs_open = match e::create_endpoint(e::CAP_SEND | e::CAP_RECV | e::CAP_GRANT) {
+        Some(s) => s, None => return u64::MAX,
+    };
+    // Image shared with imagefs_rs.
+    let rgn = unsafe { IMG_REGION };
+    if rgn == usize::MAX { return u64::MAX; }
+    // Spawn the fs server.
+    let fpid = match e::spawn_suspended(IMAGEFS_ELF) { Some(p) => p, None => return u64::MAX };
+    let _ = e::cap_copy_named(rgn, fpid as usize, e::CAP_READ | e::CAP_WRITE, b"cube-image");
+    let _ = e::cap_copy_named(fs_open, fpid as usize, e::CAP_SEND | e::CAP_RECV | e::CAP_GRANT, b"fs-open");
+    if let Some(sp) = e::build_startup_page(&[b"imagefs"], &[], &[]) {
+        let _ = e::map_into(fpid as usize, sp, e::STARTUP_VA);
+    }
+    if !e::start_task(fpid) { return u64::MAX; }
+    // Spawn the Linux ABI server with the command in its startup page argv.
+    let lpid = match e::spawn_suspended(LINUXSERVER_ELF) { Some(p) => p, None => return u64::MAX };
+    let _ = e::cap_copy_named(fs_open, lpid as usize, e::CAP_SEND, b"fs-open-send");
+    let args: alloc::vec::Vec<&[u8]> = argv.iter().map(|v| v.as_slice()).collect();
+    if let Some(sp) = e::build_startup_page(&args, &[], &[]) {
+        let _ = e::map_into(lpid as usize, sp, e::STARTUP_VA);
+    }
+    if !e::start_task(lpid) { return u64::MAX; }
+    let code = e::wait(lpid);
+    // Tear the container down (fs server is a child, kill it too).
+    let _ = e::task_kill(fpid);
+    if code < 0 { u64::MAX } else { code as u64 }
+}
+
+fn parse_argv(buf: &[u8]) -> Option<alloc::vec::Vec<alloc::vec::Vec<u8>>> {
+    // Layout: [u32 argc] then per arg [u32 len][bytes].
+    if buf.len() < 4 { return None; }
+    let argc = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+    if argc == 0 || argc > 256 { return None; }
+    let mut out = alloc::vec::Vec::new();
+    let mut p = 4usize;
+    for _ in 0..argc {
+        if p + 4 > buf.len() { return None; }
+        let l = u32::from_le_bytes([buf[p], buf[p + 1], buf[p + 2], buf[p + 3]]) as usize;
+        p += 4;
+        if p + l > buf.len() { return None; }
+        out.push(buf[p..p + l].to_vec());
+        p += l;
+    }
+    Some(out)
+}
+
+struct CubeServer;
+
+impl e::Server for CubeServer {
+    fn handle(&mut self, req: e::Request) -> e::Action {
+        let r: Result<u64, u32> = match req.op {
+            SVC if SVC == SOP_VER => Ok(1),
+            SVC if SVC == SOP_RUN => match req.data {
+                Some(b) => match parse_argv(b.as_slice()) {
+                    Some(argv) => {
+                        let code = run_container(&argv);
+                        if code == u64::MAX { Err(5) } else { Ok(code) }
+                    }
+                    None => Err(22),
+                },
+                None => Err(22),
+            },
+            _ => Err(38),
+        };
+        let rep = match r { Ok(v) => e::Reply::ok(v), Err(er) => e::Reply::err(er) };
+        e::Action::Reply(rep.word())
+    }
+}
+
+fn main() -> ! {
+    e::log(UP);
+    // Image shared region handed to the runtime (by init / the zone manager).
+    let reg = e::cap_slot_named(e::CAP_REGION, b"cube-image")
+        .or_else(|| e::cap_slot_named(e::CAP_SHAREDPAGE, b"cube-image"));
+    match reg {
+        Some(s) => unsafe { IMG_REGION = s },
+        None => { e::log(BAD | (1 << 16)); e::exit(1) }
+    }
+    // Control session OPEN endpoint: `cube-ctl` (server side, RECV).
+    let ctl = match e::endpoint_named(b"cube-ctl") {
+        Some(ep) => ep,
+        None => {
+            // Standalone boot: mint our own endpoint so a caller can be granted it.
+            match e::create_endpoint(e::CAP_SEND | e::CAP_RECV | e::CAP_GRANT) {
+                Some(slot) => {
+                    let _ = e::cap_copy_named(slot, e::self_tid() as usize, e::CAP_SEND | e::CAP_RECV | e::CAP_GRANT, b"cube-ctl");
+                    e::cap_objid(slot).unwrap_or(0)
+                }
+                None => { e::log(BAD | (2 << 16)); e::exit(1) }
+            }
+        }
+    };
+    e::serve_server_session(ctl, CubeServer)
+}
+
+e::easy_entry!(main);

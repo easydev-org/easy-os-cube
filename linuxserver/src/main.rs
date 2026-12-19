@@ -1307,6 +1307,8 @@ fn elf_interp(d: &[u8]) -> Vec<u8> {
 /// glibc's dynamic loader disable AVX/AVX2 ifuncs before they are used.
 static mut STARTUP_ENV: Option<Vec<Vec<u8>>> = None;
 
+static mut NO_FASTLIB: bool = false;
+
 fn default_env(elf: &[u8]) -> Vec<Vec<u8>> {
     let mut env: Vec<Vec<u8>> = Vec::new();
     // Container/zone environment delivered through the startup page. Skip keys
@@ -1322,7 +1324,7 @@ fn default_env(elf: &[u8]) -> Vec<Vec<u8>> {
     // base-linux that page is not mapped (the guest monitor has its own info
     // path), so only preload it on easyos.
     #[cfg(not(target_os = "linux"))]
-    if !FASTLIB_ELF.is_empty() {
+    if !FASTLIB_ELF.is_empty() && !unsafe { NO_FASTLIB } {
         env.push(b"LD_PRELOAD=/lib/x86_64-linux-gnu/libeasyfast.so".to_vec());
     }
     env.push(b"GLIBC_TUNABLES=glibc.cpu.hwcaps=-AVX2,-AVX".to_vec());
@@ -1794,12 +1796,19 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                 p.fds.insert(fd, f); ret = fd as i64;
             } else { ret = -9; }
         }
-        33 => { // dup2
+        33 => { // dup2 / dup3
             let old = a[0] as i32; let new = a[1] as i32;
-            if old == new { ret = new as i64; }
+            if new < 0 { ret = -9; }
+            else if old == new { ret = if old <= 2 || p.fds.contains_key(&old) { new as i64 } else { -9 }; }
             else if let Some(f) = p.fds.get(&old).copied() {
                 p.fds.insert(new, f); ret = new as i64;
-            } else if old <= 2 { ret = new as i64; } else { ret = -9; }
+            } else if old <= 2 {
+                // Restore a console fd over a previously redirected target (e.g.
+                // the shell saving stdout in `echo x > file` and putting it back):
+                // console fds are "absent" from the fd map, so drop the entry.
+                p.fds.remove(&new);
+                ret = new as i64;
+            } else { ret = -9; }
         }
         39 => { ret = p.pid as i64; } // getpid
         102 => { ret = 0; } // getuid
@@ -2278,9 +2287,22 @@ fn main() -> ! {
             console(b"[lsrv] vfs: embedded lower\n");
         }
     }
-    // Embedded fast-path library is always overlaid into the upper layer.
+    // Embedded fast-path library (LD_PRELOAD): only useful for glibc guests and
+    // only where the rootfs actually has the target directory (after resolving
+    // symlinks such as /lib -> usr/lib). Foreign images (musl, static) skip it.
     if !FASTLIB_ELF.is_empty() {
-        vfs().create_upper(FASTLIB_GUEST_PATH, KIND_FILE, FASTLIB_ELF.to_vec(), 0o100755);
+        let dir = path_parent(FASTLIB_GUEST_PATH);
+        let have_dir = matches!(vfs().resolve(&dir, true), Ok((_, KIND_DIR, _, _)));
+        if have_dir {
+            let rp = norm_path(b"/", FASTLIB_GUEST_PATH);
+            let mut final_path = rp.clone();
+            if let Ok((rdir, KIND_DIR, _, _)) = vfs().resolve(&dir, true) {
+                final_path = path_join(&rdir, b"libeasyfast.so");
+            }
+            vfs().create_upper(&final_path, KIND_FILE, FASTLIB_ELF.to_vec(), 0o100755);
+        } else {
+            unsafe { NO_FASTLIB = true; }
+        }
     }
 
     // ---- initial argv/env ----
@@ -2293,14 +2315,35 @@ fn main() -> ! {
     let mut argv: Vec<Vec<u8>> = Vec::new();
     let mut ev: Vec<Vec<u8>> = Vec::new();
     let mut have_cube_cfg = false;
+    // A startup page argv with more than the generic zone stub is an explicit
+    // per-container command (cube_rs runtime `run`): it takes precedence over the
+    // image's default command stored in /etc/cube/cmd.
+    #[cfg(not(target_os = "linux"))]
+    let mut startup_argv_v: Vec<Vec<u8>> = Vec::new();
+    #[cfg(not(target_os = "linux"))]
+    {
+        for i in 0..e::startup_arg_count() {
+            let mut tmp = [0u8; 512];
+            let n = e::startup_argv(i, &mut tmp);
+            if n > 0 { startup_argv_v.push(tmp[..n].to_vec()); }
+        }
+        let zone_stub = startup_argv_v.len() == 2
+            && (startup_argv_v[0] == b"zone-svc" || startup_argv_v[0] == b"linuxserver")
+            && startup_argv_v[1] == b"linuxserver";
+        if startup_argv_v.len() == 1 && startup_argv_v[0] == b"linuxserver" { startup_argv_v.clear(); }
+        if zone_stub { startup_argv_v.clear(); }
+        if !startup_argv_v.is_empty() { argv = startup_argv_v.clone(); }
+    }
     if let Some(i) = vfs_lookup_file(b"/etc/cube/cmd") {
         let v = vfs();
         let mut cur = Vec::new();
+        let mut cfg_argv: Vec<Vec<u8>> = Vec::new();
         for &c in v.data_of(i) {
-            if c == 0 { if !cur.is_empty() { argv.push(core::mem::take(&mut cur)); } } else { cur.push(c); }
+            if c == 0 { if !cur.is_empty() { cfg_argv.push(core::mem::take(&mut cur)); } } else { cur.push(c); }
         }
-        if !cur.is_empty() { argv.push(cur); }
-        have_cube_cfg = !argv.is_empty();
+        if !cur.is_empty() { cfg_argv.push(cur); }
+        if argv.is_empty() { argv = cfg_argv.clone(); }
+        have_cube_cfg = !cfg_argv.is_empty();
     }
     if let Some(i) = vfs_lookup_file(b"/etc/cube/env") {
         let v = vfs();
@@ -2311,18 +2354,7 @@ fn main() -> ! {
         if !cur.is_empty() { ev.push(cur); }
     }
     #[cfg(not(target_os = "linux"))]
-    if !have_cube_cfg {
-        let mut sargv: Vec<Vec<u8>> = Vec::new();
-        for i in 0..e::startup_arg_count() {
-            let mut tmp = [0u8; 512];
-            let n = e::startup_argv(i, &mut tmp);
-            if n > 0 { sargv.push(tmp[..n].to_vec()); }
-        }
-        let zone_stub = sargv.len() == 2 && (sargv[0] == b"zone-svc" || sargv[0] == b"linuxserver")
-            && sargv[1] == b"linuxserver";
-        if !sargv.is_empty() && !zone_stub {
-            argv = sargv;
-        }
+    if true {
         if ev.is_empty() {
             for i in 0..e::startup_env_count() {
                 let mut tmp = [0u8; 512];
@@ -2340,13 +2372,43 @@ fn main() -> ! {
             }
         }
     }
-    let mut prog: Vec<u8> = if !argv.is_empty() { argv[0].clone() } else { INIT_PROG.to_vec() };
+    // Build-config argv override (LSRV_CMD): wins over /etc/cube/cmd and the
+    // startup page. Used for `container run <image> -- <argv>` style tests and
+    // the single-guest benchmark path.
+    if !INIT_CMD.is_empty() {
+        argv.clear();
+        for part in INIT_CMD.split(|&c| c == 0) {
+            if !part.is_empty() { argv.push(part.to_vec()); }
+        }
+    }
     if argv.is_empty() && !INIT_ARGV.is_empty() {
         for part in INIT_ARGV.split(|&c| c == 0) {
             if !part.is_empty() { argv.push(part.to_vec()); }
         }
-        // The benchmark build passes the guest ELF separately (INIT_GUEST_ELF) and
-        // INIT_ARGV[0] is only argv[0]; the image path is INIT_PROG.
+    }
+    let mut prog: Vec<u8> = if !argv.is_empty() { argv[0].clone() } else { INIT_PROG.to_vec() };
+    // The benchmark path passes the guest ELF separately (INIT_GUEST_ELF) and
+    // INIT_ARGV[0] is only argv[0]; the image path is INIT_PROG.
+    if INIT_CMD.is_empty() && !INIT_GUEST_ELF.is_empty() && !INIT_ARGV.is_empty() {
+        // Single-guest benchmark build: the ELF is INIT_GUEST_ELF and INIT_PROG
+        // names the path it should appear as.
+        prog = INIT_PROG.to_vec();
+    }
+    // OCI configs often use a bare command name (e.g. ["sh"]): resolve it with
+    // PATH from the environment (or the default) against the VFS.
+    if !prog.is_empty() && !prog.contains(&b'/') {
+        let mut path_val: Vec<u8> = Vec::new();
+        for e in ev.iter() {
+            if e.starts_with(b"PATH=") { path_val = e[5..].to_vec(); }
+        }
+        if path_val.is_empty() { path_val = b"/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".to_vec(); }
+        for dir in path_val.split(|&c| c == b':') {
+            if dir.is_empty() { continue; }
+            let cand = path_join(dir, &prog);
+            if vfs_lookup_file(&cand).is_some() { prog = cand; break; }
+        }
+    }
+    if INIT_CMD.is_empty() && INIT_ARGV.is_empty() && INIT_GUEST_ELF.is_empty() && argv.is_empty() {
         prog = INIT_PROG.to_vec();
     }
     if argv.is_empty() { argv.push(prog.clone()); }

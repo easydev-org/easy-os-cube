@@ -195,6 +195,10 @@ fn walk(root_idx: Option<usize>, path: &[u8], follow_final: bool) -> Result<Opti
     let np = norm(path).ok_or(22u32)?;
     let mut nplen = 0usize;
     while np[nplen] != 0 { nplen += 1; }
+    // The empty path is the image root.
+    if nplen == 0 || (nplen == 1 && np[0] == b'/') {
+        return match find(b"/") { Some(i) => Ok(Some(i)), None => Err(2) };
+    }
     let mut pbuf: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
     pbuf.extend_from_slice(&np[..nplen]);
     let mut d = 0u32;

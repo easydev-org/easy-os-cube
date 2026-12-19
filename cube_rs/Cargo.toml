@@ -1,0 +1,11 @@
+[package]
+name = "cube_rs"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "cube_rs"
+path = "src/main.rs"
+
+[dependencies]
+easyrt = { workspace = true }

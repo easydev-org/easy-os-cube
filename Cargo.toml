@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["imagefs_rs", "linuxserver"]
+members = ["imagefs_rs", "linuxserver", "cube_rs"]
 
 [workspace.dependencies]
 easyrt = { git = "https://github.com/easydev-org/easy-os-easyrt.git", branch = "main" }
