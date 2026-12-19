@@ -52,16 +52,24 @@ fn main() -> ! {
     let fpid = match e::spawn_suspended(IMAGEFS_ELF) { Some(p) => p, None => { e::log(0xCE06); e::exit(1) } };
     let _ = e::cap_copy_named(rgn, fpid as usize, e::CAP_READ | e::CAP_WRITE, b"cube-image");
     let _ = e::cap_copy_named(fs_open, fpid as usize, e::CAP_SEND | e::CAP_RECV | e::CAP_GRANT, b"fs-open");
+    // easyrt's startup_arg_count()/startup_env_count() read the startup page at
+    // STARTUP_VA; every spawned easyos task must have one mapped (it carries the
+    // parent's argv/env). Map an empty startup page into both children.
+    if let Some(sp) = e::build_startup_page(&[b"imagefs"], &[], &[]) { let _ = e::map_into(fpid as usize, sp, e::STARTUP_VA); }
     let _ = e::start_task(fpid);
     e::log(0xCE11);
 
     // Spawn linuxserver suspended and grant it the fs-open endpoint.
     let lpid = match e::spawn_suspended(LINUXSERVER_ELF) { Some(p) => p, None => { e::log(0xCE07); e::exit(1) } };
     let _ = e::cap_copy_named(fs_open, lpid as usize, e::CAP_SEND, b"fs-open-send");
+    if let Some(sp) = e::build_startup_page(&[b"linuxserver"], &[], &[]) { let _ = e::map_into(lpid as usize, sp, e::STARTUP_VA); }
     let _ = e::start_task(lpid);
     e::log(0xCE12);
     // Wait for linuxserver to exit (the guest program finishes).
+    #[cfg(target_os = "linux")]
     let code = e::linux::wait_child(lpid as isize);
+    #[cfg(not(target_os = "linux"))]
+    let code = e::wait(lpid);
     e::log(0xCE20 | (((code & 0xff) as u64) << 16));
     e::exit(if code == 0 { 0 } else { 1 })
 }
