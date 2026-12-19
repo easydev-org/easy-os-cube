@@ -1,0 +1,11 @@
+[package]
+name = "imagefs_rs"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "imagefs_rs"
+path = "src/main.rs"
+
+[dependencies]
+easyrt = { workspace = true }

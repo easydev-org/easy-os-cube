@@ -1,0 +1,10 @@
+[workspace]
+resolver = "2"
+members = ["imagefs_rs", "linuxserver"]
+
+[workspace.dependencies]
+easyrt = { git = "https://github.com/easydev-org/easy-os-easyrt.git", branch = "main" }
+
+[profile.release]
+panic = "abort"
+opt-level = 2
