@@ -336,7 +336,7 @@ struct Fd {
     file: usize,
     pos: usize,
     is_dir: bool,
-    is_dev: u8, // 1 null, 2 zero, 3 urandom, 4/5 pipe ends, 6 = /dev/fb0
+    is_dev: u8, // 1 null, 2 zero, 3 urandom, 4/5 pipe ends, 6 = /dev/fb0, 7 = unix socket
 }
 
 /// Where a lazy VMA's contents come from when a page is first touched.
@@ -1578,6 +1578,9 @@ fn fd_ready(p: &Proc, fd: i32, want: u32) -> u32 {
                     if ps[id].buf.len() < PIPE_CAP { rev |= EPOLLOUT; }
                 }
             }
+        } else if f.is_dev == 7 {
+            let us = unix_socks();
+            if let Some(Some(u)) = us.get(f.file) { rev = sock_ready(u, true, want); }
         } else if f.is_dev == 1 { rev = EPOLLIN | EPOLLOUT; }
         else if f.is_dev == 2 || f.is_dev == 3 { rev = EPOLLIN; }
         else { rev = EPOLLIN | EPOLLOUT; }
@@ -1644,6 +1647,95 @@ fn pipe_write(id: usize, ptr: u64, len: usize, p: &mut Proc) -> i64 {
     ps[id].buf.extend_from_slice(&tmp[..got]);
     got as i64
 }
+// ---- AF_UNIX stream sockets (X11 display socket, Wayland socket, ...) ----
+// A small in-server socket table: listening sockets bound to a path in the
+// VFS namespace (sockets live in the synthesised /tmp/.X11-unix etc. via the
+// `paths` map, independent of VFS nodes), connected socket pairs with
+// bidirectional byte rings, and pending connection queues. No kernel changes.
+const SOCK_CAP: usize = 65536;
+struct UnixSock {
+    kind: u8, // 0 = listener, 1 = connected endpoint
+    listening: bool, // listener has completed listen()
+    path: Vec<u8>,              // bound path (listener) / for getsockname
+    peer: usize,                // connected peer sock id (u64::MAX = none)
+    rx: Vec<u8>,                // bytes received (readable by this endpoint)
+    tx: Vec<u8>,                // bytes sent to the peer (peer's rx)
+    closed_peer: bool,          // peer closed -> read returns EOF when rx empty
+    backlog: Vec<usize>,        // listener: pending accepted sock ids
+    listener: usize,            // endpoint: listener sock id (u64::MAX none)
+    bound_path: Vec<u8>,        // endpoint: getsockname path
+    pending: Vec<usize>,        // listener: pending peer sock ids
+}
+static mut UNIX_SOCKS: Option<Vec<Option<UnixSock>>> = None;
+fn unix_socks() -> &'static mut Vec<Option<UnixSock>> {
+    unsafe { if UNIX_SOCKS.is_none() { UNIX_SOCKS = Some(Vec::new()); } UNIX_SOCKS.as_mut().unwrap() }
+}
+fn unix_new(kind: u8) -> usize {
+    let us = unix_socks();
+    us.push(Some(UnixSock { kind, listening: false, path: Vec::new(), peer: usize::MAX, rx: Vec::new(), tx: Vec::new(), closed_peer: false, backlog: Vec::new(), listener: usize::MAX, bound_path: Vec::new(), pending: Vec::new() }));
+    us.len() - 1
+}
+/// Extract the socket address key from a sockaddr_un: pathname sockets are
+/// NUL-terminated; abstract sockets (sun_path[0] == 0) keep the leading NUL and
+/// the remaining bytes. Both sides use the identical key.
+fn sockaddr_path(sb: &[u8]) -> Vec<u8> {
+    if sb.len() <= 2 { return Vec::new(); }
+    let mut p = &sb[2..];
+    if p.first() != Some(&0) {
+        if let Some(z) = p.iter().position(|&c| c == 0) { p = &p[..z]; }
+    }
+    let mut end = p.len();
+    while end > 0 && p[end - 1] == 0 { end -= 1; }
+    p[..end].to_vec()
+}
+fn unix_find_listener(path: &[u8]) -> Option<usize> {
+    for (i, s) in unix_socks().iter().enumerate() {
+        if let Some(u) = s { if u.kind == 0 && u.listening && u.path == path { return Some(i); } }
+    }
+    None
+}
+/// Add a connected fd to `p` with lowest free fd >= 3.
+fn add_sock_fd(p: &mut Proc, sid: usize) -> i32 {
+    let mut fd = 3i32; while p.fds.contains_key(&fd) { fd += 1; }
+    p.fds.insert(fd, Fd { file: sid, pos: 0, is_dir: false, is_dev: 7 });
+    fd
+}
+fn unix_sock_fd(p: &Proc, fd: i32) -> Option<(usize, Fd)> {
+    let f = p.fds.get(&fd).copied()?;
+    if f.is_dev == 7 { Some((f.file, f)) } else { None }
+}
+fn sock_close(sid: usize) {
+    let us = unix_socks();
+    if sid >= us.len() { return; }
+    let u = match us[sid].take() { Some(x) => x, None => return };
+    if u.kind == 1 {
+        // wake the peer (EOF on read, EPIPE on write)
+        if u.peer != usize::MAX {
+            if let Some(Some(peer)) = us.get_mut(u.peer) { peer.closed_peer = true; }
+        }
+    } else {
+        // listener closed: close pending unaccepted connections
+        for pid in u.pending.iter() {
+            if let Some(Some(ps)) = us.get_mut(*pid) { ps.closed_peer = true; ps.listener = usize::MAX; }
+        }
+    }
+}
+fn sock_ready(u: &UnixSock, is_listen_or_conn: bool, want: u32) -> u32 {
+    // A socket fd is readable when it has buffered rx bytes, is a listener with
+    // a pending connection, or the peer closed; writable when it has room (or
+    // listener/connected endpoint always has some room in a fresh pair).
+    let mut rev = 0u32;
+    if u.kind == 0 {
+        if !u.pending.is_empty() { rev |= 1 | 0x10; } // EPOLLIN | EPOLLHUP? no: POLLIN
+    } else {
+        if !u.rx.is_empty() || u.closed_peer { rev |= 1 | 0x10; }
+        if u.tx.len() < SOCK_CAP { rev |= 4; }
+        if u.closed_peer { rev |= 0x10; }
+    }
+    let _ = is_listen_or_conn;
+    rev & (want | 8 | 0x10)
+}
+
 /// Release a pipe end held by an fd (refcount) on close / process exit.
 fn close_fd(p: &mut Proc, fd: i32) -> bool {
     let f = match p.fds.remove(&fd) { Some(f) => f, None => return false };
@@ -1651,6 +1743,12 @@ fn close_fd(p: &mut Proc, fd: i32) -> bool {
     true
 }
 fn close_fd_entry(f: &Fd) {
+    if f.is_dev == 7 {
+        // A dup'd socket fd shares the socket object: only close the object
+        // when no other fd in any process refers to it. (Checked by caller.)
+        sock_close(f.file);
+        return;
+    }
     if let Some((id, is_read)) = fd_pipe_end(f) {
         let ps = pipes();
         if id < ps.len() {
@@ -1660,6 +1758,10 @@ fn close_fd_entry(f: &Fd) {
     }
 }
 fn inc_pipe_end(f: &Fd) {
+    // Socket objects have no refcount in this minimal model (dup'd fds share
+    // the id; the object is closed when any fd closes — acceptable for X11,
+    // which dup's only to hand to a child that takes over the connection).
+    if f.is_dev == 7 { return; }
     if let Some((id, is_read)) = fd_pipe_end(f) {
         let ps = pipes();
         if id < ps.len() {
@@ -1697,6 +1799,24 @@ fn proc_read(p: &mut Proc, fd: i32, ptr: u64, len: usize) -> i64 {
             return gwrite(p, ptr, &tmp) as i64;
         }
         if fdinfo.is_dev == 1 { return 0; }
+        if fdinfo.is_dev == 7 {
+            // AF_UNIX connected endpoint: read buffered rx bytes (blocking if
+            // empty and peer alive -> i64::MIN parks the caller).
+            let us = unix_socks();
+            let sid = fdinfo.file;
+            let (has_data, peer_closed, rx_len) = match us.get(sid) {
+                Some(Some(u)) => (!u.rx.is_empty(), u.closed_peer, u.rx.len()),
+                _ => (false, true, 0),
+            };
+            if !has_data {
+                if peer_closed { return 0; }
+                return i64::MIN;
+            }
+            let n = core::cmp::min(len, rx_len);
+            let mut tmp = alloc::vec![0u8; n];
+            if let Some(Some(u)) = us.get_mut(sid) { tmp.copy_from_slice(&u.rx[..n]); u.rx.drain(..n); }
+            return gwrite(p, ptr, &tmp) as i64;
+        }
         if fdinfo.is_dev == 6 {
             // /dev/fb0 readback: copy from the SharedPages via the server's map.
             let f = match fb_dev() { Some(f) => f, None => return -9 };
@@ -1772,6 +1892,22 @@ fn proc_write(p: &mut Proc, fd: i32, ptr: u64, len: usize) -> i64 {
             return pipe_write(id, ptr, len, p);
         }
         if fdinfo.is_dev == 1 { return len as i64; } // /dev/null: no copy at all
+        if fdinfo.is_dev == 7 {
+            let sid = fdinfo.file;
+            let us = unix_socks();
+            let (peer, alive) = match us.get(sid) { Some(Some(u)) => (u.peer, true), _ => (usize::MAX, false) };
+            if !alive || peer == usize::MAX { return -32; } // EPIPE
+            let peer_ok = matches!(us.get(peer), Some(Some(_)));
+            if !peer_ok { return -32; }
+            let room = match us.get(peer) { Some(Some(pu)) => SOCK_CAP.saturating_sub(pu.rx.len()), _ => 0 };
+            if room == 0 { return i64::MIN; }
+            let n = core::cmp::min(len, room);
+            let mut tmp = alloc::vec![0u8; n];
+            let got = gread(p, ptr, &mut tmp);
+            if got == 0 { return 0; }
+            if let Some(Some(pu)) = us.get_mut(peer) { pu.rx.extend_from_slice(&tmp[..got]); }
+            return got as i64;
+        }
         if fdinfo.is_dev == 6 {
             // /dev/fb0 write at the fd's offset: copy guest bytes into the
             // SharedPages (the zone framebuffer) through the server's mapping.
@@ -3141,6 +3277,248 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
         61 => { // wait4(pid, status*, options, rusage*)
             // handled by outer loop (needs to see child processes)
             ret = -38;
+        }
+        41 => { // socket(domain, type, protocol)
+            let domain = a[0] as i32; let ty = a[1] as i32; let _proto = a[2];
+            if domain != 1 { ret = -97; } // AF_UNIX only -> EAFNOSUPPORT
+            else {
+                let nonblock = ty & 0x800 != 0;
+                let cloexec = ty & 0x80000 != 0;
+                let base_ty = ty & 0xf;
+                if base_ty != 1 && base_ty != 5 { ret = -94; } // SOCK_STREAM / SOCK_SEQPACKET only
+                else {
+                    let sid = unix_new(0);
+                    let fd = add_sock_fd(p, sid);
+                    if nonblock || cloexec { let _ = (nonblock, cloexec); }
+                    ret = fd as i64;
+                }
+            }
+        }
+        42 => { // connect(fd, addr, len)
+            let fd = a[0] as i32; let addr = a[1]; let alen = a[2] as usize;
+            if alen < 2 || alen > 110 { ret = -22; }
+            else if unix_sock_fd(p, fd).is_none() { ret = -88; } // ENOTSOCK
+            else {
+                let mut sb = [0u8; 110];
+                gread(p, addr, &mut sb[..alen]);
+                let fam = u16::from_le_bytes([sb[0], sb[1]]);
+                if fam != 1 { ret = -97; }
+                else {
+                    let path = sockaddr_path(&sb[..alen]);
+                    let (sid, _) = unix_sock_fd(p, fd).unwrap();
+                    if let Some(lid) = unix_find_listener(&path) {
+                        // Create the server-side endpoint and queue it on the
+                        // listener's accept backlog; link both ends.
+                        let csid = unix_new(1);
+                        let us = unix_socks();
+                        let lpath = us.get(lid).and_then(|x| x.as_ref()).map(|l| l.path.clone()).unwrap_or_default();
+                        if let Some(Some(cl)) = us.get_mut(sid) { cl.peer = csid; cl.bound_path = lpath.clone(); }
+                        if let Some(Some(sv)) = us.get_mut(csid) { sv.peer = sid; sv.listener = lid; sv.bound_path = lpath.clone(); }
+                        if let Some(Some(l)) = us.get_mut(lid) { l.pending.push(csid); }
+                        ret = 0;
+                    } else { ret = -111; } // ECONNREFUSED
+                }
+            }
+        }
+        43 => { // accept(fd, addr, addrlen)
+            let fd = a[0] as i32; let addr = a[1]; let alenp = a[2];
+            let (sid, _) = match unix_sock_fd(p, fd) { Some(x) => x, None => { ret = -88; return Some(ret); } };
+            let us = unix_socks();
+            let pending_pop = match us.get_mut(sid) { Some(Some(l)) if l.kind == 0 => l.pending.first().copied(), _ => None };
+            match pending_pop {
+                Some(peer_sid) => {
+                    if let Some(Some(l)) = us.get_mut(sid) { l.pending.remove(0); }
+                    let nfd = add_sock_fd(p, peer_sid);
+                    if addr != 0 {
+                        // write sockaddr_un { sa_family=AF_UNIX, path }
+                        let mut sb = [0u8; 110];
+                        sb[0] = 1; sb[1] = 0;
+                        let path = us.get(peer_sid).and_then(|x| x.as_ref()).map(|u| u.bound_path.clone()).unwrap_or_default();
+                        let pl = core::cmp::min(path.len(), 107);
+                        sb[2..2+pl].copy_from_slice(&path[..pl]);
+                        let mut l = [0u8; 4];
+                        gread(p, alenp, &mut l);
+                        let want = (u32::from_le_bytes(l) as usize).min(110);
+                        gwrite(p, addr, &sb[..want]);
+                        let newlen = (2 + path.len() + 1).min(110) as u32;
+                        gwrite(p, alenp, &newlen.to_le_bytes());
+                    }
+                    ret = nfd as i64;
+                }
+                None => { ret = -11; } // EAGAIN (non-blocking accept; X servers poll EPOLLIN first)
+            }
+        }
+        44 => { // sendto(fd, buf, len, flags, addr, addrlen) -> same as write/send
+            let fd = a[0] as i32; let ptr = a[1]; let len = a[2] as usize;
+            ret = proc_write(p, fd, ptr, len);
+        }
+        45 => { // recvfrom(fd, buf, len, flags, addr, addrlen)
+            let fd = a[0] as i32; let ptr = a[1]; let len = a[2] as usize;
+            ret = proc_read(p, fd, ptr, len);
+        }
+        46 => { // sendmsg(fd, msg, flags)
+            let fd = a[0] as i32; let msgp = a[1];
+            let mut hdr = [0u8; 56];
+            if gread(p, msgp, &mut hdr) < 56 { ret = -14; }
+            else {
+                let iovp = rd64(&hdr, 16) as u64; let iovlen = rd64(&hdr, 24) as usize;
+                let mut sent = 0i64;
+                for i in 0..iovlen.min(64) {
+                    let mut io = [0u8; 16];
+                    if gread(p, iovp + (i * 16) as u64, &mut io) < 16 { break; }
+                    let base = rd64(&io, 0); let l = rd64(&io, 8) as usize;
+                    let r = proc_write(p, fd, base, l);
+                    if r <= 0 { if sent == 0 { sent = r; } break; }
+                    sent += r;
+                    if (r as usize) < l { break; }
+                }
+                ret = sent;
+            }
+        }
+        47 => { // recvmsg(fd, msg, flags) — no SCM_RIGHTS yet: scatter only
+            let fd = a[0] as i32; let msgp = a[1];
+            let mut hdr = [0u8; 56];
+            if gread(p, msgp, &mut hdr) < 56 { ret = -14; }
+            else {
+                let iovp = rd64(&hdr, 16) as u64; let iovlen = rd64(&hdr, 24) as usize;
+                let mut got = 0i64;
+                for i in 0..iovlen.min(64) {
+                    let mut io = [0u8; 16];
+                    if gread(p, iovp + (i * 16) as u64, &mut io) < 16 { break; }
+                    let base = rd64(&io, 0); let l = rd64(&io, 8) as usize;
+                    let r = proc_read(p, fd, base, l);
+                    if r <= 0 { if got == 0 { got = r; } break; }
+                    got += r;
+                    if (r as usize) < l { break; }
+                }
+                // zero msg_flags/controllen in msghdr
+                let mut z = [0u8; 8];
+                gwrite(p, msgp + 40, &z);
+                let _ = &mut z;
+                ret = got;
+            }
+        }
+        48 => { // shutdown(fd, how)
+            let fd = a[0] as i32;
+            if let Some((sid, _)) = unix_sock_fd(p, fd) {
+                let us = unix_socks();
+                let peer = match us.get(sid) { Some(Some(u)) => u.peer, _ => usize::MAX };
+                if peer != usize::MAX {
+                    if let Some(Some(pu)) = us.get_mut(peer) { pu.closed_peer = true; }
+                }
+                ret = 0;
+            } else { ret = -88; }
+        }
+        49 => { // bind(fd, addr, len)
+            let fd = a[0] as i32; let addr = a[1]; let alen = a[2] as usize;
+            if alen < 2 || alen > 110 { ret = -22; }
+            else if let Some((sid, _)) = unix_sock_fd(p, fd) {
+                let mut sb = [0u8; 110];
+                gread(p, addr, &mut sb[..alen]);
+                let fam = u16::from_le_bytes([sb[0], sb[1]]);
+                if fam != 1 { ret = -97; }
+                else {
+                    let path = sockaddr_path(&sb[..alen]);
+                    if path.is_empty() { ret = 0; }
+                    else if unix_find_listener(&path).is_some() { ret = -98; } // EADDRINUSE
+                    else {
+                        if let Some(Some(u)) = unix_socks().get_mut(sid) { u.path = path.to_vec(); }
+                        ret = 0;
+                    }
+                }
+            } else { ret = -88; }
+        }
+        50 => { // listen(fd, backlog)
+            let fd = a[0] as i32;
+            if let Some((sid, _)) = unix_sock_fd(p, fd) {
+                let us = unix_socks();
+                if let Some(Some(u)) = us.get_mut(sid) {
+                    if u.path.is_empty() { ret = -22; }
+                    else { u.kind = 0; u.listening = true; ret = 0; }
+                } else { ret = -88; }
+            } else { ret = -88; }
+        }
+        51 => { // getsockname(fd, addr, alen)
+            let fd = a[0] as i32; let addr = a[1]; let alenp = a[2];
+            if let Some((sid, _)) = unix_sock_fd(p, fd) {
+                let us = unix_socks();
+                let path = us.get(sid).and_then(|x| x.as_ref()).map(|u| u.path.clone()).unwrap_or_default();
+                let mut sb = [0u8; 110];
+                sb[0] = 1; sb[1] = 0;
+                let pl = core::cmp::min(path.len(), 107);
+                sb[2..2+pl].copy_from_slice(&path[..pl]);
+                let mut l = [0u8; 4];
+                gread(p, alenp, &mut l);
+                let want = (u32::from_le_bytes(l) as usize).min(110);
+                gwrite(p, addr, &sb[..want]);
+                let newlen = (2 + path.len() + 1).min(110) as u32;
+                gwrite(p, alenp, &newlen.to_le_bytes());
+                ret = 0;
+            } else { ret = -88; }
+        }
+        52 => { // getpeername(fd, addr, alen)
+            let fd = a[0] as i32; let addr = a[1]; let alenp = a[2];
+            if let Some((sid, _)) = unix_sock_fd(p, fd) {
+                let us = unix_socks();
+                let path = us.get(sid).and_then(|x| x.as_ref()).map(|u| u.bound_path.clone()).unwrap_or_default();
+                let mut sb = [0u8; 110];
+                sb[0] = 1; sb[1] = 0;
+                let pl = core::cmp::min(path.len(), 107);
+                sb[2..2+pl].copy_from_slice(&path[..pl]);
+                let mut l = [0u8; 4];
+                gread(p, alenp, &mut l);
+                let want = (u32::from_le_bytes(l) as usize).min(110);
+                gwrite(p, addr, &sb[..want]);
+                let newlen = (2 + path.len() + 1).min(110) as u32;
+                gwrite(p, alenp, &newlen.to_le_bytes());
+                ret = 0;
+            } else { ret = -88; }
+        }
+        53 => { // socketpair(domain, type, protocol, sv)
+            let domain = a[0] as i32; let ty = a[1] as i32; let svp = a[3];
+            if domain != 1 { ret = -97; }
+            else if (ty & 0xf) != 1 { ret = -94; }
+            else {
+                let a_id = unix_new(1); let b_id = unix_new(1);
+                {
+                    let us = unix_socks();
+                    if let Some(Some(u)) = us.get_mut(a_id) { u.peer = b_id; }
+                    if let Some(Some(u)) = us.get_mut(b_id) { u.peer = a_id; }
+                }
+                let fa = add_sock_fd(p, a_id); let fb = add_sock_fd(p, b_id);
+                let mut b = [0u8; 8];
+                b[0..4].copy_from_slice(&fa.to_le_bytes());
+                b[4..8].copy_from_slice(&fb.to_le_bytes());
+                gwrite(p, svp, &b);
+                ret = 0;
+            }
+        }
+        54 => { // setsockopt(fd, level, opt, val, len) — accept & ignore
+            ret = 0;
+        }
+        55 => { // getsockopt(fd, level, opt, val, lenp)
+            let fd = a[0] as i32; let _level = a[1] as i32; let opt = a[2] as i32; let val = a[3]; let lenp = a[4];
+            if unix_sock_fd(p, fd).is_none() { ret = -88; }
+            else {
+                let v: u32 = match opt {
+                    3 => 1,        // SO_TYPE = SOCK_STREAM
+                    4 => 0,        // SO_ERROR
+                    7 | 8 => 212992, // SO_SNDBUF / SO_RCVBUF
+                    30 => 0,       // SO_ACCEPTCONN
+                    39 => 1,       // SO_DOMAIN = AF_UNIX
+                    38 => 0,       // SO_PROTOCOL
+                    17 => 0,       // SO_PEERCRED (zeroed struct)
+                    _ => 0,
+                };
+                let mut l = [0u8; 4];
+                gread(p, lenp, &mut l);
+                let want = core::cmp::min(u32::from_le_bytes(l) as usize, 4);
+                let vb = v.to_le_bytes();
+                gwrite(p, val, &vb[..want]);
+                let nl = 4u32;
+                gwrite(p, lenp, &nl.to_le_bytes());
+                ret = 0;
+            }
         }
         _ => { ret = -38; }
     }
