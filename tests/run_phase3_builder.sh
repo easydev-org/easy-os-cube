@@ -101,9 +101,15 @@ path = "src/main.rs"
 [dependencies]
 easyrt = { path = "$EASYRT" }
 miniz_oxide = { git = "https://github.com/Frommi/miniz_oxide.git", tag = "0.8.9", default-features = false, features = ["with-alloc"] }
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "tls12"] }
+ring = { version = "0.17.14", features = ["less-safe-getrandom-custom-or-rdrand"] }
+getrandom = { version = "0.2.17", features = ["custom"] }
 [profile.release]
 opt-level = 2
 CEOF
+if [ "$(grep -c 'name = "cube"' "$OUT/w/cube/Cargo.toml" 2>/dev/null || echo 0)" != "0" ] && [ "$(basename "$OUT/w/cube")" != "ctl" ]; then
+  printf '\n[patch.crates-io]\nring = { path = "%s/third_party/ring" }\n' "$S" >> "$OUT/w/cube/Cargo.toml"
+fi
 cat > "$OUT/w/cube/.cargo/config.toml" <<'CEOF'
 [build]
 target = "x86_64-unknown-none"

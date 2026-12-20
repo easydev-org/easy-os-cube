@@ -43,7 +43,10 @@ name = "$name"
 path = "src/main.rs"
 [dependencies]
 easyrt = { path = "$EASYRT" }
-$( [ "$name" = "cube" ] && echo 'miniz_oxide = { git = "https://github.com/Frommi/miniz_oxide.git", tag = "0.8.9", default-features = false, features = ["with-alloc"] }' )
+$( [ "$name" = "cube" ] && echo 'miniz_oxide = { git = "https://github.com/Frommi/miniz_oxide.git", tag = "0.8.9", default-features = false, features = ["with-alloc"] }
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "tls12"] }
+ring = { version = "0.17.14", features = ["less-safe-getrandom-custom-or-rdrand"] }
+getrandom = { version = "0.2.17", features = ["custom"] }' )
 [profile.release]
 opt-level = 2
 CEOF
@@ -54,6 +57,7 @@ target = "x86_64-unknown-none"
 rustflags = ["-C","panic=abort","-C","relocation-model=pic","-C","opt-level=2","-C","debuginfo=0","-C","link-arg=-nostdlib","-C","link-arg=-static","-C","link-arg=-no-pie","-C","link-arg=--image-base=0x8000000000","-C","link-arg=--build-id=none"]
 CEOF
   if [ "$name" = "cube" ]; then
+    printf '\n[patch.crates-io]\nring = { path = "%s/third_party/ring" }\n' "$S" >> "$d/Cargo.toml"
     cat > "$d/build.rs" <<'CEOF'
 use std::io::Write;
 fn arr(b: &[u8]) -> String { format!("&[{}]", b.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(",")) }

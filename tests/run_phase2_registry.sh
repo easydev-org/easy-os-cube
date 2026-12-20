@@ -55,16 +55,11 @@ if old in s:
     print("patched netstack")
 else:
     print("netstack pattern not found")
-# smoltcp timers need a monotonic clock: easyrt::clock_millis() wraps every second
-# (sub-second field only) and breaks retransmission timers on transfers > 1 s.
-p2 = sys.argv[1]
-s = open(p2).read()
-old_now = "fn now() -> Instant { Instant::from_millis(e::clock_millis() as i64) }"
-new_now = "fn now() -> Instant { Instant::from_millis((e::clock_ns() / 1_000_000) as i64) }"
-if old_now in s:
-    s = s.replace(old_now, new_now)
-    open(p2, "w").write(s)
-    print("patched netstack clock")
+s = open(p).read()
+# Larger socket buffers: 8 KiB is easily filled while the guest is busy with TLS
+# crypto, advertising a zero window and stalling long CDN downloads.
+s = s.replace("const TCP_BUF: usize = 8192;", "const TCP_BUF: usize = 16384;")
+open(p, "w").write(s)
 PYEOF
 cp /root/easy-os-userland/manifest/src/lib.rs "$NB/manifest/src/"
 cat > "$NB/manifest/Cargo.toml" <<EOF
@@ -104,7 +99,7 @@ build_rs() { # <src-dir> <out> <name>
   cp "$S/$src"/*.rs "$d/src/"
   local toml_deps='easyrt = { path = "'"$EASYRT"'" }'
   if [ "$name" = "cube" ]; then
-    toml_deps="$toml_deps"$'\n'"miniz_oxide = { git = \"https://github.com/Frommi/miniz_oxide.git\", tag = \"0.8.9\", default-features = false, features = [\"with-alloc\"] }"
+    toml_deps="$toml_deps"$'\n'"miniz_oxide = { git = \"https://github.com/Frommi/miniz_oxide.git\", tag = \"0.8.9\", default-features = false, features = [\"with-alloc\"] }"$'\n'"rustls = { version = \"0.23.46\", default-features = false, features = [\"ring\", \"tls12\"] }"$'\n'"ring = { version = \"0.17.14\", features = [\"less-safe-getrandom-custom-or-rdrand\"] }"$'\n'"getrandom = { version = \"0.2.17\", features = [\"custom\"] }"
   fi
   cat > "$d/Cargo.toml" <<CEOF
 [package]
@@ -119,6 +114,9 @@ $toml_deps
 [profile.release]
 opt-level = 2
 CEOF
+  if [ "$name" = "cube" ]; then
+    printf '\n[patch.crates-io]\nring = { path = "%s/third_party/ring" }\n' "$S" >> "$d/Cargo.toml"
+  fi
   cat > "$d/.cargo/config.toml" <<'CEOF'
 [build]
 target = "x86_64-unknown-none"
@@ -135,6 +133,7 @@ fn main() {
     let empty: &[u8] = &[];
     writeln!(f, "pub static IMAGEFS_ELF: &[u8] = {};", arr(empty)).unwrap();
     writeln!(f, "pub static LINUXSERVER_ELF: &[u8] = {};", arr(empty)).unwrap();
+    writeln!(f, "pub static VMM_ELF: &[u8] = {};", arr(empty)).unwrap();
 }
 CEOF
   fi
@@ -208,8 +207,13 @@ path = "src/main.rs"
 [dependencies]
 easyrt = { path = "$EASYRT" }
 miniz_oxide = { git = "https://github.com/Frommi/miniz_oxide.git", tag = "0.8.9", default-features = false, features = ["with-alloc"] }
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "tls12"] }
+ring = { version = "0.17.14", features = ["less-safe-getrandom-custom-or-rdrand"] }
+getrandom = { version = "0.2.17", features = ["custom"] }
 [profile.release]
 opt-level = 2
+[patch.crates-io]
+ring = { path = "$S/third_party/ring" }
 CEOF
 cat > "$OUT/w/cube/.cargo/config.toml" <<'CEOF'
 [build]
@@ -231,7 +235,7 @@ fn main() {
     writeln!(f, "pub static VMM_ELF: &[u8] = {};", arr(&vm)).unwrap();
 }
 CEOF
-( cd "$OUT/w/cube" && CUBE_IMAGEFS="$OUT/w/imagefs/target/$TGT/release/imagefs" CUBE_LINUXSERVER="$OUT/w/lsrv/target/$TGT/release/linuxserver" cargo build --release --offline 2>&1 | grep -E "^error" -A8 | head -30 || true )
+( cd "$OUT/w/cube" && CUBE_BUILD_UNIX="$(date -u +%s)" CUBE_IMAGEFS="$OUT/w/imagefs/target/$TGT/release/imagefs" CUBE_LINUXSERVER="$OUT/w/lsrv/target/$TGT/release/linuxserver" cargo build --release --offline 2>&1 | grep -E "^error" -A8 | head -30 || true )
 [ -x "$OUT/w/cube/target/$TGT/release/cube" ] || { echo "cube_rs build failed"; exit 1; }
 
 if [ "$TINY_IMG" = "1" ]; then
@@ -371,9 +375,10 @@ if [ -n "${QEMU_HOST:-}" ]; then
   timeout 30 kubectl -n sandbox cp "$OUT/reg_map.json" "$QEMU_HOST:/tmp/q_reg/reg_map.json" >/dev/null 2>&1
   rm -rf "$OUT/qsrc"; mkdir -p "$OUT/qsrc/root"
   cp "$SRC_IMG/config.json" "$SRC_IMG"/layer*.tar "$OUT/qsrc/root/" 2>/dev/null || true
+  timeout 30 kubectl -n sandbox exec "$QEMU_HOST" -- rm -rf /tmp/q_reg/root >/dev/null 2>&1 || true
   timeout 60 kubectl -n sandbox cp "$OUT/qsrc/root" "$QEMU_HOST:/tmp/q_reg/root" >/dev/null 2>&1
   timeout 30 kubectl -n sandbox exec "$QEMU_HOST" -- python3 -c "import json; m=json.load(open('/tmp/q_reg/reg_map.json')); m['src']='/tmp/q_reg/root'; json.dump(m, open('/tmp/q_reg/reg_map.json','w'))" >/dev/null 2>&1
-  timeout 60 kubectl -n sandbox exec "$QEMU_HOST" -- bash -c 'cd /tmp/q_reg && nohup python3 registry_host.py /tmp/q_reg library/testimg > /tmp/q_reg/host.log 2>&1 & echo started' 2>&1 | tail -1
+  timeout 60 kubectl -n sandbox exec "$QEMU_HOST" -- bash -c 'cd /tmp/q_reg && setsid python3 registry_host.py /tmp/q_reg library/testimg </dev/null > /tmp/q_reg/host.log 2>&1 & echo started' 2>&1 | tail -1
   RHP=1
   sleep 1
 fi
@@ -433,6 +438,8 @@ fn main() -> ! {
     }
     let nreq = match e::create_endpoint(e::CAP_SEND | e::CAP_RECV | e::CAP_GRANT) { Some(s) => s, None => e::exit(1) };
     let nrep = match e::create_endpoint(e::CAP_SEND | e::CAP_RECV | e::CAP_GRANT) { Some(s) => s, None => e::exit(1) };
+    e::console_write(b"[p2] ep nreq="); putn(nreq as u64); e::console_write(b" nrep="); putn(nrep as u64);
+    e::console_write(b" idreq="); putn(e::cap_objid(nreq).unwrap_or(0)); e::console_write(b" idrep="); putn(e::cap_objid(nrep).unwrap_or(0)); e::console_write(b"\n");
     let _ = e::cap_copy_named(nreq, npid as usize, e::CAP_RECV, b"tcp-req-recv");
     let _ = e::cap_copy_named(nrep, npid as usize, e::CAP_SEND, b"tcp-rep-send");
     let _ = e::start_task(npid);
@@ -444,8 +451,15 @@ fn main() -> ! {
     let ctl = match e::create_endpoint(e::CAP_SEND | e::CAP_RECV | e::CAP_GRANT) { Some(s) => s, None => e::exit(1) };
     let ctl2 = match e::create_endpoint(e::CAP_SEND | e::CAP_RECV | e::CAP_GRANT) { Some(s) => s, None => e::exit(1) };
     let cpid = match e::spawn_suspended(CUBE_ELF) { Some(p) => p, None => e::exit(1) };
-    let _ = e::cap_copy_named(nreq, cpid as usize, e::CAP_SEND, b"tcp-req-send");
-    let _ = e::cap_copy_named(nrep, cpid as usize, e::CAP_RECV, b"tcp-rep-recv");
+    let g1 = e::cap_copy_named(nreq, cpid as usize, e::CAP_SEND, b"tcp-req-send");
+    let g2 = e::cap_copy_named(nrep, cpid as usize, e::CAP_RECV, b"tcp-rep-recv");
+    e::console_write(b"[p2] grant tcp-req-send="); putn(if g1.is_some() {1} else {0}); e::console_write(b" tcp-rep-recv="); putn(if g2.is_some() {1} else {0});
+    e::console_write(b" nreq="); putn(nreq as u64); e::console_write(b" nrep="); putn(nrep as u64);
+    e::console_write(b" idreq="); putn(e::cap_objid(nreq).unwrap_or(0)); e::console_write(b" idrep="); putn(e::cap_objid(nrep).unwrap_or(0));
+    e::console_write(b" npid="); putn(npid as u64);
+    e::console_write(b" nkind="); putn(e::cap_slot_named(0, b"tcp-req-recv").map(|_| 1).unwrap_or(0));
+    e::console_write(b" ckind="); putn(if e::cap_slot_named(0, b"tcp-req-send").is_some() { 1 } else { 0 });
+    e::console_write(b"\n");
     let _ = e::cap_copy_named(ctl, cpid as usize, e::CAP_SEND | e::CAP_RECV | e::CAP_GRANT, b"cube-ctl");
     let _ = e::cap_copy_named(out_rgn, cpid as usize, e::CAP_READ | e::CAP_WRITE, b"cube-out");
     let _ = e::cap_copy_named(ctl2, cpid as usize, e::CAP_SEND | e::CAP_RECV | e::CAP_GRANT, b"cube-ctl");
@@ -458,7 +472,7 @@ fn main() -> ! {
     let rep_ep = match e::create_endpoint(e::CAP_SEND | e::CAP_RECV | e::CAP_GRANT) { Some(s) => s, None => e::exit(1) };
     let rep_id = e::cap_objid(rep_ep).unwrap_or(0);
     let sess = match e::ClientSession::open(ctl_id, rep_id) { Some(s) => s, None => { e::console_write(b"[p2] open fail\n"); e::exit(1) } };
-    let buf = match e::SharedBuffer::create(256) { Some(mut b) => { let req: &[u8] = b"ip:port\ndns=ip:port\nhost=registry.test\n@REPO@:latest\n"; b.as_mut_slice()[..req.len()].copy_from_slice(req); b }, None => e::exit(1) };
+    let buf = match e::SharedBuffer::create(512) { Some(mut b) => { let req: &[u8] = b"@PULLREQ@"; b.as_mut_slice()[..req.len()].copy_from_slice(req); b }, None => e::exit(1) };
     let sz = sess.call_buffer(0x111, &[], &buf);
     e::console_write(b"[p2] pull size="); putn(sz); e::console_write(b"\n");
     if sz == 0 || sz & (1u64 << 63) != 0 || sz > out_pages * 4096 { e::console_write(b"[p2] PULL_SIZE_FAIL\n"); e::exit(1); }
@@ -512,7 +526,14 @@ static ALLOC: Bump = Bump;
 e::easy_entry!(main);
 '''
 src = src.replace("[CUBE]", "[" + arr(cube) + "]").replace("[NETSTACK]", "[" + arr(netstack) + "]").replace("@PORT@", str(port)).replace("@REPO@", repo)
-src = src.replace("ip:port\\ndns=ip:port", "10.0.2.2:" + str(port) + "\\ndns=10.0.2.2:" + str(port + 1000))
+pull_req = os.environ.get("CUBE_PULL_REQ")
+if pull_req:
+    pull_req = pull_req.replace("@REPO@", repo).replace("\\", "\\\\").replace("\n", "\\n")
+else:
+    pull_req = "10.0.2.2:%d\\ndns=10.0.2.2:%d\\nhost=registry.test\\n%s:latest\\n" % (port, port + 1000, repo)
+src = src.replace("@PULLREQ@", pull_req)
+# HTTPS test mode: launcher trusts the build epoch baked into cube_rs; the test
+# registry runs with a real TLS certificate (see CUBE_REG_TLS in the script).
 bundle = struct.pack("<I", len(run_args))
 for a in run_args:
     ab = a.encode(); bundle += struct.pack("<I", len(ab)) + ab
@@ -546,7 +567,10 @@ if [ -n "${QEMU_HOST:-}" ]; then
 fi
 tr -d '\000\r' < "$LOG" | grep -vE "^\[mk\]" | tail -20
 if [ "$FOUND" = "1" ]; then
-  echo "PHASE2_REGISTRY_PASS"
+  case "${CUBE_PULL_REQ:-}" in
+    https://*) echo "PHASE2_REGISTRY_TLS_PASS" ;;
+    *) echo "PHASE2_REGISTRY_PASS" ;;
+  esac
 else
   echo "PHASE2_REGISTRY_FAIL"; exit 1
 fi

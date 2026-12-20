@@ -10,3 +10,6 @@ path = "src/main.rs"
 [dependencies]
 easyrt = { workspace = true }
 miniz_oxide = { git = "https://github.com/Frommi/miniz_oxide.git", tag = "0.8.9", default-features = false, features = ["with-alloc"] }
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "tls12"] }
+ring = { version = "0.17.14", features = ["less-safe-getrandom-custom-or-rdrand"] }
+getrandom = { version = "0.2.17", features = ["custom"] }

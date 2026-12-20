@@ -25,41 +25,79 @@ What the a in-guest client does:
 Network access is still a capability: the session holds only the netstack
 terminal endpoints granted by its launcher/zone manager.
 
-## Not done yet
-- 2b TLS: in-guest HTTPS (certificate validation + TLS 1.3) so the guest can talk
-  to registry-1.docker.io directly; today it pulls from an HTTP registry mirror /
-  host proxy (QEMU slirp 10.0.2.2). Digest verification and DNS are implemented
-  (below).
-- image cache/GC beyond the single last-pulled image.
+## In-guest TLS (Phase 2b, implemented)
 
-## Digest verification + DNS (Phase 2b, implemented)
+`cube_rs/src/tls.rs` speaks HTTPS directly from the guest:
 
-* `cube_rs/src/registry.rs` includes a pure-Rust no_std SHA-256; every config and
-  layer blob fetched over HTTP is verified against the `sha256:<hex>` digest from
-  the manifest (`verify_digest`, logs `digest ok`; mismatch aborts the pull).
-* DNS: the pull request may give a host name instead of an IPv4 literal:
-  ```
-  <ip:port or host:port>      # registry endpoint (port used with host=)
-  dns=<ip:port>               # resolver (RFC 1035 over TCP, A records)
-  host=registry.test          # name to resolve
-  <repo>:tag
-  ```
-  `dns_query` builds a standard query, sends it length-prefixed over the netstack
-  TCP terminal, parses the answer section (compression pointers supported) and
-  returns the first A record.
-* `tests/run_phase2_registry.sh` runs a host DNS server (port+1000) serving
-  `registry.test -> 10.0.2.2`, the guest resolves the name, fetches manifest /
-  config / layer, verifies digests, and runs the image (`CUBE_PULL_RUN_OK`,
-  `PHASE2_REGISTRY_PASS`). With `QEMU_HOST=<pod>` the mirror + DNS are started
-  inside that pod so slirp's 10.0.2.2 reaches them.
+* rustls 0.23 (no_std unbuffered client API) + ring 0.17 as the crypto provider;
+  `third_party/ring` is a local copy patched for `x86_64-unknown-none` (perlasm
+  ELF target `"none"`, no C stack protector, no SSE compile-time assert).
+* Certificate validation: `cube_rs/src/roots.rs` embeds the Mozilla CA bundle
+  (121 roots from the build host's `/etc/ssl/certs/ca-certificates.crt`, gzip +
+  base64), validated with webpki (chain, signature, hostname, validity).
+* Randomness: `getrandom` custom provider backed by `RDRAND`
+  (`tls::fill_random`). Time: the guest has no RTC, so `GuestTime` uses the
+  build-time epoch (`CUBE_BUILD_UNIX` injected by the test script) plus the
+  monotonic clock.
+* Transport: easyrt netstack TCP terminal, optional HTTP `CONNECT` proxy
+  (`proxy=ip:port`), chunked/Content-Length decoding, redirects (301/302/303/
+  307/308, including cross-host CDN redirects) and Bearer-token auth
+  (`WWW-Authenticate` -> token realm fetch). The response-completion check is
+  incremental (parse headers once, then compare `Content-Length` or inspect the
+  chunked tail), not a full scan per iteration.
+* Building notes for the guest (all in ring 3 / build config):
+  - do NOT add `-C target-feature=+sse,+sse2` to cube_rs: rustc 1.99.1/LLVM
+    miscompiles small constant `Vec::extend_from_slice` copies into even-byte-
+    only writes, corrupting HTTP/DNS request strings;
+  - `_start` realigns the stack (`and rsp, -16`) before calling `main`, since
+    the kernel enters with `rsp % 16 == 0` while the SysV ABI expects 8;
+  - `third_party/ring/build.rs` adds `-fno-stack-protector` for the no_std
+    guest (no `%fs:0x28` TLS canary);
+  - `third_party/ring` disables the ADX/BMI2 curve25519 path in the guest;
+  - the cube heap is a 64 MiB static free-list allocator (a bump allocator
+    runs out after one multi-MB pull);
+  - the netstack test patch uses a 16 KiB TCP buffer (8 KiB filled while TLS
+    decrypts, advertising a zero window and stalling large CDN downloads).
 
-Verified real `busybox:latest`:
+Pull request syntax (lines in the SharedBuffer):
+
 ```
-[reg] dns registry.test
+https://registry-1.docker.io:443     # endpoint (https implies TLS; port 443 too)
+proxy=172.18.0.1:7890                # optional HTTP CONNECT proxy (for TLS)
+dns=10.0.2.2:5353                    # optional resolver for names
+host=example.com                     # optional SNI/Host override
+library/busybox:latest               # repo:tag
+```
+
+Verified against the real Docker Hub from the easyos KVM guest (proxy
+`CONNECT`, token, index, amd64 manifest, config, layer CDN redirect, digest
+verification, then run busybox):
+
+```
+[tls] ok 921ms 338 bytes
+[tls] ok 1359ms 188 bytes
+[tls] ok 1019ms 3062 bytes
+[tls] ok 1008ms 3127 bytes
+[tls] ok 2118ms 3123 bytes
+[tls] ok 539ms 832 bytes
+[tls] ok 829ms 3123 bytes
 [reg] layer 2225642 digest ok
 [p2] pull size=4457685
 [p2] pull got=4457685
 hi
 CUBE_PULL_RUN_OK
-PHASE2_REGISTRY_PASS
+PHASE2_REGISTRY_TLS_PASS
 ```
+
+Run:
+
+```
+EASYRT=... EASY_KERNEL=... QEMU_HOST=<pod> REG_REPO=library/busybox \
+CUBE_PULL_REQ=$'https://registry-1.docker.io:443\nproxy=<ip>:7890\n@REPO@:latest\n' \
+bash tests/run_phase2_registry.sh
+```
+
+## Not done yet
+- in-guest virtio-rng service (currently RDRAND) and boot-time injection of the
+  wall clock (currently build epoch + monotonic clock).
+- image cache/GC beyond the single last-pulled image.

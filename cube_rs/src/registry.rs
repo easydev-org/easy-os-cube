@@ -23,17 +23,38 @@ fn rd64b(b: &[u8], o: usize) -> u64 {
 }
 
 // ---------------------------------------------------------------- HTTP ------
-struct Http { req: u64, rep: u64, buf: e::SharedBuffer }
+struct Http { req: u64, rep: u64, buf: Option<e::SharedBuffer> }
 
-impl Http {
-    fn new() -> Option<Http> {
-        let req = e::endpoint_named(b"tcp-req-send")?;
-        let rep = e::endpoint_named(b"tcp-rep-recv")?;
-        let buf = e::SharedBuffer::create(256 * 1024)?;
-        Some(Http { req, rep, buf })
+/// Transport/request context for the registry session (Phase 2b: HTTP or TLS,
+/// optional CONNECT proxy, bearer-token auth and redirects).
+#[derive(Clone)]
+struct NetCtx {
+    https: bool,
+    proxy: Option<(u32, u16)>,
+    dns: Option<(u32, u16)>,
+    token: Option<Vec<u8>>,
+}
+impl NetCtx {
+    fn resolve_host(&self, h: &[u8]) -> Option<u32> {
+        if let Some(ip) = parse_ip(h) { return Some(ip); }
+        let (d, dp) = self.dns?;
+        dns_query(d, dp, h)
     }
-    /// GET `path` from host:port. Returns the response body (status 200).
-    fn get(&mut self, ip: u32, port: u16, path: &[u8]) -> Option<Vec<u8>> {
+}
+impl Http {
+    /// Construct an Http terminal client. Uses an out-param instead of
+    /// returning Option<Http> by value: on x86_64-unknown-none rustc 1.99 the
+    /// sret copy of Option<Http> (a struct with Drop) lost the endpoint ids.
+    fn empty() -> Http { Http { req: 0, rep: 0, buf: None } }
+    fn init(&mut self) -> bool {
+        let req = match e::endpoint_named(b"tcp-req-send") { Some(v) => v, None => return false };
+        let rep = match e::endpoint_named(b"tcp-rep-recv") { Some(v) => v, None => return false };
+        let buf = match e::SharedBuffer::create(256 * 1024) { Some(b) => b, None => return false };
+        self.req = req; self.rep = rep; self.buf = Some(buf);
+        true
+    }
+    /// One HTTP/1.0 request over plain TCP; returns (status, headers, body).
+    fn get_plain(&mut self, ip: u32, port: u16, host: &[u8], path: &[u8], auth: Option<&[u8]>) -> Option<crate::tls::Resp> {
         let mut spec = [0u8; 40];
         let pre = b"connect:";
         spec[..pre.len()].copy_from_slice(pre);
@@ -58,27 +79,28 @@ impl Http {
             e::sleep(2); tries += 1;
             if tries > 1500 { e::console_write(b"[reg] connect timeout\n"); e::tcp_close(self.req, self.rep); return None; }
         }
-        // Request.
         let mut req: Vec<u8> = Vec::new();
         req.extend_from_slice(b"GET "); req.extend_from_slice(path);
-        req.extend_from_slice(b" HTTP/1.0\r\nHost: registry\r\nConnection: close\r\n\r\n");
+        req.extend_from_slice(b" HTTP/1.0\r\nHost: "); req.extend_from_slice(host);
+        if let Some(a) = auth {
+            req.extend_from_slice(b"\r\nAuthorization: Bearer "); req.extend_from_slice(a);
+        }
+        req.extend_from_slice(b"\r\nConnection: close\r\n\r\n");
         let mut off = 0usize;
         while off < req.len() {
-            let n = core::cmp::min(req.len() - off, self.buf.len());
-            self.buf.as_mut_slice()[..n].copy_from_slice(&req[off..off + n]);
-            let w = e::tcp_write(self.req, self.rep, &self.buf, n);
+            let b = self.buf.as_mut().unwrap();
+            let n = core::cmp::min(req.len() - off, b.len());
+            b.as_mut_slice()[..n].copy_from_slice(&req[off..off + n]);
+            let w = e::tcp_write(self.req, self.rep, b, n);
             if w == 0 { e::sleep(1); } else { off += w as usize; }
         }
-        // Response: read until close/idle.
         let mut resp: Vec<u8> = Vec::new();
         let mut idle = 0u64;
         loop {
-            let r = e::tcp_read(self.req, self.rep, &self.buf, self.buf.len()) as usize;
+            let b = self.buf.as_mut().unwrap();
+            let r = e::tcp_read(self.req, self.rep, b, b.len()) as usize;
             if r == 0 {
                 idle += 1;
-                // Break as soon as a Content-Length sized body has arrived; otherwise
-                // wait longer (close-delimited responses). Idle ticks are very
-                // short because the loop yields instead of sleeping.
                 if let Some(cl) = http_content_length(&resp) {
                     if resp.len() >= cl { break; }
                     if idle > 400000 { break; }
@@ -87,15 +109,203 @@ impl Http {
                 continue;
             }
             idle = 0;
-            resp.extend_from_slice(&self.buf.as_slice()[..r]);
+            resp.extend_from_slice(&self.buf.as_ref().unwrap().as_slice()[..r]);
             if let Some(cl) = http_content_length(&resp) {
                 if resp.len() >= cl { break; }
             }
-            if resp.len() > (48 << 20) { break; }
+            if resp.len() > (64 << 20) { break; }
         }
         e::tcp_close(self.req, self.rep);
-        parse_http(&resp).map(|(code, body)| { if code == 200 { Some(body) } else { e::console_write(b"[reg] http "); putn(code); e::console_write(b"\n"); None } }).flatten()
+        parse_http_full(&resp)
     }
+    /// GET `path` from host:port (HTTP or HTTPS, following redirects, with
+    /// bearer-token auth when challenged). Returns status/headers/body.
+    fn get_ex(&mut self, ctx: &mut NetCtx, host: &[u8], port: u16, path: &[u8]) -> Option<crate::tls::Resp> {
+        let mut cur_host = host.to_vec();
+        let mut cur_port = port;
+        let mut cur_path = path.to_vec();
+        let mut try_auth = true;
+        for hop in 0..4 {
+            let ip = if ctx.proxy.is_some() {
+                0
+            } else {
+                match ctx.resolve_host(&cur_host) {
+                    Some(ip) => ip,
+                    None => { e::console_write(b"[reg] resolve fail\n"); return None; }
+                }
+            };
+            let auth = if cur_host == host { ctx.token.clone() } else { None };
+            let resp = if ctx.https {
+                let sni = cur_host.clone();
+                let mut r = Vec::new();
+                r.extend_from_slice(b"GET "); r.extend_from_slice(&cur_path);
+                r.extend_from_slice(b" HTTP/1.1\r\nHost: "); r.extend_from_slice(&cur_host);
+                if let Some(a) = auth.as_ref() {
+                    r.extend_from_slice(b"\r\nAuthorization: Bearer "); r.extend_from_slice(a);
+                }
+                r.extend_from_slice(b"\r\nUser-Agent: easy-cube/0.1\r\nAccept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json, */*\r\nConnection: close\r\n\r\n");
+                crate::tls::https_request(ip, cur_port, ctx.proxy, &sni, &r, 64 << 20)?
+            } else {
+                self.get_plain(ip, cur_port, &cur_host, &cur_path, auth.as_deref())?
+            };
+            match resp.status {
+                200 => return Some(resp),
+                401 if try_auth => {
+                    try_auth = false;
+                    if let Some(wa) = crate::tls::header(&resp.headers, b"www-authenticate") {
+                        if !fetch_token(self, ctx, wa) { e::console_write(b"[reg] auth fail\n"); return None; }
+                        continue;
+                    }
+                    return Some(resp);
+                }
+                301 | 302 | 303 | 307 | 308 => {
+                    let loc = match crate::tls::header(&resp.headers, b"location") { Some(l) => l.to_vec(), None => return Some(resp) };
+                    let l = if loc.starts_with(b"https://") { &loc[8..] } else if loc.starts_with(b"http://") { &loc[7..] } else { return Some(resp) };
+                    let host_end = l.iter().position(|&c| c == b'/').unwrap_or(l.len());
+                    let hostport = &l[..host_end];
+                    let new_path = if host_end < l.len() { l[host_end..].to_vec() } else { b"/".to_vec() };
+                    let (h, p) = match hostport.iter().rposition(|&c| c == b':') {
+                        Some(ci) => {
+                            let mut pv = 0u16;
+                            for &c in &hostport[ci+1..] { if c.is_ascii_digit() { pv = pv * 10 + (c - b'0') as u16; } }
+                            (hostport[..ci].to_vec(), pv)
+                        }
+                        None => (hostport.to_vec(), if loc.starts_with(b"https://") { 443 } else { 80 }),
+                    };
+                    if hop >= 3 { return Some(resp); }
+                    cur_host = h; cur_port = p; cur_path = new_path;
+                    try_auth = false;
+                }
+                _ => return Some(resp),
+            }
+        }
+        None
+    }
+    /// GET a path, return the body when the final status is 200.
+    fn get(&mut self, ctx: &mut NetCtx, host: &[u8], port: u16, path: &[u8]) -> Option<Vec<u8>> {
+        let r = self.get_ex(ctx, host, port, path)?;
+        if r.status == 200 { Some(r.body) } else {
+            e::console_write(b"[reg] http "); putn(r.status); e::console_write(b"\n");
+            None
+        }
+    }
+}
+
+fn parse_http_full(resp: &[u8]) -> Option<crate::tls::Resp> {
+    let he = {
+        let mut i = 0usize;
+        let mut h = None;
+        while i + 3 < resp.len() {
+            if resp[i] == b'\r' && resp[i+1] == b'\n' && resp[i+2] == b'\r' && resp[i+3] == b'\n' { h = Some(i + 4); break; }
+            i += 1;
+        }
+        h?
+    };
+    let head = &resp[..he - 4];
+    let mut lines = head.split(|&c| c == b'\n');
+    let sl = lines.next()?.strip_suffix(b"\r").unwrap_or(&[]);
+    let mut parts = sl.split(|&c| c == b' ');
+    let _ = parts.next()?;
+    let sc = parts.next()?;
+    if sc.len() < 3 { return None; }
+    let status = (sc[0] - b'0') as u64 * 100 + (sc[1] - b'0') as u64 * 10 + (sc[2] - b'0') as u64;
+    let mut headers = Vec::new();
+    for l in lines {
+        let l = l.strip_suffix(b"\r").unwrap_or(l);
+        if l.is_empty() { continue; }
+        if let Some(c) = l.iter().position(|&c| c == b':') {
+            headers.push((l[..c].to_vec(), l[c+1..].to_vec()));
+        }
+    }
+    Some(crate::tls::Resp { status, headers, body: resp[he..].to_vec() })
+}
+
+/// Parse a WWW-Authenticate: Bearer challenge, fetch a token from `realm`, and
+/// store it in `ctx.token`. URL-encodes the `scope` value.
+fn fetch_token(http: &mut Http, ctx: &mut NetCtx, wa: &[u8]) -> bool {
+    if !wa.starts_with(b"Bearer") && !wa.starts_with(b"bearer") { return false; }
+    let mut realm = Vec::new();
+    let mut service = Vec::new();
+    let mut scope = Vec::new();
+    let mut i = 0usize;
+    // Skip the auth scheme token ("Bearer").
+    while i < wa.len() && wa[i] != b' ' { i += 1; }
+    while i < wa.len() {
+        while i < wa.len() && (wa[i] == b' ' || wa[i] == b',') { i += 1; }
+        let ks = i;
+        while i < wa.len() && wa[i] != b'=' && wa[i] != b',' { i += 1; }
+        let key = &wa[ks..i];
+        if i >= wa.len() || wa[i] != b'=' { continue; }
+        i += 1;
+        let val;
+        if i < wa.len() && wa[i] == b'"' {
+            i += 1;
+            let vs = i;
+            while i < wa.len() && wa[i] != b'"' { i += 1; }
+            val = &wa[vs..i];
+            if i < wa.len() { i += 1; }
+        } else {
+            let vs = i;
+            while i < wa.len() && wa[i] != b',' { i += 1; }
+            val = &wa[vs..i];
+        }
+        if key == b"realm" { realm = val.to_vec(); }
+        else if key == b"service" { service = val.to_vec(); }
+        else if key == b"scope" { scope = val.to_vec(); }
+    }
+    let rest = if realm.starts_with(b"https://") { &realm[8..] } else if realm.starts_with(b"http://") { &realm[7..] } else { return false; };
+    let https_realm = realm.starts_with(b"https://");
+    let slash = rest.iter().position(|&c| c == b'/').unwrap_or(rest.len());
+    let hostport = &rest[..slash];
+    let path = if slash < rest.len() { &rest[slash..] } else { b"/" };
+    let (h, p) = match hostport.iter().rposition(|&c| c == b':') {
+        Some(ci) => {
+            let mut pv = 0u16;
+            for &c in &hostport[ci+1..] { if c.is_ascii_digit() { pv = pv * 10 + (c - b'0') as u16; } }
+            (hostport[..ci].to_vec(), pv)
+        }
+        None => (hostport.to_vec(), if https_realm { 443 } else { 80 }),
+    };
+    let mut url = path.to_vec();
+    let mut sep = if path.contains(&b'?') { b'&' } else { b'?' };
+    if !service.is_empty() {
+        url.push(sep); sep = b'&';
+        url.extend_from_slice(b"service="); url.extend_from_slice(&service);
+    }
+    if !scope.is_empty() {
+        url.push(sep);
+        url.extend_from_slice(b"scope=");
+        for &c in scope.iter() {
+            if c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.' | b'~') { url.push(c); }
+            else if c == b':' { url.extend_from_slice(b"%3A"); }
+            else {
+                const HEX: &[u8; 16] = b"0123456789ABCDEF";
+                url.push(b'%'); url.push(HEX[(c >> 4) as usize]); url.push(HEX[(c & 15) as usize]);
+            }
+        }
+    }
+    let body = if https_realm {
+        let ip = if ctx.proxy.is_some() { 0 } else { match ctx.resolve_host(&h) { Some(x) => x, None => { return false } } };
+        let mut req = Vec::new();
+        req.extend_from_slice(b"GET "); req.extend_from_slice(&url);
+        req.extend_from_slice(b" HTTP/1.1\r\nHost: "); req.extend_from_slice(&h);
+        req.extend_from_slice(b"\r\nUser-Agent: easy-cube/0.1\r\nAccept: application/json\r\nConnection: close\r\n\r\n");
+        match crate::tls::https_request(ip, p, ctx.proxy, &h, &req, 1 << 20) {
+            Some(r) if r.status == 200 => r.body,
+            _ => { e::console_write(b"[reg] token http fail\n"); return false; }
+        }
+    } else {
+        let ip = if ctx.proxy.is_some() { 0 } else { match ctx.resolve_host(&h) { Some(x) => x, None => return false } };
+        match http.get_plain(ip, p, &h, &url, None) {
+            Some(r) if r.status == 200 => r.body,
+            _ => return false,
+        }
+    };
+    let j = match parse_json(&body) { Some(j) => j, None => { e::console_write(b"[reg] token json fail\n"); return false; } };
+    let tok = j.get(b"token").or_else(|| j.get(b"access_token")).map(|v| v.s().to_vec()).unwrap_or_default();
+    if tok.is_empty() { e::console_write(b"[reg] token missing\n"); return false; }
+    ctx.token = Some(tok);
+    true
 }
 
 fn putn(mut v: u64) {
@@ -268,6 +478,12 @@ fn parse_json(b: &[u8]) -> Option<JVal> {
 
 // ---------------------------------------------------------------- gzip ------
 // Gunzip a gzip container (RFC 1952) using miniz_oxide's raw inflate.
+pub fn gunzip_pub(d: &[u8]) -> Option<Vec<u8>> { gunzip(d) }
+// A minimal bump allocator is used in this crate (no free), so large layer
+// buffers are recycled through a single scratch vector instead of allocating
+// fresh copies on every gunzip/tar step.
+static mut DECOMP: Option<Vec<u8>> = None;
+pub use crate::roots::ROOTS_GZ_B64;
 fn gunzip(d: &[u8]) -> Option<Vec<u8>> {
     if d.len() < 18 || d[0] != 0x1f || d[1] != 0x8b || d[2] != 8 { return None; }
     let flg = d[3];
@@ -654,13 +870,15 @@ struct PullResult { image: Option<Vec<u8>>, argv: Vec<Vec<u8>>, env: Vec<Vec<u8>
 
 static mut LAST_IMAGE: Option<Vec<u8>> = None;
 
-fn pull_image(ip: u32, port: u16, repo: &[u8], reference: &[u8]) -> PullResult {
+fn pull_image(ctx0: &NetCtx, host: &[u8], port: u16, repo: &[u8], reference: &[u8]) -> PullResult {
     let mut r = PullResult { image: None, argv: Vec::new(), env: Vec::new(), workdir: b"/".to_vec() };
-    let mut http = match Http::new() { Some(h) => h, None => { e::console_write(b"[reg] no net eps\n"); return r; } };
+    let mut ctx = ctx0.clone();
+    let mut http = Http::empty();
+    if !http.init() { e::console_write(b"[reg] no net eps\n"); return r; }
     // 1) manifest
     let mut p = Vec::new();
     p.extend_from_slice(b"/v2/"); p.extend_from_slice(repo); p.extend_from_slice(b"/manifests/"); p.extend_from_slice(reference);
-    let mut man = match http.get(ip, port, &p) { Some(m) => m, None => { e::console_write(b"[reg] manifest fail\n"); return r; } };
+    let mut man = match http.get(&mut ctx, host, port, &p) { Some(m) => m, None => { e::console_write(b"[reg] manifest fail\n"); return r; } };
     let mj = match parse_json(&man) { Some(v) => v, None => { e::console_write(b"[reg] manifest json fail\n"); return r; } };
     let mut layer_digests: Vec<Vec<u8>> = Vec::new();
     let mut cfg_digest: Vec<u8> = Vec::new();
@@ -675,7 +893,7 @@ fn pull_image(ip: u32, port: u16, repo: &[u8], reference: &[u8]) -> PullResult {
         let dg = match pick { Some(d) if !d.is_empty() => d, _ => { e::console_write(b"[reg] no amd64 manifest\n"); return r; } };
         let mut p2 = Vec::new();
         p2.extend_from_slice(b"/v2/"); p2.extend_from_slice(repo); p2.extend_from_slice(b"/manifests/"); p2.extend_from_slice(&dg);
-        man = match http.get(ip, port, &p2) { Some(m) => m, None => return r };
+        man = match http.get(&mut ctx, host, port, &p2) { Some(m) => m, None => return r };
         match parse_json(&man) { Some(v) => { r_image_fill(&v, &mut layer_digests, &mut cfg_digest); } None => { e::console_write(b"[reg] manifest2 json fail\n"); return r; } }
     } else {
         r_image_fill(&mj, &mut layer_digests, &mut cfg_digest);
@@ -685,7 +903,7 @@ fn pull_image(ip: u32, port: u16, repo: &[u8], reference: &[u8]) -> PullResult {
     if !cfg_digest.is_empty() {
         let mut p3 = Vec::new();
         p3.extend_from_slice(b"/v2/"); p3.extend_from_slice(repo); p3.extend_from_slice(b"/blobs/"); p3.extend_from_slice(&cfg_digest);
-        if let Some(cb) = http.get(ip, port, &p3) {
+        if let Some(cb) = http.get(&mut ctx, host, port, &p3) {
             if !verify_digest(&cb, &cfg_digest) { e::console_write(b"[reg] config digest mismatch\n"); return r; }
             if let Some(cj) = parse_json(&cb) {
                 if let Some(c) = cj.get(b"config") {
@@ -703,7 +921,7 @@ fn pull_image(ip: u32, port: u16, repo: &[u8], reference: &[u8]) -> PullResult {
     for dg in layer_digests.iter() {
         let mut p4 = Vec::new();
         p4.extend_from_slice(b"/v2/"); p4.extend_from_slice(repo); p4.extend_from_slice(b"/blobs/"); p4.extend_from_slice(dg);
-        let blob = match http.get(ip, port, &p4) { Some(b) => b, None => { e::console_write(b"[reg] layer fetch fail\n"); return r; } };
+        let blob = match http.get(&mut ctx, host, port, &p4) { Some(b) => b, None => { e::console_write(b"[reg] layer fetch fail\n"); return r; } };
         if !verify_digest(&blob, dg) { e::console_write(b"[reg] digest mismatch\n"); return r; }
         e::console_write(b"[reg] layer "); putn(blob.len() as u64); e::console_write(b" digest ok\n");
         let tar = if blob.len() > 2 && blob[0] == 0x1f && blob[1] == 0x8b { match gunzip(&blob) { Some(t) => t, None => { e::console_write(b"[reg] gunzip fail\n"); return r; } } } else { blob };
@@ -763,7 +981,8 @@ fn parse_ip(host: &[u8]) -> Option<u32> {
 // length-prefixed message over a TCP connection to the resolver, parses the
 // answer section (with name compression) for the first A record.
 fn dns_query(server: u32, port: u16, name: &[u8]) -> Option<u32> {
-    let mut http = Http::new()?;
+    let mut http = Http::empty();
+    if !http.init() { return None; }
     let mut spec = [0u8; 40];
     let pre = b"connect:";
     spec[..pre.len()].copy_from_slice(pre);
@@ -781,9 +1000,12 @@ fn dns_query(server: u32, port: u16, name: &[u8]) -> Option<u32> {
     let mut pd = [0u8; 6]; let mut pn = 0usize; let mut pv = port;
     while pv > 0 { pd[pn] = b'0' + (pv % 10) as u8; pn += 1; pv /= 10; }
     for k in (0..pn).rev() { spec[sl] = pd[k]; sl += 1; }
-    if !e::tcp_open(http.req, http.rep, &spec[..sl]) { return None; }
+    if !e::tcp_open(http.req, http.rep, &spec[..sl]) { e::console_write(b"[reg] dns open fail\n"); return None; }
     let mut tries = 0u64;
-    while !e::tcp_connected(http.req, http.rep) { e::sleep(2); tries += 1; if tries > 1500 { e::tcp_close(http.req, http.rep); return None; } }
+    while !e::tcp_connected(http.req, http.rep) {
+        e::sleep(2); tries += 1;
+        if tries > 1500 { e::tcp_close(http.req, http.rep); return None; }
+    }
     // Build query.
     let mut q: Vec<u8> = Vec::new();
     q.extend_from_slice(&[0x12, 0x34, 0x01, 0x00]); // id, RD
@@ -800,16 +1022,18 @@ fn dns_query(server: u32, port: u16, name: &[u8]) -> Option<u32> {
     msg.extend_from_slice(&q);
     let mut off = 0usize;
     while off < msg.len() {
-        let n = core::cmp::min(msg.len() - off, http.buf.len());
-        http.buf.as_mut_slice()[..n].copy_from_slice(&msg[off..off + n]);
-        let w = e::tcp_write(http.req, http.rep, &http.buf, n);
+        let b = http.buf.as_mut().unwrap();
+        let n = core::cmp::min(msg.len() - off, b.len());
+        b.as_mut_slice()[..n].copy_from_slice(&msg[off..off + n]);
+        let w = e::tcp_write(http.req, http.rep, b, n);
         if w == 0 { e::sleep(1); } else { off += w as usize; }
     }
     // Read 2-byte length + reply.
     let mut resp: Vec<u8> = Vec::new();
     let mut idle = 0u64;
     loop {
-        let r = e::tcp_read(http.req, http.rep, &http.buf, http.buf.len()) as usize;
+        let b = http.buf.as_mut().unwrap();
+        let r = e::tcp_read(http.req, http.rep, b, b.len()) as usize;
         if r == 0 {
             idle += 1;
             if resp.len() >= 2 {
@@ -821,7 +1045,7 @@ fn dns_query(server: u32, port: u16, name: &[u8]) -> Option<u32> {
             continue;
         }
         idle = 0;
-        resp.extend_from_slice(&http.buf.as_slice()[..r]);
+        resp.extend_from_slice(&http.buf.as_ref().unwrap().as_slice()[..r]);
     }
     e::tcp_close(http.req, http.rep);
     if resp.len() < 14 { return None; }
@@ -861,39 +1085,58 @@ fn dns_query(server: u32, port: u16, name: &[u8]) -> Option<u32> {
     None
 }
 
-/// Resolve a pull request: lines "host:port", "repo:tag", optional "dns=ip:port"
-/// (when the host is a DNS name rather than an IPv4 literal).
-fn parse_pull_req(b: &[u8]) -> Option<(u32, u16, Vec<u8>, Vec<u8>)> {
-    let mut lines = b.split(|&c| c == 0 || c == b'\n');
-    let ep = lines.clone().find(|s| !s.is_empty() && !s.starts_with(b"dns=") && !s.starts_with(b"host="))?;
-    // optional overrides
+/// Resolve a pull request. Lines (any order):
+///   [https:]host:port          registry endpoint (port 443 implies TLS)
+///   repo:tag                   image reference
+///   host=<name>                SNI/Host name override when the endpoint is an IP
+///   dns=<ip:port>              resolver for host names (RFC 1035 over TCP)
+///   proxy=<ip:port>            HTTP CONNECT proxy (TLS through the proxy)
+/// Returns (ctx, host, port, repo, reference).
+fn parse_pull_req(b: &[u8]) -> Option<(NetCtx, Vec<u8>, u16, Vec<u8>, Vec<u8>)> {
+    let ep_line = b.split(|&c| c == 0 || c == b'\n').find(|s| !s.is_empty() && !s.starts_with(b"dns=") && !s.starts_with(b"host=") && !s.starts_with(b"proxy="))?;
     let mut dns: Option<(Vec<u8>, u16)> = None;
     let mut host_override: Option<Vec<u8>> = None;
+    let mut proxy_hostport: Option<(Vec<u8>, u16)> = None;
     for l in b.split(|&c| c == 0 || c == b'\n' || c == b' ') {
         if let Some(rest) = l.strip_prefix(b"dns=") { dns = parse_hostport(rest); }
         else if let Some(rest) = l.strip_prefix(b"host=") { host_override = Some(rest.to_vec()); }
+        else if let Some(rest) = l.strip_prefix(b"proxy=") { proxy_hostport = parse_hostport(rest); }
     }
+    let (ep, explicit_scheme) = if let Some(rest) = ep_line.strip_prefix(b"https://") { (rest, Some(true)) }
+        else if let Some(rest) = ep_line.strip_prefix(b"http://") { (rest, Some(false)) }
+        else if let Some(rest) = ep_line.strip_prefix(b"https:") { (rest, Some(true)) }
+        else if let Some(rest) = ep_line.strip_prefix(b"http:") { (rest, Some(false)) }
+        else { (ep_line, None) };
+    let (ep_host, ep_port) = parse_hostport(ep)?;
     let (host, port) = match host_override {
-        Some(h) => { let p = ep.iter().rposition(|&c| c == b':')?; let mut pv = 0u16; for &c in &ep[p+1..] { if c.is_ascii_digit() { pv = pv * 10 + (c - b'0') as u16; } } (h, if pv != 0 { pv } else { 80 }) }
-        None => parse_hostport(ep)?,
+        Some(h) => (h, ep_port),
+        None => (ep_host, ep_port),
     };
-    let ip = match parse_ip(&host) {
-        Some(x) => x,
-        None => {
-            // DNS name: resolve via the dns= resolver (or the registry host itself).
-            let (ds, dp): (Vec<u8>, u16) = dns.clone().or_else(|| parse_hostport(ep)).unwrap_or_else(|| (Vec::new(), 0));
-            if ds.is_empty() || dp == 0 { return None; }
-            let d_ip = match parse_ip(&ds) { Some(x) => x, None => return None };
-            let resolved = dns_query(d_ip, dp, &host)?;
-            resolved
+    let https = explicit_scheme.unwrap_or(port == 443);
+    let dns_pair = match dns {
+        Some((ds, dp)) => match parse_ip(&ds) { Some(ip) => Some((ip, dp)), None => None },
+        None => None,
+    };
+    let proxy = match proxy_hostport {
+        Some((ps, pp)) => {
+            // proxy must be an IPv4 literal or resolvable via dns=
+            let pip = match parse_ip(&ps) {
+                Some(ip) => Some(ip),
+                None => match dns_pair { Some((d, dp)) => dns_query(d, dp, &ps), None => None },
+            };
+            match pip { Some(ip) => Some((ip, pp)), None => return None }
         }
+        None => None,
     };
-    let rp = lines.find(|s| !s.is_empty() && *s != ep && !s.starts_with(b"dns=") && !s.starts_with(b"host="))?;
+    let ctx = NetCtx { https, proxy, dns: dns_pair, token: None };
+    // The host must either be an IPv4 literal or resolvable when not using a proxy
+    // (with a proxy the CONNECT target is resolved by the proxy).
+    let rp = b.split(|&c| c == 0 || c == b'\n').find(|s| !s.is_empty() && s != &ep_line && !s.starts_with(b"dns=") && !s.starts_with(b"host=") && !s.starts_with(b"proxy="))?;
     let (repo, reference) = match rp.iter().rposition(|&c| c == b':') {
         Some(i) => (rp[..i].to_vec(), rp[i+1..].to_vec()),
         None => (rp.to_vec(), b"latest".to_vec()),
     };
-    Some((ip, port, repo, reference))
+    Some((ctx, host, port, repo, reference))
 }
 
 /// Handle a registry session request. `out_region` is the server's
@@ -902,7 +1145,7 @@ pub fn registry_handle(op: u32, data: Option<&[u8]>, out_slot: Option<usize>) ->
     match op {
         x if x == SOP_PULL_SIZE || x == SOP_PULL => {
             let b = data.ok_or(22u32)?;
-            let (ip, port, repo, reference) = parse_pull_req(e::rd_cstr(b, 0)).ok_or(22u32)?;
+            let (ctx, host, port, repo, reference) = parse_pull_req(e::rd_cstr(b, 0)).ok_or(22u32)?;
             // SOP_PULL reuses the bytes downloaded by the preceding SOP_PULL_SIZE
             // (one network pull per session request pair).
             let cached = unsafe { LAST_IMAGE.as_ref().map(|i| i.len()) };
@@ -915,7 +1158,7 @@ pub fn registry_handle(op: u32, data: Option<&[u8]>, out_slot: Option<usize>) ->
                 out[..img.len()].copy_from_slice(&img);
                 return Ok(img.len() as u64);
             }
-            let res = pull_image(ip, port, &repo, &reference);
+            let res = pull_image(&ctx, &host, port, &repo, &reference);
             let img = res.image.ok_or(5u32)?;
             if op == SOP_PULL_SIZE { let n = img.len() as u64; unsafe { LAST_IMAGE = Some(img); } return Ok(n); }
             let slot = out_slot.ok_or(19u32)?;
