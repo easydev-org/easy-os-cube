@@ -28,7 +28,7 @@ rm -rf "$OUT"; mkdir -p "$OUT/w"
 LIB="$EASYRT/target/$TGT/release/libeasyrt.rlib"
 [ -f "$LIB" ] || LIB="$EASYRT/target/$TGT/debug/libeasyrt.rlib"
 [ -f "$LIB" ] || { echo "no easyrt rlib"; exit 1; }
-for b in zonecomp displaysrv; do
+for b in zonecomp gpud displaysrv; do
   rustc --edition 2021 --target $TGT $CFLAGS --extern easyrt="$LIB" \
     -o "$OUT/$b" "$S/desktop_rs/src/bin/$b.rs" 2>&1 | grep -E "^error" -A6 | head -20 || true
   [ -x "$OUT/$b" ] || { echo "$b build failed"; exit 1; }
@@ -39,6 +39,7 @@ out = sys.argv[1]
 def arr(b): return ",".join(str(x) for x in b)
 zc = open(os.path.join(out, "zonecomp"), "rb").read()
 ds = open(os.path.join(out, "displaysrv"), "rb").read()
+gd = open(os.path.join(out, "gpud"), "rb").read()
 src = r'''#![no_std]
 #![no_main]
 #![allow(unsafe_code)]
@@ -46,6 +47,7 @@ extern crate alloc;
 use easyrt as e;
 const ZONECOMP: &[u8] = &[@ZC@];
 const DISPLAYSRV: &[u8] = &[@DS@];
+const GPUD: &[u8] = &[@GD@];
 const W: usize = 64;
 const H: usize = 48;
 const PAGES: u64 = 3;
@@ -67,7 +69,7 @@ fn main() -> ! {
         let _ = e::start_task(za);
         if e::wait(za) != 0 { e::console_write(b"[desk] COMP_FAIL\n"); e::exit(1); }
     }
-    // 2) display server: holds the only GPU device cap + both zone fbs (RO)
+    // 2) GPU backend (gpud): the ONLY task holding the virtio-gpu device cap
     let gpu_dev = {
         let mut found = usize::MAX;
         let mut i = 0u64;
@@ -84,22 +86,36 @@ fn main() -> ! {
         found
     };
     if gpu_dev == usize::MAX { e::console_write(b"[desk] no virtio-gpu device\n"); e::exit(1); }
-    let dpid = match e::spawn_suspended(DISPLAYSRV) { Some(p) => p, None => e::exit(1) };
-    let _ = e::cap_copy_named(gpu_dev, dpid as usize, e::CAP_READ | e::CAP_WRITE, b"gpu-device");
+    let gpid = match e::spawn_suspended(GPUD) { Some(p) => p, None => e::exit(1) };
+    let _ = e::cap_copy_named(gpu_dev, gpid as usize, e::CAP_READ | e::CAP_WRITE, b"gpu-device");
     if let Some(q) = e::create_shared_page(e::CAP_READ | e::CAP_WRITE | e::CAP_GRANT) {
-        let _ = e::cap_copy_named(q, dpid as usize, e::CAP_READ | e::CAP_WRITE, b"gpu-queue");
+        let _ = e::cap_copy_named(q, gpid as usize, e::CAP_READ | e::CAP_WRITE, b"gpu-queue");
     }
-    let _ = e::cap_copy_named(fb_a, dpid as usize, e::CAP_READ, b"fb-zone-a");
-    let _ = e::cap_copy_named(fb_b, dpid as usize, e::CAP_READ, b"fb-zone-b");
+    let greq = match e::create_endpoint(e::CAP_SEND | e::CAP_RECV | e::CAP_GRANT) { Some(s) => s, None => e::exit(1) };
+    let grep = match e::create_endpoint(e::CAP_SEND | e::CAP_RECV | e::CAP_GRANT) { Some(s) => s, None => e::exit(1) };
+    let _ = e::cap_copy_named(greq, gpid as usize, e::CAP_RECV, b"gpud-req-recv");
+    let _ = e::cap_copy_named(grep, gpid as usize, e::CAP_SEND, b"gpud-rep-send");
+    if let Some(sp) = e::build_startup_page(&[b"gpud"], &[], &[]) { let _ = e::map_into(gpid as usize, sp, e::STARTUP_VA); }
+    let _ = e::start_task(gpid);
+    e::sleep(20);
+    // 3) display front-end: no GPU device; registers zone fbs with gpud
+    let dpid = match e::spawn_suspended(DISPLAYSRV) { Some(p) => p, None => e::exit(1) };
+    // displaysrv forwards the region caps to gpud, so it needs GRANT (and only
+    // READ: it can pass read-only authority, never write).
+    let _ = e::cap_copy_named(fb_a, dpid as usize, e::CAP_READ | e::CAP_GRANT, b"fb-zone-a");
+    let _ = e::cap_copy_named(fb_b, dpid as usize, e::CAP_READ | e::CAP_GRANT, b"fb-zone-b");
+    let _ = e::cap_copy_named(greq, dpid as usize, e::CAP_SEND, b"gpud-req-send");
+    let _ = e::cap_copy_named(grep, dpid as usize, e::CAP_RECV, b"gpud-rep-recv");
     let dreq = match e::create_endpoint(e::CAP_SEND | e::CAP_RECV | e::CAP_GRANT) { Some(s) => s, None => e::exit(1) };
     let drep = match e::create_endpoint(e::CAP_SEND | e::CAP_RECV | e::CAP_GRANT) { Some(s) => s, None => e::exit(1) };
     let _ = e::cap_copy_named(dreq, dpid as usize, e::CAP_RECV, b"display-req-recv");
     let _ = e::cap_copy_named(drep, dpid as usize, e::CAP_SEND, b"display-rep-send");
-    let wb = b"64"; let hb = b"48"; let la = b"a"; let lb = b"b";
-    if let Some(sp) = e::build_startup_page(&[b"displaysrv", wb, hb, la, lb], &[], &[]) { let _ = e::map_into(dpid as usize, sp, e::STARTUP_VA); }
+    let bn = b"virtio-gpu"; let wb = b"64"; let hb = b"48"; let la = b"a"; let lb = b"b";
+    if let Some(sp) = e::build_startup_page(&[b"displaysrv", bn, wb, hb, la, lb], &[], &[]) { let _ = e::map_into(dpid as usize, sp, e::STARTUP_VA); }
     let _ = e::start_task(dpid);
     let req_id = match e::cap_objid(dreq) { Some(x) => x, None => e::exit(1) };
     let rep_id = match e::cap_objid(drep) { Some(x) => x, None => e::exit(1) };
+    e::sleep(30);
     // 3) switcher client: show a, show b, show a, query
     let mut ok = true;
     let seq: [(u64, &[u8]); 4] = [(0, b"switch a->res1"), (1, b"switch b->res2"), (0, b"switch a->res1"), (0xFFFF, b"query=1")];
@@ -138,7 +154,7 @@ unsafe impl core::alloc::GlobalAlloc for Bump {
 static ALLOC: Bump = Bump;
 e::easy_entry!(main);
 '''
-src = src.replace("@ZC@", arr(zc)).replace("@DS@", arr(ds))
+src = src.replace("@ZC@", arr(zc)).replace("@DS@", arr(ds)).replace("@GD@", arr(gd))
 open(os.path.join(out, "launch.rs"), "w").write(src)
 PY
 rustc --edition 2021 --target $TGT $CFLAGS --extern easyrt="$LIB" -o "$OUT/launch" "$OUT/launch.rs" 2>&1 | grep -E "^error" -A8 | head -20 || true

@@ -17,3 +17,7 @@ easyrt = { workspace = true }
 [[bin]]
 name = "displaysrv"
 path = "src/bin/displaysrv.rs"
+
+[[bin]]
+name = "gpud"
+path = "src/bin/gpud.rs"
