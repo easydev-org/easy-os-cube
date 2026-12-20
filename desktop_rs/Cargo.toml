@@ -13,3 +13,7 @@ path = "src/bin/displaymux.rs"
 
 [dependencies]
 easyrt = { workspace = true }
+
+[[bin]]
+name = "displaysrv"
+path = "src/bin/displaysrv.rs"
