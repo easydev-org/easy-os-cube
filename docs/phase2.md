@@ -35,10 +35,15 @@ terminal endpoints granted by its launcher/zone manager.
 * Certificate validation: `cube_rs/src/roots.rs` embeds the Mozilla CA bundle
   (121 roots from the build host's `/etc/ssl/certs/ca-certificates.crt`, gzip +
   base64), validated with webpki (chain, signature, hostname, validity).
-* Randomness: `getrandom` custom provider backed by `RDRAND`
-  (`tls::fill_random`). Time: the guest has no RTC, so `GuestTime` uses the
-  build-time epoch (`CUBE_BUILD_UNIX` injected by the test script) plus the
-  monotonic clock.
+* Randomness: `getrandom` custom provider (`tls::fill_random`). It first asks
+  the ring-3 **virtio-rng service** (`rngd/`, virtio-mmio device id 4) over the
+  named endpoints `rng-req-send` / `rng-rep-recv` (client sends `len` with a
+  SharedBuffer cap, rngd fills it from the device via its `rng-queue` DMA page
+  and replies `len`), logging `[tls] rng: virtio-rng`; if the device/service
+  is absent it falls back to `RDRAND` (`[tls] rng: rdrand fallback`).
+* Time: the guest has no RTC, so `GuestTime` uses the boot-time wall clock
+  injected by the launcher through the startup-page env `CUBE_BOOT_UNIX`
+  (falling back to the build epoch `CUBE_BUILD_UNIX`), plus the monotonic clock.
 * Transport: easyrt netstack TCP terminal, optional HTTP `CONNECT` proxy
   (`proxy=ip:port`), chunked/Content-Length decoding, redirects (301/302/303/
   307/308, including cross-host CDN redirects) and Bearer-token auth
@@ -97,7 +102,21 @@ CUBE_PULL_REQ=$'https://registry-1.docker.io:443\nproxy=<ip>:7890\n@REPO@:latest
 bash tests/run_phase2_registry.sh
 ```
 
+## Service (`rngd/`)
+
+`rngd` is a ring-3 virtio-rng driver + entropy service in the workspace (no
+kernel changes). The launcher finds the virtio-mmio device with device id 4,
+grants `rng-device` (MMIO) and `rng-queue` (SharedPage: split virtqueue +
+DMA scratch) plus the `rng-req-recv` / `rng-rep-send` endpoints, and grants
+`cube` the `rng-req-send` / `rng-rep-recv` client ends.
+
+## Test isolation
+
+Every test script exports `QTEST_ID` (derived from `CUBE_OUT`); the local QEMU
+shim copies kernel/initrd into `/tmp/qtest_$QTEST_ID` in the pod and cleans up
+only that directory's QEMU process. The registry test runs its host mirror in
+`/tmp/qtest_$QTEST_ID` and stops it by PID, so concurrent test runs no longer
+clobber each other's files or kill each other's processes.
+
 ## Not done yet
-- in-guest virtio-rng service (currently RDRAND) and boot-time injection of the
-  wall clock (currently build epoch + monotonic clock).
 - image cache/GC beyond the single last-pulled image.

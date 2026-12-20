@@ -24,9 +24,22 @@ pub struct Resp {
 /// Base Unix time compiled into the image (the guest has no RTC; see module doc).
 const DEFAULT_UNIX: u64 = 1797744472;
 fn unix_now() -> u64 {
-    let base = option_env!("CUBE_BUILD_UNIX")
+    // Prefer the boot-time wall clock injected by the launcher via the startup
+    // page env (CUBE_BOOT_UNIX); fall back to the build epoch.
+    let mut base = option_env!("CUBE_BUILD_UNIX")
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(DEFAULT_UNIX);
+    for i in 0..e::startup_env_count() {
+        let mut tmp = [0u8; 64];
+        let n = e::startup_env(i, &mut tmp);
+        let v = &tmp[..n];
+        if let Some(rest) = v.strip_prefix(b"CUBE_BOOT_UNIX=") {
+            let mut b = 0u64;
+            let mut ok = false;
+            for &c in rest { if c.is_ascii_digit() { b = b.saturating_mul(10).saturating_add((c - b'0') as u64); ok = true; } }
+            if ok && b > 1_500_000_000 { base = b; }
+        }
+    }
     base.saturating_add(e::clock_ns() / 1_000_000_000)
 }
 
@@ -478,7 +491,33 @@ pub extern "C" fn __stack_chk_fail() -> ! {
 }
 
 /// RDRAND-based entropy for the custom getrandom provider.
+/// Request `dest.len()` bytes from the ring-3 virtio-rng service (`rngd`) via
+/// the named endpoints granted by init. Returns true on success.
+fn rngd_fill(dest: &mut [u8]) -> bool {
+    let req_ep = match e::endpoint_named(b"rng-req-send") { Some(v) => v, None => return false };
+    let rep_ep = match e::endpoint_named(b"rng-rep-recv") { Some(v) => v, None => return false };
+    let n = core::cmp::min(dest.len(), 4096);
+    if n == 0 { return true; }
+    let mut buf = match e::SharedBuffer::create(n) { Some(b) => b, None => return false };
+    let mut off = 0usize;
+    while off < dest.len() {
+        let n = core::cmp::min(dest.len() - off, n);
+        e::send_cap(req_ep, n as u64, buf.cap_slot());
+        let got = e::recv(rep_ep) as usize;
+        if got == 0 || got > n { return false; }
+        dest[off..off + got].copy_from_slice(&buf.as_slice()[..got]);
+        off += got;
+    }
+    true
+}
+
 pub fn fill_random(dest: &mut [u8]) -> Result<(), getrandom::Error> {
+    static mut RNG_SRC: u8 = 0;
+    if rngd_fill(dest) {
+        unsafe { if RNG_SRC == 0 { RNG_SRC = 1; e::console_write(b"[tls] rng: virtio-rng\n"); } }
+        return Ok(());
+    }
+    unsafe { if RNG_SRC == 0 { RNG_SRC = 2; e::console_write(b"[tls] rng: rdrand fallback\n"); } }
     let mut i = 0usize;
     while i < dest.len() {
         let val: u64;

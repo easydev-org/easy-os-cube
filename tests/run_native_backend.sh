@@ -12,6 +12,8 @@ EASYRT="${EASYRT:-/root/easy-os-userland/build/deps/easy-os-easyrt}"
 KERNEL="${EASY_KERNEL:-/root/easy-os-kernel}/build/kernel.elf"
 TGT=x86_64-unknown-none
 OUT="${CUBE_OUT:-/tmp/cube_native_backend}"
+QTEST_ID="${QTEST_ID:-$(basename "$OUT" | tr -c 'A-Za-z0-9_-' '_')}"
+export QTEST_ID
 EXPECT="${EXPECT:-NATIVE_OK}"
 export PATH="$HOME/.cargo/bin:$PATH"
 CFLAGS="-C panic=abort -C relocation-model=pic -C opt-level=2 -C debuginfo=0 -C link-arg=-nostdlib -C link-arg=-static -C link-arg=-no-pie -C link-arg=--image-base=0x8000000000 -C link-arg=--build-id=none"

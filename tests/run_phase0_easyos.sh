@@ -10,6 +10,8 @@ REALROOT="${REALROOT:-/tmp/realroot}"
 EASYRT="${EASYRT:-/root/easy-os-userland/build/deps/easy-os-easyrt}"
 KERNEL="${EASY_KERNEL:-/root/easy-os-kernel}/build/kernel.elf"
 OUT="${CUBE_OUT:-/tmp/cube_phase0_easyos}"
+QTEST_ID="${QTEST_ID:-$(basename "$OUT" | tr -c 'A-Za-z0-9_-' '_')}"
+export QTEST_ID
 TGT=x86_64-unknown-none
 export PATH="$HOME/.cargo/bin:$PATH"
 rm -rf "$OUT"; mkdir -p "$OUT/rootfs" "$OUT/embed" "$OUT/w"

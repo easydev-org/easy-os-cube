@@ -18,6 +18,8 @@ EASYRT="${EASYRT:-/root/easy-os-userland/build/deps/easy-os-easyrt}"
 KERNEL="${EASY_KERNEL:-/root/easy-os-kernel}/build/kernel.elf"
 TGT=x86_64-unknown-none
 OUT="${CUBE_OUT:-/tmp/cube_cubectl}"
+QTEST_ID="${QTEST_ID:-$(basename "$OUT" | tr -c 'A-Za-z0-9_-' '_')}"
+export QTEST_ID
 IMG="${IMG:-/tmp/oci_busybox/rootfs.img}"
 EXPECT="${EXPECT:-CUBECTL_OK}"
 export PATH="$HOME/.cargo/bin:$PATH"

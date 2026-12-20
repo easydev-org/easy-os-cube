@@ -9,6 +9,8 @@ set -eu
 HERE="$(cd "$(dirname "$0")" && pwd)"
 S="$(cd "$HERE/.." && pwd)"
 OUT="${CUBE_OUT:-/tmp/cube_orch_o3}"
+QTEST_ID="${QTEST_ID:-$(basename "$OUT" | tr -c 'A-Za-z0-9_-' '_')}"
+export QTEST_ID
 IMG="${IMG:-/tmp/oci_busybox/rootfs.img}"
 KERNEL="${EASY_KERNEL:-/root/easy-os-kernel}/build/kernel.elf"
 EASYRT="${EASYRT:-/root/easy-os-userland/build/deps/easy-os-easyrt}"

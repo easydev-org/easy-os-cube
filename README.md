@@ -9,7 +9,8 @@ Everything lives in ring 3; the microkernel only provides mechanism.
 |---|---|
 | `linuxserver/` | Linux ABI translation server. Runs inside a container zone; its VFS lower layer is an easyos fs-server session (`FsSession`), the writable upper layer is an in-memory overlay. |
 | `imagefs_rs/` | Read-only image filesystem server: serves an OCI/rootfs layer tree over the `FsSession` protocol (`SOP_SIZE/READ/STAT/SET_ROOT` + `READDIR`/`READLINK`). |
-| `cube_rs/` | easy-cube control server: registry pull, Dockerfile builder, container runtime, declarative orchestration (one server, several session interfaces). |
+| `cube_rs/` | easy-cube control server: registry pull (HTTP/TLS), Dockerfile builder, container runtime, declarative orchestration (one server, several session interfaces). |
+| `rngd/` | Ring-3 virtio-rng driver + entropy service; `cube_rs` uses it for TLS randomness with RDRAND fallback. |
 | `tools/` | Host-side helpers: OCI layer packing, rootfs image generation, test drivers. |
 | `tests/` | End-to-end tests (base-linux and easyos KVM). |
 

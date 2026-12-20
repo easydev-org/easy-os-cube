@@ -9,6 +9,8 @@ S="$(cd "$HERE/.." && pwd)"
 REALROOT="${REALROOT:-/tmp/realroot}"
 EASYRT="${EASYRT:-/root/easy-os-userland/build/deps/easy-os-easyrt}"
 OUT="${CUBE_OUT:-/tmp/cube_phase0_linux}"
+QTEST_ID="${QTEST_ID:-$(basename "$OUT" | tr -c 'A-Za-z0-9_-' '_')}"
+export QTEST_ID
 CMDS="${*:-}"
 export PATH="$HOME/.cargo/bin:$PATH"
 TGT=x86_64-unknown-linux-gnu

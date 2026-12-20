@@ -21,6 +21,8 @@ KERNEL="${EASY_KERNEL:-/root/easy-os-kernel}/build/kernel.elf"
 SERVERS="${SERVERS:-/root/easy-os-userland/build/deps/easy-os-servers}"
 TGT=x86_64-unknown-none
 OUT="${CUBE_OUT:-/tmp/cube_phase2_registry}"
+QTEST_ID="${QTEST_ID:-$(basename "$OUT" | tr -c 'A-Za-z0-9_-' '_')}"
+export QTEST_ID
 SRC_IMG="${SRC_IMG:-/tmp/oci_busybox}"
 TINY_IMG="${TINY_IMG:-0}"
 PORT="${REG_PORT:-$(python3 -c "import socket;s=socket.socket();s.bind(('127.0.0.1',0));print(s.getsockname()[1]);s.close()")}"
@@ -238,6 +240,31 @@ CEOF
 ( cd "$OUT/w/cube" && CUBE_BUILD_UNIX="$(date -u +%s)" CUBE_IMAGEFS="$OUT/w/imagefs/target/$TGT/release/imagefs" CUBE_LINUXSERVER="$OUT/w/lsrv/target/$TGT/release/linuxserver" cargo build --release --offline 2>&1 | grep -E "^error" -A8 | head -30 || true )
 [ -x "$OUT/w/cube/target/$TGT/release/cube" ] || { echo "cube_rs build failed"; exit 1; }
 
+# Build rngd (ring-3 virtio-rng driver service; optional, harmless if absent).
+mkdir -p "$OUT/w/rngd/src" "$OUT/w/rngd/.cargo"
+cp "$S/rngd/src/main.rs" "$OUT/w/rngd/src/"
+cat > "$OUT/w/rngd/Cargo.toml" <<CEOF
+[package]
+name = "rngd"
+version = "0.1.0"
+edition = "2021"
+[[bin]]
+name = "rngd"
+path = "src/main.rs"
+[dependencies]
+easyrt = { path = "$EASYRT" }
+[profile.release]
+opt-level = 2
+CEOF
+cat > "$OUT/w/rngd/.cargo/config.toml" <<'CEOF'
+[build]
+target = "x86_64-unknown-none"
+[target.x86_64-unknown-none]
+rustflags = ["-C","panic=abort","-C","relocation-model=pic","-C","opt-level=2","-C","debuginfo=0","-C","link-arg=-nostdlib","-C","link-arg=-static","-C","link-arg=-no-pie","-C","link-arg=--image-base=0x8000000000","-C","link-arg=--build-id=none"]
+CEOF
+( cd "$OUT/w/rngd" && cargo build --release --offline 2>&1 | grep -E "^error" -A6 | head -20 || true )
+[ -x "$OUT/w/rngd/target/$TGT/release/rngd" ] || { echo "rngd build failed"; exit 1; }
+
 if [ "$TINY_IMG" = "1" ]; then
   # Synthetic tiny image: a static /hello ELF + dirs, packaged as a gzipped tar layer.
   TI="$OUT/tinyimg"; mkdir -p "$TI/root"
@@ -370,16 +397,18 @@ if [ -n "${QEMU_HOST:-}" ]; then
   # QEMU runs in another container/pod: its slirp 10.0.2.2 is that pod's loopback,
   # so run the registry mirror there too.
   export KUBECONFIG="${KUBECONFIG:-/root/.kube/config}"
-  timeout 30 kubectl -n sandbox exec "$QEMU_HOST" -- mkdir -p /tmp/q_reg >/dev/null 2>&1
-  timeout 30 kubectl -n sandbox cp "$OUT/registry_host.py" "$QEMU_HOST:/tmp/q_reg/registry_host.py" >/dev/null 2>&1
-  timeout 30 kubectl -n sandbox cp "$OUT/reg_map.json" "$QEMU_HOST:/tmp/q_reg/reg_map.json" >/dev/null 2>&1
+  # Per-test pod scratch dir so concurrent runs never share files or processes.
+  QDIR="/tmp/qtest_$QTEST_ID"
+  timeout 30 kubectl -n sandbox exec "$QEMU_HOST" -- mkdir -p "$QDIR" >/dev/null 2>&1
+  timeout 30 kubectl -n sandbox cp "$OUT/registry_host.py" "$QEMU_HOST:$QDIR/registry_host.py" >/dev/null 2>&1
+  timeout 30 kubectl -n sandbox cp "$OUT/reg_map.json" "$QEMU_HOST:$QDIR/reg_map.json" >/dev/null 2>&1
   rm -rf "$OUT/qsrc"; mkdir -p "$OUT/qsrc/root"
   cp "$SRC_IMG/config.json" "$SRC_IMG"/layer*.tar "$OUT/qsrc/root/" 2>/dev/null || true
-  timeout 30 kubectl -n sandbox exec "$QEMU_HOST" -- rm -rf /tmp/q_reg/root >/dev/null 2>&1 || true
-  timeout 60 kubectl -n sandbox cp "$OUT/qsrc/root" "$QEMU_HOST:/tmp/q_reg/root" >/dev/null 2>&1
-  timeout 30 kubectl -n sandbox exec "$QEMU_HOST" -- python3 -c "import json; m=json.load(open('/tmp/q_reg/reg_map.json')); m['src']='/tmp/q_reg/root'; json.dump(m, open('/tmp/q_reg/reg_map.json','w'))" >/dev/null 2>&1
-  timeout 60 kubectl -n sandbox exec "$QEMU_HOST" -- bash -c 'cd /tmp/q_reg && setsid python3 registry_host.py /tmp/q_reg library/testimg </dev/null > /tmp/q_reg/host.log 2>&1 & echo started' 2>&1 | tail -1
-  RHP=1
+  timeout 30 kubectl -n sandbox exec "$QEMU_HOST" -- rm -rf "$QDIR/root" >/dev/null 2>&1 || true
+  timeout 60 kubectl -n sandbox cp "$OUT/qsrc/root" "$QEMU_HOST:$QDIR/root" >/dev/null 2>&1
+  timeout 30 kubectl -n sandbox exec "$QEMU_HOST" -- python3 -c "import json,sys; q=sys.argv[1]; m=json.load(open(q+'/reg_map.json')); m['src']=q+'/root'; json.dump(m, open(q+'/reg_map.json','w'))" "$QDIR" >/dev/null 2>&1
+  timeout 60 kubectl -n sandbox exec "$QEMU_HOST" -- bash -c 'cd "$1" && (setsid bash -c "echo \$\$ > \"$1/pid\"; exec python3 registry_host.py \"$1\" library/testimg" </dev/null > "$1/host.log" 2>&1 &) ; sleep 0.3; cat "$1/pid"' -- "$QDIR" > "$OUT/rhp.txt" 2>&1 || true
+  RHP="$(tr -dc '0-9' < "$OUT/rhp.txt")"
   sleep 1
 fi
 sleep 1
@@ -397,17 +426,23 @@ run_args = sys.argv[4:]
 def arr(b): return ",".join(str(x) for x in b)
 cube = open(os.path.join(out, "w/cube/target/x86_64-unknown-none/release/cube"), "rb").read()
 netstack = open(os.path.join(out, "w/netstack/target/x86_64-unknown-none/release/netstack"), "rb").read()
+rngd = open(os.path.join(out, "w/rngd/target/x86_64-unknown-none/release/rngd"), "rb").read()
+boot_unix = os.environ.get("CUBE_BOOT_UNIX") or str(int(__import__("time").time()))
 src = r'''#![no_std]
 #![no_main]
 #![allow(unsafe_code)]
 use easyrt as e;
 const CUBE_ELF: &[u8] = &[CUBE];
 const NETSTACK_ELF: &[u8] = &[NETSTACK];
+const RNGD_ELF: &[u8] = &[RNGD];
+const BOOT_UNIX: &[u8] = b"CUBE_BOOT_UNIX=@BOOTUNIX@";
 const PORT: u64 = @PORT@;
 const REPO: &[u8] = b"@REPO@";
 const RUN_BUNDLE: &[u8] = &[@RUNBUNDLE@];
 fn putn(mut v: u64) { let mut b = [0u8; 20]; let mut n = 0usize; if v == 0 { b[0] = b'0'; n = 1; } while v > 0 { b[n] = b'0' + (v % 10) as u8; n += 1; v /= 10; } for i in 0..n { e::console_put(b[n - 1 - i]); } }
 fn fnv(d: &[u8]) -> u64 { let mut h: u64 = 1469598103934665603; for &x in d { h ^= x as u64; h = h.wrapping_mul(1099511628211); } h }
+static mut RNG_REQ: usize = usize::MAX;
+static mut RNG_REP: usize = usize::MAX;
 fn main() -> ! {
     e::console_write(b"[p2] launcher up\n");
     // ---- netstack ----
@@ -429,6 +464,36 @@ fn main() -> ! {
     }
     if dev_slot == usize::MAX { e::console_write(b"[p2] no net dev\n"); e::exit(1); }
     let _ = e::cap_copy_named(dev_slot, npid as usize, e::CAP_READ | e::CAP_WRITE, b"net-device");
+    // ---- rngd (ring-3 virtio-rng service; virtio-mmio device id 4) ----
+    let mut rng_dev = usize::MAX;
+    let mut i = 0u64;
+    while i < 32 {
+        if let Some(dev) = e::platform_device(i) {
+            if let Some(v) = e::device_map(dev) {
+                if unsafe { core::ptr::read_volatile(v as *const u32) } == 0x7472_6976 {
+                    if unsafe { core::ptr::read_volatile((v + 8) as *const u32) } == 4 { rng_dev = dev; }
+                }
+            }
+        }
+        i += 1;
+    }
+    if rng_dev != usize::MAX {
+        let rpid = match e::spawn_suspended(RNGD_ELF) { Some(p) => p, None => e::exit(1) };
+        let _ = e::cap_copy_named(rng_dev, rpid as usize, e::CAP_READ | e::CAP_WRITE, b"rng-device");
+        if let Some(q) = e::create_shared_page(e::CAP_READ | e::CAP_WRITE | e::CAP_GRANT) {
+            let _ = e::cap_copy_named(q, rpid as usize, e::CAP_READ | e::CAP_WRITE, b"rng-queue");
+        }
+        let rreq = match e::create_endpoint(e::CAP_SEND | e::CAP_RECV | e::CAP_GRANT) { Some(s) => s, None => e::exit(1) };
+        let rrep = match e::create_endpoint(e::CAP_SEND | e::CAP_RECV | e::CAP_GRANT) { Some(s) => s, None => e::exit(1) };
+        let _ = e::cap_copy_named(rreq, rpid as usize, e::CAP_RECV, b"rng-req-recv");
+        let _ = e::cap_copy_named(rrep, rpid as usize, e::CAP_SEND, b"rng-rep-send");
+        if let Some(sp) = e::build_startup_page(&[b"rngd"], &[], &[]) { let _ = e::map_into(rpid as usize, sp, e::STARTUP_VA); }
+        let _ = e::start_task(rpid);
+        unsafe { RNG_REQ = rreq; RNG_REP = rrep; }
+        e::console_write(b"[p2] rngd started\n");
+    } else {
+        e::console_write(b"[p2] no virtio-rng device\n");
+    }
     for k in 0..4u64 {
         if let Some(q) = e::create_shared_page(e::CAP_READ | e::CAP_WRITE | e::CAP_GRANT) {
             let mut nm = [0u8; 20]; let pre = b"scratch-page-rw.";
@@ -451,6 +516,12 @@ fn main() -> ! {
     let ctl = match e::create_endpoint(e::CAP_SEND | e::CAP_RECV | e::CAP_GRANT) { Some(s) => s, None => e::exit(1) };
     let ctl2 = match e::create_endpoint(e::CAP_SEND | e::CAP_RECV | e::CAP_GRANT) { Some(s) => s, None => e::exit(1) };
     let cpid = match e::spawn_suspended(CUBE_ELF) { Some(p) => p, None => e::exit(1) };
+    if unsafe { RNG_REQ } != usize::MAX {
+        let rq = unsafe { RNG_REQ }; let rp = unsafe { RNG_REP };
+        let g3 = e::cap_copy_named(rq, cpid as usize, e::CAP_SEND, b"rng-req-send");
+        let g4 = e::cap_copy_named(rp, cpid as usize, e::CAP_RECV, b"rng-rep-recv");
+        e::console_write(b"[p2] rng grant="); putn(if g3.is_some() {1} else {0}); putn(if g4.is_some() {1} else {0}); e::console_write(b"\n");
+    }
     let g1 = e::cap_copy_named(nreq, cpid as usize, e::CAP_SEND, b"tcp-req-send");
     let g2 = e::cap_copy_named(nrep, cpid as usize, e::CAP_RECV, b"tcp-rep-recv");
     e::console_write(b"[p2] grant tcp-req-send="); putn(if g1.is_some() {1} else {0}); e::console_write(b" tcp-rep-recv="); putn(if g2.is_some() {1} else {0});
@@ -463,7 +534,7 @@ fn main() -> ! {
     let _ = e::cap_copy_named(ctl, cpid as usize, e::CAP_SEND | e::CAP_RECV | e::CAP_GRANT, b"cube-ctl");
     let _ = e::cap_copy_named(out_rgn, cpid as usize, e::CAP_READ | e::CAP_WRITE, b"cube-out");
     let _ = e::cap_copy_named(ctl2, cpid as usize, e::CAP_SEND | e::CAP_RECV | e::CAP_GRANT, b"cube-ctl");
-    if let Some(sp) = e::build_startup_page(&[b"cube"], &[], &[]) { let _ = e::map_into(cpid as usize, sp, e::STARTUP_VA); }
+    if let Some(sp) = e::build_startup_page(&[b"cube"], &[BOOT_UNIX], &[]) { let _ = e::map_into(cpid as usize, sp, e::STARTUP_VA); }
     let _ = e::start_task(cpid);
     e::console_write(b"[p2] cube started\n");
     e::sleep(250);
@@ -538,6 +609,7 @@ bundle = struct.pack("<I", len(run_args))
 for a in run_args:
     ab = a.encode(); bundle += struct.pack("<I", len(ab)) + ab
 src = src.replace("@RUNBUNDLE@", ",".join(str(x) for x in bundle))
+src = src.replace("[RNGD]", "[" + arr(rngd) + "]").replace("@BOOTUNIX@", boot_unix)
 open(os.path.join(out, "launch.rs"), "w").write(src)
 PY
 rustc --edition 2021 --target $TGT $CFLAGS --extern easyrt="$LIB" -o "$OUT/launch" "$OUT/launch.rs" 2>&1 | grep -E "^error" -A8 | head -30 || true
@@ -549,6 +621,7 @@ LOG="$OUT/serial.log"
 ( timeout 300 qemu-system-x86_64 -machine microvm,accel=kvm -cpu host -smp 2 -m 512M \
   -nographic -no-reboot -global virtio-mmio.force-legacy=false \
   -netdev user,id=n0 -device virtio-net-device,netdev=n0 \
+  -device virtio-rng-device \
   -kernel "$KERNEL" -initrd "$OUT/launch" > "$LOG" 2>&1 ) &
 QP=$!
 FOUND=0
@@ -562,8 +635,9 @@ kill $QP 2>/dev/null || true
 pkill -P $QP 2>/dev/null || true
 wait $QP 2>/dev/null || true
 kill -9 $HP 2>/dev/null || true
-if [ -n "${QEMU_HOST:-}" ]; then
-  timeout 20 kubectl -n sandbox exec "$QEMU_HOST" -- bash -c 'pkill -f "python3 registry_host.py" 2>/dev/null; true' >/dev/null 2>&1 || true
+if [ -n "${QEMU_HOST:-}" ] && [ -n "${RHP:-}" ]; then
+  # Stop only this run's registry mirror by PID (no pkill of other tests' hosts).
+  timeout 20 kubectl -n sandbox exec "$QEMU_HOST" -- bash -c 'kill -9 "$1" 2>/dev/null; true' -- "$RHP" >/dev/null 2>&1 || true
 fi
 tr -d '\000\r' < "$LOG" | grep -vE "^\[mk\]" | tail -20
 if [ "$FOUND" = "1" ]; then
