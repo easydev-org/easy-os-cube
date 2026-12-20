@@ -28,6 +28,9 @@ extern crate alloc;
 use easyrt as e;
 use alloc::vec::Vec;
 
+#[path = "registry.rs"]
+mod registry;
+
 // Bump allocator for alloc::vec in no_std.
 struct Bump;
 static mut HEAP: [u8; 16 << 20] = [0; 16 << 20];
@@ -114,6 +117,12 @@ impl e::Server for CubeServer {
     fn handle(&mut self, req: e::Request) -> e::Action {
         let r: Result<u64, u32> = match req.op {
             SVC if SVC == SOP_VER => Ok(1),
+            SVC if SVC == 0x111 || SVC == 0x110 => {
+                // registry session: pull an image into the caller's cube-out region
+                let out_slot = e::cap_slot_named(e::CAP_REGION, b"cube-out")
+                    .or_else(|| e::cap_slot_named(e::CAP_SHAREDPAGE, b"cube-out"));
+                registry::registry_handle(req.op, req.data.as_ref().map(|b| b.as_slice()), out_slot)
+            }
             SVC if SVC == SOP_RUN => match req.data {
                 Some(b) => match parse_argv(b.as_slice()) {
                     Some(argv) => {
@@ -134,12 +143,11 @@ impl e::Server for CubeServer {
 fn main() -> ! {
     e::log(UP);
     // Image shared region handed to the runtime (by init / the zone manager).
+    // A container-runtime instance gets `cube-image`; a registry-only instance
+    // gets `cube-out` instead (and pulls images into it).
     let reg = e::cap_slot_named(e::CAP_REGION, b"cube-image")
         .or_else(|| e::cap_slot_named(e::CAP_SHAREDPAGE, b"cube-image"));
-    match reg {
-        Some(s) => unsafe { IMG_REGION = s },
-        None => { e::log(BAD | (1 << 16)); e::exit(1) }
-    }
+    if let Some(s) = reg { unsafe { IMG_REGION = s } }
     // Control session OPEN endpoint: `cube-ctl` (server side, RECV).
     let ctl = match e::endpoint_named(b"cube-ctl") {
         Some(ep) => ep,

@@ -4,6 +4,7 @@ members = ["imagefs_rs", "linuxserver", "cube_rs"]
 
 [workspace.dependencies]
 easyrt = { git = "https://github.com/easydev-org/easy-os-easyrt.git", branch = "main" }
+miniz_oxide = { git = "https://github.com/Frommi/miniz_oxide.git", tag = "0.8.9", default-features = false, features = ["with-alloc"] }
 
 [profile.release]
 panic = "abort"

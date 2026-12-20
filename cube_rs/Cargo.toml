@@ -9,3 +9,4 @@ path = "src/main.rs"
 
 [dependencies]
 easyrt = { workspace = true }
+miniz_oxide = { git = "https://github.com/Frommi/miniz_oxide.git", tag = "0.8.9", default-features = false, features = ["with-alloc"] }
