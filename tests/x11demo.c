@@ -1,3 +1,13 @@
+/* x11demo — X11 client run inside a zone's Linux server.
+ *
+ * Opens the zone's X display, paints a zone-specific background with a
+ * rectangle, injects a key press and a mouse click through XTEST, checks that
+ * the events reach the window, and reads the pixels back both via XGetImage
+ * and via the guest's /dev/fb0 (the zone's SharedPages framebuffer).
+ *
+ * ZONE_ID=a (default): green background, red rectangle.
+ * ZONE_ID=b:           blue background, white rectangle.
+ */
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
 #include <X11/keysym.h>
@@ -10,6 +20,11 @@
 
 int main(int argc, char **argv) {
   setvbuf(stdout, NULL, _IONBF, 0);
+  const char *zid = getenv("ZONE_ID");
+  int zone_b = zid && zid[0] == 'b';
+  unsigned long bg = zone_b ? 0x0000ffUL : 0x00ff00UL;
+  unsigned long fg = zone_b ? 0xffffffUL : 0xff0000UL;
+  printf("ZONE=%s\n", zone_b ? "b" : "a");
   Display *d = NULL;
   for (int i = 0; i < 100 && !d; i++) {
     d = XOpenDisplay(NULL);
@@ -20,26 +35,24 @@ int main(int argc, char **argv) {
   Window root = RootWindow(d, scr);
   int W = DisplayWidth(d, scr), H = DisplayHeight(d, scr);
   printf("XOPEN_OK %dx%d\n", W, H);
-  Window w = XCreateSimpleWindow(d, root, 0, 0, W, H, 0, 0, 0xff0000);
+  Window w = XCreateSimpleWindow(d, root, 0, 0, W, H, 0, 0, fg);
   XSelectInput(d, w, ExposureMask | KeyPressMask | ButtonPressMask | PointerMotionMask | StructureNotifyMask);
   XMapWindow(d, w);
   XStoreName(d, w, "easyx11");
-  // wait MapNotify
   XEvent ev;
   int mapped = 0;
   for (int i = 0; i < 100 && !mapped; i++) {
     while (XPending(d)) { XNextEvent(d, &ev); if (ev.type == MapNotify) mapped = 1; }
     if (!mapped) usleep(10000);
   }
-  // Paint green background with an XPutImage of a generated pattern? Use XFillRectangle blue and red cross.
   GC gc = XCreateGC(d, w, 0, NULL);
-  XSetForeground(d, gc, 0x00ff00);
+  XSetForeground(d, gc, bg);
   XFillRectangle(d, w, gc, 0, 0, W, H);
-  XSetForeground(d, gc, 0xff0000);
+  XSetForeground(d, gc, fg);
   XFillRectangle(d, w, gc, W/4, H/4, W/2, H/2);
   XFlush(d);
   usleep(100000);
-  // inject key 'a' and mouse click via XTEST
+  /* Inject key 'a' and mouse click via XTEST. */
   int ev_base, err_base, maj, min;
   int xtest = XTestQueryExtension(d, &ev_base, &err_base, &maj, &min);
   printf("XTEST=%d %d.%d\n", xtest, maj, min);
@@ -63,14 +76,12 @@ int main(int argc, char **argv) {
     usleep(10000);
   }
   printf("EVENTS key=%d btn=%d motion=%d\n", got_key, got_btn, got_motion);
-  // read pixel back via XGetImage to prove drawing
   XImage *img = XGetImage(d, w, W/4+2, H/4+2, 1, 1, AllPlanes, ZPixmap);
   unsigned long px = img ? XGetPixel(img, 0, 0) : 0;
   if (img) XDestroyImage(img);
   printf("PIXEL=%06lx\n", px & 0xffffff);
-  /* read the same pixels back through the guest's /dev/fb0 (the zone's
-   * SharedPages, mapped zero-copy into the X server): proves Xorg draws
-   * directly into the zone framebuffer. */
+  /* Read the same pixels back through the guest's /dev/fb0 (the zone's
+   * SharedPages, mapped zero-copy into the X server). */
   for (int i = 0; i < 10; i++) { XFlush(d); usleep(30000); }
   {
     int fb = open("/dev/fb0", O_RDONLY);
@@ -82,15 +93,14 @@ int main(int argc, char **argv) {
       ssize_t r1 = pread(fb, &p1, 4, o1);
       printf("FB0_PIXELS r0=%zd p0=%06x r1=%zd p1=%06x\n", r0, p0 & 0xffffff, r1, p1 & 0xffffff);
       close(fb);
-      if ((p0 & 0xffffff) != 0x00ff00 || (p1 & 0xffffff) != 0xff0000) { printf("FB0_PIXELS_FAIL\n"); }
+      if ((p0 & 0xffffff) != (bg & 0xffffff) || (p1 & 0xffffff) != (fg & 0xffffff)) { printf("FB0_PIXELS_FAIL\n"); }
       else printf("FB0_PIXELS_OK\n");
     } else {
       printf("FB0_OPEN_FAIL\n");
     }
   }
-  // leave window painted; keep it alive briefly so the server flushes to fb
   for (int i=0;i<20;i++){ XFlush(d); usleep(50000); }
-  if (got_key && got_btn && (px & 0xffffff) == 0xff0000) {
+  if (got_key && got_btn && (px & 0xffffff) == (fg & 0xffffff)) {
     printf("X11_DEMO_OK\n");
   } else {
     printf("X11_DEMO_FAIL\n");
