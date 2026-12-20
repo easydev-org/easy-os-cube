@@ -58,14 +58,20 @@ int main(int argc, char **argv) {
   printf("XTEST=%d %d.%d\n", xtest, maj, min);
   KeyCode kc = XKeysymToKeycode(d, XK_a);
   printf("KEYCODE_A=%d\n", kc);
-  XTestFakeKeyEvent(d, kc, True, 0);
-  XTestFakeKeyEvent(d, kc, False, 0);
-  XTestFakeMotionEvent(d, -1, W/3, H/3, 0);
-  XTestFakeButtonEvent(d, 1, True, 0);
-  XTestFakeButtonEvent(d, 1, False, 0);
-  XFlush(d);
+  int no_xtest = getenv("X11_NO_XTEST") != NULL;
+  if (no_xtest) {
+    /* External evdev injector drives /dev/input/event0/1; no synthetic events. */
+    printf("XTEST_SKIPPED\n");
+  } else {
+    XTestFakeKeyEvent(d, kc, True, 0);
+    XTestFakeKeyEvent(d, kc, False, 0);
+    XTestFakeMotionEvent(d, -1, W/3, H/3, 0);
+    XTestFakeButtonEvent(d, 1, True, 0);
+    XTestFakeButtonEvent(d, 1, False, 0);
+    XFlush(d);
+  }
   int got_key = 0, got_btn = 0, got_motion = 0;
-  for (int i = 0; i < 200; i++) {
+  for (int i = 0; i < 1200; i++) {
     while (XPending(d)) {
       XNextEvent(d, &ev);
       if (ev.type == KeyPress) { got_key = 1; printf("GOT_KEY keycode=%d\n", ev.xkey.keycode); }
@@ -100,11 +106,13 @@ int main(int argc, char **argv) {
     }
   }
   for (int i=0;i<20;i++){ XFlush(d); usleep(50000); }
+  int ok = 0;
   if (got_key && got_btn && (px & 0xffffff) == (fg & 0xffffff)) {
     printf("X11_DEMO_OK\n");
+    ok = 1;
   } else {
     printf("X11_DEMO_FAIL\n");
   }
   XCloseDisplay(d);
-  return 0;
+  return ok ? 0 : 1;
 }

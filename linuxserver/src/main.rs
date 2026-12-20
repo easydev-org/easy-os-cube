@@ -917,6 +917,77 @@ struct FbDev {
 }
 static mut FB_DEV: Option<FbDev> = None;
 fn fb_dev() -> Option<&'static mut FbDev> { unsafe { FB_DEV.as_mut() } }
+/// ioctl handler for the virtual evdev devices (keyboard dev=0, mouse dev=1).
+fn evdev_ioctl(dev: u8, req: u64, arg: u64, p: &mut Proc) -> i64 {
+    let ty = (req >> 8) & 0xff;
+    let nr = (req & 0xff) as u32;
+    let len = ((req >> 16) & 0x3fff) as usize;
+    if ty != b'E' as u64 { return -25; }
+    let mouse = dev == 1;
+    const VERSION: u32 = 0x010001;
+    let put = |p: &mut Proc, data: &[u8]| -> i64 {
+        if arg != 0 { gwrite(p, arg, data); }
+        data.len() as i64
+    };
+    match nr {
+        0x01 => { let v = VERSION.to_le_bytes(); put(p, &v) }
+        0x02 => { // EVIOCGID
+            let mut b = [0u8; 8];
+            b[0..2].copy_from_slice(&3u16.to_le_bytes()); // BUS_USB
+            b[2..4].copy_from_slice(&0x1234u16.to_le_bytes());
+            b[4..6].copy_from_slice(&(if mouse { 0x5679u16 } else { 0x5678u16 }).to_le_bytes());
+            b[6..8].copy_from_slice(&0x0100u16.to_le_bytes());
+            put(p, &b)
+        }
+        0x03 => { // EVIOCGREP
+            let mut b = [0u8; 8];
+            b[0..4].copy_from_slice(&250u32.to_le_bytes());
+            b[4..8].copy_from_slice(&33u32.to_le_bytes());
+            put(p, &b)
+        }
+        0x04 => { // EVIOCGKEYCODE => {scancode, keycode} = 0 (unset)
+            let b = [0u8; 8]; put(p, &b)
+        }
+        0x06 => { // EVIOCGNAME(len)
+            let s: &[u8] = if mouse { b"easyos mouse\0" } else { b"easyos keyboard\0" };
+            let n = core::cmp::min(len, s.len());
+            put(p, &s[..n])
+        }
+        0x07 => { // EVIOCGPHYS(len)
+            let s: &[u8] = if mouse { b"usb-easyos-1/input1\0" } else { b"usb-easyos-1/input0\0" };
+            let n = core::cmp::min(len, s.len());
+            put(p, &s[..n])
+        }
+        0x08 => { // EVIOCGUNIQ(len)
+            let s = [0u8];
+            let n = core::cmp::min(len, 1);
+            put(p, &s[..n])
+        }
+        0x09 => put(p, &alloc::vec![0u8; len]), // EVIOCGPROP
+        0x18 | 0x19 | 0x1a | 0x1b | 0x0a => put(p, &alloc::vec![0u8; len]), // key/led/snd/sw/mtslots
+        0x90 | 0x91 | 0xa0 => 0, // EVIOCGRAB / REVOKE / SCLOCKID
+        x if x >= 0x20 && x <= 0x3f => { // EVIOCGBIT(ev, len)
+            let ev = x - 0x20;
+            let mut b = alloc::vec![0u8; len];
+            let set = |b: &mut Vec<u8>, bit: usize| { if bit / 8 < b.len() { b[bit / 8] |= 1u8 << (bit % 8); } };
+            match ev {
+                0 => { // EV_SYN | EV_KEY | (EV_REL mouse) | EV_LED|EV_REP kbd
+                    set(&mut b, 0); set(&mut b, 1);
+                    if mouse { set(&mut b, 2); } else { set(&mut b, 17); set(&mut b, 20); }
+                }
+                1 => { // EV_KEY
+                    if mouse { set(&mut b, 0x110); set(&mut b, 0x111); set(&mut b, 0x112); }
+                    else { for k in 1..248usize { set(&mut b, k); } }
+                }
+                2 if mouse => { set(&mut b, 0); set(&mut b, 1); set(&mut b, 8); }
+                _ => {}
+            }
+            put(p, &b)
+        }
+        _ => -25, // ENOTTY (ABS axes etc: not supported; Xorg treats as absent)
+    }
+}
+
 fn fb_init(env: &[Vec<u8>]) {
     let mut w = 64u32; let mut h = 48u32;
     for e in env {
@@ -947,6 +1018,68 @@ fn fb_init(env: &[Vec<u8>]) {
         pages.extend(v);
     }
     unsafe { FB_DEV = Some(FbDev { w, h, pages, map: BTreeMap::new(), present: Vec::new() }); }
+}
+// ---- virtual evdev input devices (keyboard event0, mouse event1) ----
+// The launcher injects external keyboard/mouse events (input_event records)
+// into a shared page named `input-page`; linuxserver exposes them to the guest
+// as /dev/input/event0 (keyboard) and /dev/input/event1 (mouse) so a real Xorg
+// evdev driver reads them (no XTEST synthesis required).
+//
+// input-page layout:
+//   0   u32 magic 0x494E5054 ("INPT")
+//   4   u32 ring capacity (records)
+//   8   u32 kbd head,   12 u32 kbd tail
+//   16  u32 mouse head, 20 u32 mouse tail
+//   128..   kbd records   (24 bytes each, capacity records)
+//   128+cap*24..  mouse records
+// record = input_event { u64 sec, u64 usec, u16 type, u16 code, i32 value }
+struct InputPage { va: usize, cap: usize, kbd_off: usize, mouse_off: usize }
+static mut INPUT_PAGE: Option<InputPage> = None;
+const INPUT_MAGIC: u32 = 0x494E_5054;
+const INPUT_HDR: usize = 128;
+const INPUT_REC: usize = 24;
+fn input_init() {
+    if let Some(slot) = e::cap_slot_named(e::CAP_SHAREDPAGE, b"input-page") {
+        if let Some(va) = e::map_shared(slot) {
+            let rd = |o: usize| unsafe { core::ptr::read_volatile((va + o) as *const u32) };
+            if rd(0) != INPUT_MAGIC { return; }
+            let cap = rd(4) as usize;
+            if cap == 0 || INPUT_HDR + cap * INPUT_REC * 2 > 4096 { return; }
+            unsafe {
+                INPUT_PAGE = Some(InputPage { va, cap, kbd_off: INPUT_HDR, mouse_off: INPUT_HDR + cap * INPUT_REC });
+            }
+        }
+    }
+}
+fn input_head_tail(dev: u8) -> Option<(u32, u32)> {
+    let ip = match unsafe { INPUT_PAGE.as_ref() } { Some(x) => x, None => return None };
+    let (ho, to) = if dev == 0 { (8usize, 12usize) } else { (16usize, 20usize) };
+    unsafe {
+        let h = core::ptr::read_volatile((ip.va + ho) as *const u32);
+        let t = core::ptr::read_volatile((ip.va + to) as *const u32);
+        Some((h, t))
+    }
+}
+/// Read up to `max_recs` input_event records for `dev` (0 kbd, 1 mouse) from
+/// the shared ring into `out`. Returns number of records copied.
+fn input_read_recs(dev: u8, max_recs: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let ip = match unsafe { INPUT_PAGE.as_ref() } { Some(x) => x, None => return out };
+    let (h, t) = match input_head_tail(dev) { Some(x) => x, None => return out };
+    let avail = h.wrapping_sub(t) as usize;
+    let n = core::cmp::min(avail, max_recs);
+    let base = if dev == 0 { ip.kbd_off } else { ip.mouse_off };
+    for k in 0..n {
+        let idx = (t as usize + k) % ip.cap;
+        let off = base + idx * INPUT_REC;
+        let src = unsafe { core::slice::from_raw_parts((ip.va + off) as *const u8, INPUT_REC) };
+        out.extend_from_slice(src);
+    }
+    if n > 0 {
+        let to = if dev == 0 { 12usize } else { 20usize };
+        unsafe { core::ptr::write_volatile((ip.va + to) as *mut u32, t.wrapping_add(n as u32)); }
+    }
+    out
 }
 fn parse_u32(b: &[u8]) -> Option<u32> {
     let mut v = 0u32; let mut any = false;
@@ -1680,6 +1813,9 @@ fn fd_ready(p: &Proc, fd: i32, want: u32) -> u32 {
         } else if f.is_dev == 7 {
             let us = unix_socks();
             if let Some(Some(u)) = us.get(f.file) { rev = sock_ready(u, true, want); }
+        } else if f.is_dev == 9 || f.is_dev == 10 {
+            let dev = if f.is_dev == 9 { 0u8 } else { 1u8 };
+            if let Some((h, t)) = input_head_tail(dev) { if h != t { rev = EPOLLIN; } }
         } else if f.is_dev == 1 { rev = EPOLLIN | EPOLLOUT; }
         else if f.is_dev == 2 || f.is_dev == 3 { rev = EPOLLIN; }
         else { rev = EPOLLIN | EPOLLOUT; }
@@ -1920,6 +2056,16 @@ fn proc_read(p: &mut Proc, fd: i32, ptr: u64, len: usize) -> i64 {
             if let Some(Some(u)) = us.get_mut(sid) { tmp.copy_from_slice(&u.rx[..n]); u.rx.drain(..n); }
             return gwrite(p, ptr, &tmp) as i64;
         }
+        if fdinfo.is_dev == 9 || fdinfo.is_dev == 10 {
+            let dev = if fdinfo.is_dev == 9 { 0u8 } else { 1u8 };
+            let max_recs = len / INPUT_REC;
+            let data = input_read_recs(dev, max_recs);
+            if data.is_empty() {
+                if fdinfo.flags & 0x800 != 0 { return -11; }
+                return i64::MIN; // park until the launcher injects events
+            }
+            return gwrite(p, ptr, &data) as i64;
+        }
         if fdinfo.is_dev == 6 {
             // /dev/fb0 readback: copy from the SharedPages via the server's map.
             let f = match fb_dev() { Some(f) => f, None => return -9 };
@@ -1996,6 +2142,7 @@ fn proc_write(p: &mut Proc, fd: i32, ptr: u64, len: usize) -> i64 {
             if r == i64::MIN && fdinfo.flags & 0x800 != 0 { return -11; }
             return r;
         }
+        if fdinfo.is_dev == 9 || fdinfo.is_dev == 10 { return -22; } // evdev is read-only here
         if fdinfo.is_dev == 1 { return len as i64; } // /dev/null: no copy at all
         if fdinfo.is_dev == 7 {
             let sid = fdinfo.file;
@@ -2097,7 +2244,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             match fs_open(&path, flags) {
                 Ok(file) => {
                     let is_dir = vfs().kind_of(file) == KIND_DIR;
-                    let is_dev = if path == b"/dev/null" { 1 } else if path == b"/dev/zero" { 2 } else if path == b"/dev/urandom" { 3 } else if path == b"/dev/fb0" { 6 } else { 0 };
+                    let is_dev = if path == b"/dev/null" { 1 } else if path == b"/dev/zero" { 2 } else if path == b"/dev/urandom" { 3 } else if path == b"/dev/fb0" { 6 } else if path == b"/dev/input/event0" { 9 } else if path == b"/dev/input/event1" { 10 } else { 0 };
                     // allocate lowest free fd >= 3
                     let mut fd = 3i32;
                     while p.fds.contains_key(&fd) { fd += 1; }
@@ -2876,7 +3023,10 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             // (jq) think stdout is a tty and then block reading stdin.
             let is_tty_req = (req >= 0x5400 && req <= 0x54ff) || (req & 0xffff_f000) == 0x802c_5000;
             let is_fb_fd = p.fds.get(&(a[0] as i32)).map(|f| f.is_dev == 6).unwrap_or(false);
-            if is_fb_fd {
+            let dev_fd = p.fds.get(&(a[0] as i32)).map(|f| f.is_dev).unwrap_or(0);
+            if dev_fd == 9 || dev_fd == 10 {
+                ret = evdev_ioctl(if dev_fd == 9 { 0u8 } else { 1u8 }, req, a[2], p);
+            } else if is_fb_fd {
                 match req {
                     0x4600 => { // FBIOGET_VSCREENINFO
                         let mut v = [0u8; 160]; fb_fill_var(&mut v); gwrite(p, a[2], &v); ret = 0;
@@ -3297,7 +3447,10 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             // (jq) think stdout is a tty and then block reading stdin.
             let is_tty_req = (req >= 0x5400 && req <= 0x54ff) || (req & 0xffff_f000) == 0x802c_5000;
             let is_fb_fd = p.fds.get(&(a[0] as i32)).map(|f| f.is_dev == 6).unwrap_or(false);
-            if is_fb_fd {
+            let dev_fd = p.fds.get(&(a[0] as i32)).map(|f| f.is_dev).unwrap_or(0);
+            if dev_fd == 9 || dev_fd == 10 {
+                ret = evdev_ioctl(if dev_fd == 9 { 0u8 } else { 1u8 }, req, a[2], p);
+            } else if is_fb_fd {
                 match req {
                     0x4600 => { // FBIOGET_VSCREENINFO
                         let mut v = [0u8; 160]; fb_fill_var(&mut v); gwrite(p, a[2], &v); ret = 0;
@@ -3980,6 +4133,7 @@ fn main() -> ! {
     }
     unsafe { STARTUP_ENV = Some(ev.clone()); }
     fb_init(&ev);
+    input_init();
     {
         let (w, h) = match fb_dev() { Some(f) => (f.w, f.h), None => (64, 48) };
         vfs_sysfs_init(w, h);
@@ -4008,13 +4162,16 @@ fn main() -> ! {
         if !have_msg {
             // If a task is parked in epoll_wait, poll (so timer deadlines and
             // fd readiness are re-checked) instead of blocking forever.
-            let has_epoll = procs.iter().any(|p| p.pending_epoll.is_some() || p.pending_sleep.is_some());
+            let has_epoll = procs.iter().any(|p| {
+                p.pending_epoll.is_some() || p.pending_sleep.is_some() ||
+                p.pending_pipe.map(|(fd, _, _, _)| p.fds.get(&fd).map(|f| f.is_dev == 9 || f.is_dev == 10).unwrap_or(false)).unwrap_or(false)
+            });
             if has_epoll {
                 let mut idle = 0u32;
                 loop {
                     n = e::recvv_nb(ep_id, &mut w[..8]);
                     if n != 0 && n != usize::MAX { break; }
-                    let woke = wake_epoll_waiters(&mut procs) | wake_sleepers(&mut procs);
+                    let woke = wake_epoll_waiters(&mut procs) | wake_sleepers(&mut procs) | wake_pipe_waiters(&mut procs);
                     if woke { continue; }
                     // Yield while waiting for guest syscalls (a 10 ms sleep per
                     // message would slow every guest syscall); back off to a
@@ -4446,10 +4603,13 @@ fn main() -> ! {
         // One syscall: write the edited register context into the TCB, reply to
         // the guest, and block for the next fault-endpoint message (L4
         // reply_and_wait + seL4 ReplyRecv).
-        if procs.iter().any(|p| p.pending_epoll.is_some() || p.pending_sleep.is_some()) {
-            // At least one task is parked in epoll_wait/nanosleep: reply and
-            // return to the poll loop so readiness/timers are re-checked (a
-            // blocking reply_recv_regs would never reach the wakers).
+        let has_evdev_waiter = procs.iter().any(|p| {
+            p.pending_pipe.map(|(fd, _, _, _)| p.fds.get(&fd).map(|f| f.is_dev == 9 || f.is_dev == 10).unwrap_or(false)).unwrap_or(false)
+        });
+        if has_evdev_waiter || procs.iter().any(|p| p.pending_epoll.is_some() || p.pending_sleep.is_some()) {
+            // At least one task is parked in epoll_wait/nanosleep/evdev read:
+            // reply and return to the poll loop so readiness/timers are
+            // re-checked (a blocking reply_recv_regs would never reach wakers).
             tf_store(&procs[pi], &wregs);
             let _ = e::reply(0);
             continue;
@@ -4626,7 +4786,7 @@ fn wake_pipe_waiters(procs: &mut Vec<Proc>) -> bool {
         } };
         // Sockets (is_dev 7) park on the same pending_pipe slot: retry the
         // read/write (proc_read/proc_write return i64::MIN if still blocked).
-        if f.is_dev == 7 {
+        if f.is_dev == 7 || f.is_dev == 9 || f.is_dev == 10 {
             let res = if is_write { proc_write(&mut procs[i], fd, ptr, len) } else { proc_read(&mut procs[i], fd, ptr, len) };
             if res == i64::MIN { continue; }
             procs[i].pending_pipe = None;

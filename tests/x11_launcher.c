@@ -50,6 +50,7 @@ static pid_t run(char *const argv[]) {
     setenv("DISPLAY", ":0", 1);
     setenv("HOME", "/root", 1);
     setenv("TMPDIR", "/tmp", 1);
+    if (getenv("X11_EVDEV")) setenv("X11_NO_XTEST", "1", 1);
     execv(argv[0], argv);
     printf("EXEC_FAIL %s\n", argv[0]);
     _exit(127);

@@ -462,7 +462,8 @@ fn fs_open(path: &[u8], flags: i32) -> Result<usize, i64> {
     let trunc = flags & 0x200 != 0;
     let excl = flags & 0x80 != 0;
     let v = vfs();
-    if path == b"/dev/null" || path == b"/dev/zero" || path == b"/dev/urandom" || path == b"/dev/fb0" {
+    if path == b"/dev/null" || path == b"/dev/zero" || path == b"/dev/urandom" || path == b"/dev/fb0"
+        || path == b"/dev/input/event0" || path == b"/dev/input/event1" {
         // Virtual device nodes: synthesize a node entry.
         return Ok(v.create_upper(path, KIND_FILE, Vec::new(), 0o100666));
     }
@@ -637,6 +638,10 @@ pub fn vfs_sysfs_init(w: u32, h: u32) {
     fbnum(v, b"rotate", b"0\n");
     fbnum(v, b"uevent", b"");
     mklink(v, b"/sys/class/graphics/fb0/device", b"../../../bus/pci/devices/0000:00:02.0");
+    // Virtual evdev input devices consumed by the guest's Xorg evdev driver.
+    for d in [b"/dev".as_slice(), b"/dev/input"] { mkdir(v, d); }
+    mkfile(v, b"/dev/input/event0", b"");
+    mkfile(v, b"/dev/input/event1", b"");
 }
 
 fn fs_is_dir(path: &[u8]) -> bool {
