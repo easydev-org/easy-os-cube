@@ -34,6 +34,7 @@ const EV_REL: u16 = 2;
 const REL_X: u16 = 0;
 const REL_Y: u16 = 1;
 const KEY_A: u16 = 30;
+const KEY_B: u16 = 48;
 const BTN_LEFT: u16 = 0x110;
 
 struct Ring { va: usize, cap: usize, base: usize, head_off: usize, tail_off: usize }
@@ -71,15 +72,26 @@ fn main() -> ! {
     if cap == 0 || HDR + cap * REC * 2 > 4096 { e::console_write(b"[inj] bad cap\n"); e::exit(1); }
     let mut kbd = Ring { va, cap, base: HDR, head_off: 8, tail_off: 12 };
     let mut mouse = Ring { va, cap, base: HDR + cap * REC, head_off: 16, tail_off: 20 };
-    e::console_write(b"[inj] injector up\n");
+    // Optional argv[1] selects the key this zone's injector emits: "b" => KEY_B
+    // (48), anything else => KEY_A (30). Lets a test verify that each zone's
+    // X server only sees its own input page.
+    let mut key: u16 = KEY_A;
+    let mut tmp = [0u8; 8];
+    if e::startup_arg_count() > 1 {
+        let n = e::startup_argv(1, &mut tmp);
+        if n > 0 && tmp[0] == b'b' { key = KEY_B; }
+    }
+    e::console_write(b"[inj] injector up key=");
+    e::console_put(b'a' + (key == KEY_B) as u8);
+    e::console_write(b"\n");
     // Wait a bit so Xorg's fbdev/evdev init has opened the devices.
     e::sleep(300);
     let mut rounds: u32 = 0;
     loop {
         if rd(24) != 0 { break; }
-        // keyboard: 'a' down + up
-        let _ = kbd.push(EV_KEY, KEY_A, 1); kbd.sync_event();
-        let _ = kbd.push(EV_KEY, KEY_A, 0); kbd.sync_event();
+        // keyboard: selected key down + up
+        let _ = kbd.push(EV_KEY, key, 1); kbd.sync_event();
+        let _ = kbd.push(EV_KEY, key, 0); kbd.sync_event();
         // mouse: move right/down into the window, then left click
         let _ = mouse.push(EV_REL, REL_X, 24); mouse.sync_event();
         let _ = mouse.push(EV_REL, REL_Y, 12); mouse.sync_event();

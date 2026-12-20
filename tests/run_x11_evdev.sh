@@ -71,6 +71,57 @@ gcc -O2 -o "$OUT/x11_launcher" "$S/tests/x11_launcher.c"
 
 ( cd "$XROOT" && tar cf - --exclude=./sys --exclude=./proc --exclude=./dev --exclude=./tmp/.X11-unix --exclude=./tmp/xorg.log* . ) | ( cd "$OUT/rootfs" && tar xf - )
 mkdir -p "$OUT/rootfs/tmp" "$OUT/rootfs/etc/cube" "$OUT/rootfs/var/lib/xkb" "$OUT/rootfs/tmp/.X11-unix"
+# Ensure the evdev Xorg input driver and its libs are present in the rootfs.
+mkdir -p "$OUT/rootfs/usr/lib/xorg/modules/input" "$OUT/rootfs/usr/lib/x86_64-linux-gnu" "$OUT/rootfs/etc/X11"
+[ -e "$OUT/rootfs/usr/lib/xorg/modules/input/evdev_drv.so" ] || cp /usr/lib/xorg/modules/input/evdev_drv.so "$OUT/rootfs/usr/lib/xorg/modules/input/"
+for l in libevdev.so.2 libmtdev.so.1 libudev.so.1; do
+  [ -e "$OUT/rootfs/usr/lib/x86_64-linux-gnu/$l" ] || cp "/usr/lib/x86_64-linux-gnu/$l" "$OUT/rootfs/usr/lib/x86_64-linux-gnu/"
+done
+# Deterministic Xorg config: fbdev on /dev/fb0 + real evdev kbd/pointer on
+# the guest's virtual /dev/input/event0/1.
+cat > "$OUT/rootfs/etc/X11/xorg.conf" <<'XEOF'
+Section "Device"
+    Identifier "fb0"
+    Driver "fbdev"
+    Option "fbdev" "/dev/fb0"
+EndSection
+Section "Screen"
+    Identifier "screen0"
+    Device "fb0"
+    Monitor "mon0"
+    DefaultDepth 24
+    SubSection "Display"
+        Depth 24
+        Modes "128x96"
+    EndSubSection
+EndSection
+Section "Monitor"
+    Identifier "mon0"
+    HorizSync 1-100
+    VertRefresh 1-100
+EndSection
+Section "InputDevice"
+    Identifier "kbd0"
+    Driver "evdev"
+    Option "Device" "/dev/input/event0"
+EndSection
+Section "InputDevice"
+    Identifier "mouse0"
+    Driver "evdev"
+    Option "Device" "/dev/input/event1"
+EndSection
+Section "ServerFlags"
+    Option "AutoAddDevices" "false"
+    Option "AutoEnableDevices" "false"
+EndSection
+Section "ServerLayout"
+    Identifier "layout0"
+    Screen "screen0"
+    InputDevice "mouse0" "CorePointer"
+    InputDevice "kbd0" "CoreKeyboard"
+EndSection
+XEOF
+
 cp "$OUT/x11demo" "$OUT/x11_launcher" "$OUT/rootfs/tmp/"
 chmod 755 "$OUT/rootfs/tmp/x11demo" "$OUT/rootfs/tmp/x11_launcher"
 printf '/tmp/x11_launcher\0/tmp/x11demo\0' > "$OUT/rootfs/etc/cube/cmd"

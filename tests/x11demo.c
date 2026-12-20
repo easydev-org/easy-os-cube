@@ -57,7 +57,8 @@ int main(int argc, char **argv) {
   int xtest = XTestQueryExtension(d, &ev_base, &err_base, &maj, &min);
   printf("XTEST=%d %d.%d\n", xtest, maj, min);
   KeyCode kc = XKeysymToKeycode(d, XK_a);
-  printf("KEYCODE_A=%d\n", kc);
+  KeyCode expect_kc = XKeysymToKeycode(d, zone_b ? XK_b : XK_a);
+  printf("KEYCODE_A=%d EXPECT=%d\n", kc, expect_kc);
   int no_xtest = getenv("X11_NO_XTEST") != NULL;
   if (no_xtest) {
     /* External evdev injector drives /dev/input/event0/1; no synthetic events. */
@@ -70,18 +71,22 @@ int main(int argc, char **argv) {
     XTestFakeButtonEvent(d, 1, False, 0);
     XFlush(d);
   }
-  int got_key = 0, got_btn = 0, got_motion = 0;
+  int got_key = 0, got_btn = 0, got_motion = 0, wrong_key = 0;
   for (int i = 0; i < 1200; i++) {
     while (XPending(d)) {
       XNextEvent(d, &ev);
-      if (ev.type == KeyPress) { got_key = 1; printf("GOT_KEY keycode=%d\n", ev.xkey.keycode); }
+      if (ev.type == KeyPress) {
+        printf("GOT_KEY keycode=%d\n", ev.xkey.keycode);
+        if (no_xtest) { if (ev.xkey.keycode == expect_kc) got_key = 1; else wrong_key = 1; }
+        else got_key = 1;
+      }
       else if (ev.type == ButtonPress) { got_btn = 1; printf("GOT_BTN btn=%u x=%d y=%d\n", ev.xbutton.button, ev.xbutton.x, ev.xbutton.y); }
       else if (ev.type == MotionNotify) { got_motion = 1; }
     }
     if (got_key && got_btn) break;
     usleep(10000);
   }
-  printf("EVENTS key=%d btn=%d motion=%d\n", got_key, got_btn, got_motion);
+  printf("EVENTS key=%d btn=%d motion=%d wrong_key=%d\n", got_key, got_btn, got_motion, wrong_key);
   XImage *img = XGetImage(d, w, W/4+2, H/4+2, 1, 1, AllPlanes, ZPixmap);
   unsigned long px = img ? XGetPixel(img, 0, 0) : 0;
   if (img) XDestroyImage(img);

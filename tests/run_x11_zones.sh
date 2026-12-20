@@ -66,6 +66,57 @@ gcc -O2 -o "$OUT/x11_launcher" "$S/tests/x11_launcher.c"
 
 ( cd "$XROOT" && tar cf - --exclude=./sys --exclude=./proc --exclude=./dev --exclude=./tmp/.X11-unix --exclude=./tmp/xorg.log* . ) | ( cd "$OUT/rootfs" && tar xf - )
 mkdir -p "$OUT/rootfs/tmp" "$OUT/rootfs/etc/cube" "$OUT/rootfs/var/lib/xkb" "$OUT/rootfs/tmp/.X11-unix"
+# Ensure the evdev Xorg input driver and its libs are present in the rootfs.
+mkdir -p "$OUT/rootfs/usr/lib/xorg/modules/input" "$OUT/rootfs/usr/lib/x86_64-linux-gnu" "$OUT/rootfs/etc/X11"
+[ -e "$OUT/rootfs/usr/lib/xorg/modules/input/evdev_drv.so" ] || cp /usr/lib/xorg/modules/input/evdev_drv.so "$OUT/rootfs/usr/lib/xorg/modules/input/"
+for l in libevdev.so.2 libmtdev.so.1 libudev.so.1; do
+  [ -e "$OUT/rootfs/usr/lib/x86_64-linux-gnu/$l" ] || cp "/usr/lib/x86_64-linux-gnu/$l" "$OUT/rootfs/usr/lib/x86_64-linux-gnu/"
+done
+# Deterministic Xorg config: fbdev on /dev/fb0 + real evdev kbd/pointer on
+# the guest's virtual /dev/input/event0/1.
+cat > "$OUT/rootfs/etc/X11/xorg.conf" <<'XEOF'
+Section "Device"
+    Identifier "fb0"
+    Driver "fbdev"
+    Option "fbdev" "/dev/fb0"
+EndSection
+Section "Screen"
+    Identifier "screen0"
+    Device "fb0"
+    Monitor "mon0"
+    DefaultDepth 24
+    SubSection "Display"
+        Depth 24
+        Modes "128x96"
+    EndSubSection
+EndSection
+Section "Monitor"
+    Identifier "mon0"
+    HorizSync 1-100
+    VertRefresh 1-100
+EndSection
+Section "InputDevice"
+    Identifier "kbd0"
+    Driver "evdev"
+    Option "Device" "/dev/input/event0"
+EndSection
+Section "InputDevice"
+    Identifier "mouse0"
+    Driver "evdev"
+    Option "Device" "/dev/input/event1"
+EndSection
+Section "ServerFlags"
+    Option "AutoAddDevices" "false"
+    Option "AutoEnableDevices" "false"
+EndSection
+Section "ServerLayout"
+    Identifier "layout0"
+    Screen "screen0"
+    InputDevice "mouse0" "CorePointer"
+    InputDevice "kbd0" "CoreKeyboard"
+EndSection
+XEOF
+
 cp "$OUT/x11demo" "$OUT/x11_launcher" "$OUT/rootfs/tmp/"
 chmod 755 "$OUT/rootfs/tmp/x11demo" "$OUT/rootfs/tmp/x11_launcher"
 printf '/tmp/x11_launcher\0/tmp/x11demo\0' > "$OUT/rootfs/etc/cube/cmd"
@@ -85,6 +136,7 @@ const LSVR: &[u8] = include_bytes!("@LSVR@");
 const ROOTFS_IMG: &[u8] = include_bytes!("@ROOTFS@");
 const GPUD: &[u8] = include_bytes!("@GPUD@");
 const DISPLAYSRV: &[u8] = include_bytes!("@DISPLAYSRV@");
+const INJECT: &[u8] = include_bytes!("@INJECT@");
 const W: usize = 128;
 const H: usize = 96;
 const NPAGES: usize = 12;
@@ -176,13 +228,40 @@ fn main() -> ! {
     let _ = e::start_task(fpid);
     e::sleep(10);
 
-    // Two concurrent guests: each zone's linuxserver gets its own fb pages as
-    // fb0-buf[.N] = /dev/fb0 and its own ZONE_ID.
-    let mut lpids = [0usize; 2];
+    // Per-zone external input ring pages (keyboard events injected from
+    // outside the guest; each zone has its own page so input cannot cross
+    // zones). Zone a injects KEY_A, zone b injects KEY_B.
+    let mut ipages = [usize::MAX; 2];
+    let mut ivas = [0usize; 2];
     for z in 0..2usize {
+        let sp = match e::create_shared_page(e::CAP_READ | e::CAP_WRITE | e::CAP_GRANT) { Some(s) => s, None => e::exit(1) };
+        ipages[z] = sp;
+        let va = match e::map_shared(sp) { Some(v) => v, None => e::exit(1) };
+        ivas[z] = va;
+        let mut b = e::slice_at_mut(va, 4096);
+        for x in b.iter_mut() { *x = 0; }
+        b[0..4].copy_from_slice(&0x494E_5054u32.to_le_bytes()); // INPUT_MAGIC
+        b[4..8].copy_from_slice(&64u32.to_le_bytes());          // ring capacity
+    }
+    // Two concurrent guests: each zone's linuxserver gets its own fb pages as
+    // fb0-buf[.N] = /dev/fb0, its own input-page and its own ZONE_ID. Each
+    // zone's init runs the real Xorg evdev driver against its own virtual
+    // /dev/input/event0/1, driven only by its own injector task (no XTEST).
+    let mut lpids = [0usize; 2];
+    let mut ipids = [0usize; 2];
+    for z in 0..2usize {
+        // External injector for this zone.
+        let ipid = match e::spawn_suspended(INJECT) { Some(p) => p, None => e::exit(1) };
+        ipids[z] = ipid;
+        let _ = e::cap_copy_named(ipages[z], ipid as usize, e::CAP_READ | e::CAP_WRITE, b"input-page");
+        let zarg: &[u8] = if z == 0 { b"a" } else { b"b" };
+        if let Some(sp) = e::build_startup_page(&[b"inject", zarg], &[], &[]) { let _ = e::map_into(ipid as usize, sp, e::STARTUP_VA); }
+        let _ = e::start_task(ipid);
+
         let lpid = match e::spawn_suspended(LSVR) { Some(p) => p, None => e::exit(1) };
         lpids[z] = lpid;
         let _ = e::cap_copy_named(fs_open, lpid as usize, e::CAP_SEND, b"fs-open-send");
+        let _ = e::cap_copy_named(ipages[z], lpid as usize, e::CAP_READ | e::CAP_WRITE, b"input-page");
         for p in 0..NPAGES {
             let mut nm = [0u8; 16]; nm[..7].copy_from_slice(b"fb0-buf");
             let mut nl = 7usize;
@@ -190,12 +269,19 @@ fn main() -> ! {
             let _ = e::cap_copy_named(pages[z][p], lpid as usize, e::CAP_READ | e::CAP_WRITE | e::CAP_GRANT, &nm[..nl]);
         }
         let wenv = b"FB0_W=128"; let henv = b"FB0_H=96";
+        let eev = b"X11_EVDEV=1";
         let zenv: &[u8] = if z == 0 { b"ZONE_ID=a" } else { b"ZONE_ID=b" };
-        if let Some(sp) = e::build_startup_page(&[b"linuxserver"], &[wenv, henv, zenv], &[]) { let _ = e::map_into(lpid as usize, sp, e::STARTUP_VA); }
+        if let Some(sp) = e::build_startup_page(&[b"linuxserver"], &[wenv, henv, eev, zenv], &[]) { let _ = e::map_into(lpid as usize, sp, e::STARTUP_VA); }
         let _ = e::start_task(lpid);
     }
     let mut codes = [0i64; 2];
     for z in 0..2usize { codes[z] = e::wait(lpids[z]); }
+    // Stop both injectors.
+    for z in 0..2usize {
+        let mut b = e::slice_at_mut(ivas[z], 4096);
+        b[24..28].copy_from_slice(&1u32.to_le_bytes());
+    }
+    for z in 0..2usize { let _ = e::wait(ipids[z]); }
     e::console_write(b"[xz] guest exits a="); putn(codes[0] as u64); e::console_write(b" b="); putn(codes[1] as u64); e::console_write(b"\n");
 
     // Verify each zone's OWN framebuffer pages: a=green/red, b=blue/white.
@@ -252,6 +338,8 @@ for b in gpud displaysrv; do
   rustc --edition 2021 --target $TGT $CFLAGS --extern easyrt="$LIB" -o "$OUT/$b" "$S/desktop_rs/src/bin/$b.rs" 2>&1 | grep -E "^error" -A6 | head -20 || true
   [ -x "$OUT/$b" ] || { echo "$b build failed"; exit 1; }
 done
+rustc --edition 2021 --target $TGT $CFLAGS --extern easyrt="$LIB" -o "$OUT/inject" "$S/tests/x11_inject.rs" 2>&1 | grep -E "^error" -A6 | head -20 || true
+[ -x "$OUT/inject" ] || { echo "injector build failed"; exit 1; }
 python3 - "$OUT" "$lsrv" "$OUT/imagefs" <<'PY'
 import sys, os
 out, lsrv, imagefs = sys.argv[1], sys.argv[2], sys.argv[3]
@@ -259,7 +347,8 @@ src = open(os.path.join(out, "launch.rs.tpl")).read()
 src = (src.replace("@IMAGEFS@", imagefs).replace("@LSVR@", lsrv)
           .replace("@ROOTFS@", os.path.join(out, "rootfs.img"))
           .replace("@GPUD@", os.path.join(out, "gpud"))
-          .replace("@DISPLAYSRV@", os.path.join(out, "displaysrv")))
+          .replace("@DISPLAYSRV@", os.path.join(out, "displaysrv"))
+          .replace("@INJECT@", os.path.join(out, "inject")))
 open(os.path.join(out, "launch.rs"), "w").write(src)
 PY
 rustc --edition 2021 --target $TGT $CFLAGS --extern easyrt="$LIB" -o "$OUT/launch" "$OUT/launch.rs" 2>&1 | grep -E "^error" -A8 | head -30 || true
@@ -270,10 +359,10 @@ QP=$!
 FOUND=0
 for _ in $(seq 1 270); do
   sleep 1
-  if tr -d '\000\r' < "$LOG" 2>/dev/null | grep -q "X11_ZONES_OK"; then FOUND=1; break; fi
+  if tr -d '\000\r' < "$LOG" 2>/dev/null | grep -q "X11_ZONES_OK" && [ "$(tr -d '\000\r' < "$LOG" 2>/dev/null | grep -ac 'X11_DEMO_OK')" = "2" ]; then FOUND=1; break; fi
   if tr -d '\000\r' < "$LOG" 2>/dev/null | grep -q "X11_ZONES_FAIL"; then break; fi
   kill -0 $QP 2>/dev/null || break
 done
 kill $QP 2>/dev/null || true; pkill -P $QP 2>/dev/null || true; wait $QP 2>/dev/null || true
-tr -d '\000\r' < "$LOG" | grep -vE "^\[mk\]" | grep -aE "^\[xz\]|ZONE=|XLAUNCH_(READY|CLIENT|DONE)|XOPEN|FB0_PIXELS|X11_DEMO|GOT_|EVENTS|PIXEL=|FAIL|X11_ZONES|segv" | tail -50
+tr -d '\000\r' < "$LOG" | grep -vE "^\[mk\]" | grep -aE "^\[xz\]|^\[inj\]|ZONE=|XLAUNCH_(READY|CLIENT|DONE)|XOPEN|FB0_PIXELS|X11_DEMO|GOT_|EVENTS|PIXEL=|XTEST|FAIL|X11_ZONES|segv" | tail -60
 if [ "$FOUND" = "1" ]; then echo "X11_ZONES_PASS"; else echo "X11_ZONES_FAIL"; exit 1; fi
