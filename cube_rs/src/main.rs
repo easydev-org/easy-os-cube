@@ -249,10 +249,218 @@ fn parse_argv(buf: &[u8]) -> Option<alloc::vec::Vec<alloc::vec::Vec<u8>>> {
     Some(out)
 }
 
+// ---- orchestrator session (O0: replicas, O1: self-heal) ----
+//
+// Declarative workload template in a SharedBuffer:
+//   [u32 replicas][u32 argc][u32 len_i][bytes_i]...   (argv, when not using the
+//   image default command a single "linuxserver" stub is used)
+// Ops:
+//   SOP_ORCH_APPLY  (0x130): register/replace a workload: parse the template,
+//                            converge to the desired replica count (spawn N
+//                            containers), reply the number of running replicas.
+//   SOP_ORCH_STATUS (0x131): reply [u32 desired][u32 running][u32 restarts]
+//                            packed in the low words (u64: desired<<32 | running).
+//   SOP_ORCH_STOP   (0x132): stop the workload: kill all replicas, reply 0.
+// Reconciliation: every loop pass (a few ms) any replica whose task is no longer
+// alive is restarted (O1 self-heal) up to the desired count; restart count is
+// tracked and reported. Containers are easyos tasks: each replica is an
+// imagefs_rs + linuxserver pair started by `spawn_replica`.
+struct Replica {
+    fs_tid: usize,   // imagefs task tid (0 = none)
+    ls_tid: usize,   // linuxserver task tid (the container process)
+    restarts: u32,
+    exited: bool,
+}
+struct Workload {
+    desired: u32,
+    argv: Vec<Vec<u8>>,
+    replicas: Vec<Replica>,
+    generation: u32,
+    quota_mem_pages: u32, // 0 = unlimited (informational)
+}
+
+static mut WORKLOADS: Option<Vec<Workload>> = None;
+fn workloads() -> &'static mut Vec<Workload> {
+    unsafe { if WORKLOADS.is_none() { WORKLOADS = Some(Vec::new()); } WORKLOADS.as_mut().unwrap() }
+}
+
+/// Spawn one replica (imagefs_rs + linuxserver) for workload template argv.
+/// Returns the (fs_tid, ls_tid) pair, or None on failure.
+fn spawn_replica(argv: &[Vec<u8>]) -> Option<(usize, usize)> {
+    let fs_open = e::create_endpoint(e::CAP_SEND | e::CAP_RECV | e::CAP_GRANT)?;
+    let rgn = unsafe { IMG_REGION };
+    if rgn == usize::MAX { return None; }
+    let fpid = e::spawn_suspended(IMAGEFS_ELF)?;
+    let _ = e::cap_copy_named(rgn, fpid as usize, e::CAP_READ | e::CAP_WRITE, b"cube-image");
+    let _ = e::cap_copy_named(fs_open, fpid as usize, e::CAP_SEND | e::CAP_RECV | e::CAP_GRANT, b"fs-open");
+    if let Some(sp) = e::build_startup_page(&[b"imagefs"], &[], &[]) { let _ = e::map_into(fpid as usize, sp, e::STARTUP_VA); }
+    if !e::start_task(fpid) { return None; }
+    let lpid = e::spawn_suspended(LINUXSERVER_ELF)?;
+    let _ = e::cap_copy_named(fs_open, lpid as usize, e::CAP_SEND, b"fs-open-send");
+    let args: Vec<&[u8]> = argv.iter().map(|v| v.as_slice()).collect();
+    if let Some(sp) = e::build_startup_page(&args, &[], &[]) { let _ = e::map_into(lpid as usize, sp, e::STARTUP_VA); }
+    if !e::start_task(lpid) { let _ = e::task_kill(fpid); return None; }
+    Some((fpid, lpid))
+}
+
+/// Parse an orchestrator template buffer:
+///   [u32 replicas][u32 argc][u32 len_i][bytes_i]...
+fn parse_template(buf: &[u8]) -> Option<(u32, Vec<Vec<u8>>)> {
+    if buf.len() < 8 { return None; }
+    let reps = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+    if reps > 64 { return None; }
+    let argc = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]) as usize;
+    if argc == 0 || argc > 128 { return None; }
+    let mut out = Vec::new();
+    let mut p = 8usize;
+    for _ in 0..argc {
+        if p + 4 > buf.len() { return None; }
+        let l = u32::from_le_bytes([buf[p], buf[p+1], buf[p+2], buf[p+3]]) as usize;
+        p += 4;
+        if p + l > buf.len() { return None; }
+        out.push(buf[p..p+l].to_vec());
+        p += l;
+    }
+    Some((reps, out))
+}
+
+/// Count running replicas of workload `w`. A replica is running if its
+/// linuxserver task is alive (state not DEAD/UNUSED). Dead replicas are reaped
+/// (fs task killed) and flagged for restart.
+fn reconcile(w: &mut Workload, allow_restart: bool) -> u32 {
+    // 1) reap dead replicas and count the living.
+    for r in w.replicas.iter_mut() {
+        if !r.exited && r.ls_tid != 0 {
+            let st = e::task_state(r.ls_tid);
+            if st == e::TASK_DEAD || st == e::TASK_UNUSED {
+                r.exited = true;
+                if r.fs_tid != 0 { let _ = e::task_kill(r.fs_tid); r.fs_tid = 0; }
+            }
+        }
+    }
+    let mut live = 0u32;
+    for r in w.replicas.iter() { if !r.exited { live += 1; } }
+    // 2) (O1 self-heal) if enabled, replace dead replicas up to desired.
+    if allow_restart {
+        while live < w.desired {
+            match spawn_replica(&w.argv) {
+                Some((f, l)) => {
+                    // find a dead slot to replace, else append
+                    if let Some(r) = w.replicas.iter_mut().find(|r| r.exited) {
+                        r.fs_tid = f; r.ls_tid = l; r.exited = false; r.restarts += 1;
+                    } else {
+                        w.replicas.push(Replica { fs_tid: f, ls_tid: l, restarts: 0, exited: false });
+                    }
+                    live += 1;
+                }
+                None => break,
+            }
+        }
+    }
+    live
+}
+
+fn orch_apply(buf: &[u8]) -> Option<u64> {
+    let (desired, argv) = parse_template(buf)?;
+    // Determine the effective argv: if the caller passed only a stub like
+    // "linuxserver" or "zone", keep it (image default command); the runtime
+    // dispatch in run_container handles the image's /etc/cube/cmd.
+    let ws = workloads();
+    if let Some(w) = ws.first_mut() {
+        let rotation = w.argv != argv;
+        w.desired = desired;
+        if rotation {
+            // O2 rollout: a new template version -> replace every replica with the
+            // new spec (stop old ones, let reconcile start the new generation).
+            for r in w.replicas.iter_mut() {
+                if !r.exited {
+                    let _ = e::task_kill(r.ls_tid);
+                    if r.fs_tid != 0 { let _ = e::task_kill(r.fs_tid); }
+                    r.exited = true; r.ls_tid = 0; r.fs_tid = 0;
+                }
+            }
+            w.argv = argv;
+            w.generation += 1;
+        }
+        // scale-down: kill extras.
+        let mut live = 0u32;
+        for r in w.replicas.iter_mut() {
+            if !r.exited {
+                if live >= desired {
+                    let _ = e::task_kill(r.ls_tid);
+                    if r.fs_tid != 0 { let _ = e::task_kill(r.fs_tid); r.fs_tid = 0; }
+                    r.exited = true; r.ls_tid = 0;
+                } else { live += 1; }
+            }
+        }
+        let n = reconcile(w, true);
+        let restarts: u32 = w.replicas.iter().map(|r| r.restarts).sum();
+        return Some(orch_pack(w.desired, n, restarts) | ((w.generation as u64) << 48));
+    }
+    let mut w = Workload { desired, argv, replicas: Vec::new(), generation: 0, quota_mem_pages: 0 };
+    let n = reconcile(&mut w, true);
+    let restarts: u32 = w.replicas.iter().map(|r| r.restarts).sum();
+    ws.push(w);
+    Some(orch_pack(desired, n, restarts))
+}
+
+/// Pack orchestrator status: bits 0..16 running, 16..32 desired, 32..48 restarts.
+fn orch_pack(desired: u32, running: u32, restarts: u32) -> u64 {
+    (running as u64 & 0xffff) | ((desired as u64 & 0xffff) << 16) | ((restarts as u64 & 0xffff) << 32)
+}
+
+fn orch_status() -> u64 {
+    let ws = workloads();
+    if let Some(w) = ws.first_mut() {
+        let n = reconcile(w, false);
+        let restarts: u32 = w.replicas.iter().map(|r| r.restarts).sum();
+        return orch_pack(w.desired, n, restarts) | ((w.generation as u64) << 48);
+    }
+    0
+}
+
+fn orch_stop() -> u64 {
+    let ws = workloads();
+    for w in ws.iter_mut() {
+        for r in w.replicas.iter_mut() {
+            if !r.exited {
+                let _ = e::task_kill(r.ls_tid);
+                if r.fs_tid != 0 { let _ = e::task_kill(r.fs_tid); }
+                r.exited = true; r.ls_tid = 0;
+            }
+        }
+    }
+    0
+}
+
+/// Session loop for cube_rs: serves the per-client control sessions on the
+/// `cube-ctl` OPEN endpoint, and every pass reconciles all workloads (O1
+/// self-heal restart on a short cadence).
+fn serve_loop(open_ep: u64) -> ! {
+    let mut table = e::SessionTable::new(open_ep);
+    loop {
+        while table.accept().is_some() {}
+        let mut served = false;
+        for _ in 0..4 {
+            let r = table.poll_req(|req| {
+                let srv = &mut CubeServer;
+                match srv.handle_request(req) {
+                    Ok(v) => Some(v),
+                    Err(e) => Some(e::Reply::err(e).word()),
+                }
+            });
+            if r.is_some() { served = true; } else { break; }
+        }
+        // periodic reconciliation (self-heal)
+        for w in workloads().iter_mut() { let _ = reconcile(w, true); }
+        if !served { e::sleep(1); }
+    }
+}
+
 struct CubeServer;
 
-impl e::Server for CubeServer {
-    fn handle(&mut self, req: e::Request) -> e::Action {
+impl CubeServer {
+    fn handle_request(&mut self, req: e::Request) -> Result<u64, u32> {
         let r: Result<u64, u32> = match req.op {
             SVC if SVC == SOP_VER => Ok(1),
             SVC if SVC == 0x120 => {
@@ -309,8 +517,21 @@ impl e::Server for CubeServer {
                 },
                 None => Err(22),
             },
+            0x130 => match req.data {
+                Some(b) => orch_apply(b.as_slice()).ok_or(22u32),
+                None => Err(22),
+            },
+            0x131 => Ok(orch_status()),
+            0x132 => Ok(orch_stop()),
             _ => Err(38),
         };
+        r
+    }
+}
+
+impl e::Server for CubeServer {
+    fn handle(&mut self, req: e::Request) -> e::Action {
+        let r = self.handle_request(req);
         let rep = match r { Ok(v) => e::Reply::ok(v), Err(er) => e::Reply::err(er) };
         e::Action::Reply(rep.word())
     }
@@ -338,7 +559,7 @@ fn main() -> ! {
             }
         }
     };
-    e::serve_server_session(ctl, CubeServer)
+    serve_loop(ctl)
 }
 
 e::easy_entry!(main);

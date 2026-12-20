@@ -2065,6 +2065,23 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                 ret = ready;
             }
         }
+        35 | 230 => { // nanosleep / clock_nanosleep(req, rem) -> sleep, reply 0
+            // A long-running container service waits on a sleep: yield the CPU
+            // back to the scheduler for the requested duration (ms), without
+            // holding the fault endpoint so cube_rs's orchestrator can run.
+            let ms = if nr == 35 { a[1] } else { a[3] };
+            // req = [ts_sec i64][ts_nsec i64]
+            let mut b = [0u8; 16];
+            if gread(p, ms, &mut b) == 16 {
+                let sec = i64::from_le_bytes([b[0],b[1],b[2],b[3],b[4],b[5],b[6],b[7]]);
+                let nsec = i64::from_le_bytes([b[8],b[9],b[10],b[11],b[12],b[13],b[14],b[15]]);
+                let total_ms = (sec.max(0) as u64) * 1000 + (nsec.max(0) as u64) / 1_000_000;
+                // easyos sleep() takes scheduler ticks (100 Hz): cap a single nap.
+                let ticks = core::cmp::min(total_ms / 10 + 1, 100);
+                e::sleep(ticks);
+            } else { e::yield_now(); }
+            ret = 0;
+        }
         24 => { ret = 0; } // sched_yield
         28 => { ret = 0; } // madvise
         32 => { // dup
