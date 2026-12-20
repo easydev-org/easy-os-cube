@@ -23,7 +23,13 @@
 
 * `busybox:latest` (glibc) via `cube_rs` on easyos KVM (`sh -c 'echo hi > /tmp/w; echo ...'`)
 * `alpine:latest` (musl) via `cube_rs` on easyos KVM (`echo ok > /tmp/a; cat /tmp/a`)
-* `debian:bookworm-slim` imported (4230 entries, 75 MB) — run in progress.
+* `debian:bookworm-slim` (glibc, 4230 entries / 75 MB) via `cube_rs` on easyos KVM (`echo hi > /tmp/d; cat /tmp/d`)
+
+Fix found along the way: `newfstatat(fd, "", ..., AT_EMPTY_PATH)` / `statx(AT_EMPTY_PATH)` now write the
+stat back to the guest and model the fd directly (ld.so fstats glibc libraries before mapping
+ them); `readlinkat(fd, "", ...)` resolves the opened file path. Sessions backed by a real fs
+server also skip the embedded LD_PRELOAD fast-path library, which external rootfs images do not
+contain.
 
 ## Reproduce
 

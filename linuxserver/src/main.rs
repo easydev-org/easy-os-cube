@@ -1633,9 +1633,19 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                 else if let Some(f) = p.fds.get(&fd).copied() { fs_fstat(f.file, &mut st) } else { Err(-9) }
             } else if nr == 262 {
                 let raw = gread_cstr(p, a[1], 256);
-                let path = match resolve_at(p, a[0] as i32 as i64, &raw) { Some(x) => x, None => { ret = -2; return Some(ret); } };
-                let follow = (a[3] as i32) & 0x100 == 0; // AT_SYMLINK_NOFOLLOW=0x100
-                match if follow { fs_stat(&path, &mut st) } else { fs_lstat(&path, &mut st) } { Ok(()) => { gwrite(p, a[2], &st); Ok(()) } Err(e) => Err(e) }
+                let flags = a[3] as i32;
+                // fstat(fd) is expressed as newfstatat(fd, "", buf, AT_EMPTY_PATH).
+                if raw.is_empty() && flags & 0x1000 != 0 {
+                    let fd = a[0] as i32;
+                    let r = if fd <= 2 { stat_mode(&mut st, 0o010600, 0, 100 + fd as u64); Ok(()) }
+                        else if let Some(f) = p.fds.get(&fd).copied() { fs_fstat(f.file, &mut st) } else { Err(-9) };
+                    if r.is_ok() { gwrite(p, a[2], &st); }
+                    r
+                } else {
+                    let path = match resolve_at(p, a[0] as i32 as i64, &raw) { Some(x) => x, None => { ret = -2; return Some(ret); } };
+                    let follow = flags & 0x100 == 0; // AT_SYMLINK_NOFOLLOW=0x100
+                    match if follow { fs_stat(&path, &mut st) } else { fs_lstat(&path, &mut st) } { Ok(()) => { gwrite(p, a[2], &st); Ok(()) } Err(e) => Err(e) }
+                }
             } else {
                 let path = gread_cstr(p, a[0], 256);
                 let r = if nr == 6 { fs_lstat(&path, &mut st) } else { fs_stat(&path, &mut st) };
@@ -1645,10 +1655,18 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
         }
         332 => { // statx(dirfd, path, flags, mask, statxbuf)
             let raw = gread_cstr(p, a[1], 256);
-            let path = match resolve_at(p, a[0] as i32 as i64, &raw) { Some(x) => x, None => { ret = -2; return Some(ret); } };
             let mut st = [0u8; 144];
-            let follow = a[2] & 0x100 == 0;
-            match if follow { fs_stat(&path, &mut st) } else { fs_lstat(&path, &mut st) } {
+            let flags = a[2] as i32;
+            let stat_res: Result<(), i64> = if raw.is_empty() && flags & 0x1000 != 0 {
+                let fd = a[0] as i32;
+                if fd <= 2 { stat_mode(&mut st, 0o010600, 0, 100 + fd as u64); Ok(()) }
+                else if let Some(f) = p.fds.get(&fd).copied() { fs_fstat(f.file, &mut st) } else { Err(-9) }
+            } else {
+                let path = match resolve_at(p, a[0] as i32 as i64, &raw) { Some(x) => x, None => { ret = -2; return Some(ret); } };
+                let follow = flags & 0x100 == 0;
+                if follow { fs_stat(&path, &mut st) } else { fs_lstat(&path, &mut st) }
+            };
+            match stat_res {
                 Ok(()) => {
                     // statx layout (x86_64, 256 bytes): mask@0, blksize@4, attr@8,
                     // nlink@16, uid@20, gid@24, mode@28, ino@32, size@40, ...
@@ -1671,6 +1689,19 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
         89 | 267 => { // readlink / readlinkat(path, buf, bufsiz)
             let (dirfd, ptr, outptr, len) = if nr == 267 { (a[0] as i32 as i64, a[1], a[2], a[3] as usize) } else { (0xffff_ffffi64, a[0], a[1], a[2] as usize) };
             let raw = gread_cstr(p, ptr, 256);
+            // readlinkat(fd, "", ...) refers to the opened file itself.
+            if raw.is_empty() && nr == 267 && dirfd >= 3 {
+                if let Some(f) = p.fds.get(&(dirfd as i32)).copied() {
+                    let v = vfs();
+                    if f.file < v.nodes.len() {
+                        let val = v.nodes[f.file].path.clone();
+                        let n = core::cmp::min(val.len(), len);
+                        if n > 0 { gwrite(p, outptr, &val[..n]); }
+                        ret = n as i64;
+                    } else { ret = -2; }
+                } else { ret = -9; }
+                return Some(ret);
+            }
             let path = match resolve_at(p, dirfd, &raw) { Some(x) => x, None => { ret = -2; return Some(ret); } };
             if path == b"/proc/self/exe" {
                 let val = p.argv0.clone();
@@ -2290,7 +2321,9 @@ fn main() -> ! {
     // Embedded fast-path library (LD_PRELOAD): only useful for glibc guests and
     // only where the rootfs actually has the target directory (after resolving
     // symlinks such as /lib -> usr/lib). Foreign images (musl, static) skip it.
-    if !FASTLIB_ELF.is_empty() {
+    let mut session_lower = false;
+    if let Some(v) = unsafe { VFS.as_ref() } { if let Lower::Session(_) = v.lower { session_lower = true; } }
+    if !FASTLIB_ELF.is_empty() && !session_lower {
         let dir = path_parent(FASTLIB_GUEST_PATH);
         let have_dir = matches!(vfs().resolve(&dir, true), Ok((_, KIND_DIR, _, _)));
         if have_dir {
@@ -2303,6 +2336,8 @@ fn main() -> ! {
         } else {
             unsafe { NO_FASTLIB = true; }
         }
+    } else if session_lower {
+        unsafe { NO_FASTLIB = true; }
     }
 
     // ---- initial argv/env ----
