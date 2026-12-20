@@ -65,6 +65,15 @@ static mut FS_OPEN_EP: usize = usize::MAX;
 
 /// Spawn one container task (imagefs_rs + linuxserver) running argv.
 /// Returns the exit code, or u64::MAX if the container could not start.
+/// Read the image bytes from the runtime's `cube-image` SharedRegion.
+fn image_bytes() -> Option<&'static [u8]> {
+    let slot = unsafe { IMG_REGION };
+    if slot == usize::MAX { return None; }
+    let pages = e::region_pages(slot);
+    let va = e::region_map(slot)?;
+    Some(unsafe { core::slice::from_raw_parts(va as *const u8, (pages as usize) * 4096) })
+}
+
 fn run_container(argv: &[Vec<u8>]) -> u64 {
     // Per-run fs OPEN endpoint (a fresh endpoint per container keeps sessions
     // isolated when several containers share the control server).
@@ -137,8 +146,32 @@ impl e::Server for CubeServer {
             SVC if SVC == SOP_RUN => match req.data {
                 Some(b) => match parse_argv(b.as_slice()) {
                     Some(argv) => {
-                        let code = run_container(&argv);
-                        if code == u64::MAX { Err(5) } else { Ok(code) }
+                        // Zone descriptor dispatch: read /etc/easy/zone.json from
+                        // the image and choose the execution backend.
+                        let mut run_argv = argv.clone();
+                        let mut backend = 0u8; // 0 = linux
+                        let img = image_bytes().unwrap_or(&[]);
+                        if let Some(z) = crate::builder::parse_zone_info(img) {
+                            let rt = if !z.runtime.is_empty() { z.runtime.clone() }
+                                else if z.os == b"easyos" { b"native".to_vec() }
+                                else if z.os == b"linux" { b"linux".to_vec() }
+                                else { b"vm".to_vec() };
+                            if rt == b"vm" { backend = 2; }
+                            else if rt == b"native" { backend = 1; }
+                            else { backend = 0; }
+                            // Linux system container: INIT is the container's
+                            // PID 1 (over the image's default /etc/cube/cmd).
+                            if backend == 0 && !z.init.is_empty() {
+                                let stub = run_argv.len() == 1 && (run_argv[0] == b"linuxserver");
+                                if stub { run_argv = alloc::vec![z.init.clone()]; }
+                            }
+                        }
+                        let code = match backend {
+                            2 => { e::console_write(b"[cube-run] runtime=vm: vmm backend not embedded\n"); u64::MAX - 1 }
+                            1 => { e::console_write(b"[cube-run] runtime=native: native backend not implemented\n"); u64::MAX - 2 }
+                            _ => run_container(&run_argv),
+                        };
+                        if code == u64::MAX { Err(5) } else if code > u64::MAX - 3 { Err(95) } else { Ok(code) }
                     }
                     None => Err(22),
                 },

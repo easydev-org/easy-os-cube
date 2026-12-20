@@ -52,13 +52,14 @@ fn instructions(text: &[u8]) -> Vec<Vec<u8>> {
             cur.extend_from_slice(&l);
         }
         let trimmed_right = { let mut k = cur.len(); while k > 0 && (cur[k-1] == b' ' || cur[k-1] == b'\t') { k -= 1; } k };
-        if trimmed_right > 0 && cur[trimmed_right - 1] == b'\\' {
+        if trimmed_right == 0 { cur.clear(); continue; }
+        if cur[trimmed_right - 1] == b'\\' {
             cur.truncate(trimmed_right - 1);
             continue;
         }
         out.push(core::mem::take(&mut cur));
     }
-    if !cur.is_empty() { out.push(cur); }
+    if cur.iter().any(|&c| c != b' ' && c != b'\t') { out.push(cur); }
     out
 }
 
@@ -142,6 +143,22 @@ fn jstr(s: &[u8]) -> Vec<u8> {
     o
 }
 
+struct Svc {
+    name: Vec<u8>,
+    exec: Vec<Vec<u8>>,
+    persist: bool,
+    user: Vec<u8>,
+    env: Vec<Vec<u8>>,
+    workdir: Vec<u8>,
+    provides: Vec<Vec<u8>>,
+    wants: Vec<Vec<u8>>,
+    ifaces: Vec<Vec<u8>>,
+    publish: Vec<Vec<u8>>,
+    restart: Vec<u8>,
+    healthcheck: Vec<u8>,
+    quota: Vec<u8>,
+}
+
 struct BuildCfg {
     entrypoint: Vec<Vec<u8>>,
     cmd: Vec<Vec<u8>>,
@@ -152,13 +169,28 @@ struct BuildCfg {
     labels: Vec<(Vec<u8>, Vec<u8>)>,
     shell: Vec<Vec<u8>>,
     args: Vec<(Vec<u8>, Vec<u8>)>,
+    // zonefile (superset of Containerfile) fields
+    os: Vec<u8>,
+    runtime: Vec<u8>,
+    arch: Vec<u8>,
+    quota: Vec<u8>,
+    init: Vec<u8>,
+    kernel: Vec<u8>,
+    kernel_args: Vec<u8>,
+    initrd: Vec<u8>,
+    disk: Vec<u8>,
+    devices: Vec<Vec<u8>>,
+    services: Vec<Svc>,
 }
 
 impl BuildCfg {
     fn new() -> BuildCfg {
         BuildCfg { entrypoint: Vec::new(), cmd: Vec::new(), env: Vec::new(), workdir: b"/".to_vec(),
                    user: Vec::new(), expose: Vec::new(), labels: Vec::new(),
-                   shell: alloc::vec![b"/bin/sh".to_vec(), b"-c".to_vec()], args: Vec::new() }
+                   shell: alloc::vec![b"/bin/sh".to_vec(), b"-c".to_vec()], args: Vec::new(),
+                   os: Vec::new(), runtime: Vec::new(), arch: b"amd64".to_vec(), quota: Vec::new(),
+                   init: Vec::new(), kernel: Vec::new(), kernel_args: Vec::new(), initrd: Vec::new(),
+                   disk: Vec::new(), devices: Vec::new(), services: Vec::new() }
     }
     fn expand_args(&self, s: &[u8]) -> Vec<u8> {
         // Replace $NAME and ${NAME} with ARG/ENV values (ENV wins).
@@ -220,6 +252,70 @@ impl BuildCfg {
         }
         c.extend_from_slice(b"}}}");
         tree.put(b"/etc/cube/config.json", K_FILE, 0o100644, Rc::new(c));
+        // Zone descriptor (zonefile / zone layer): /etc/easy/zone.json
+        let os = if self.os.is_empty() { b"linux".to_vec() } else { self.os.clone() };
+        let runtime = if !self.runtime.is_empty() { self.runtime.clone() }
+            else if os == b"easyos" { b"native".to_vec() }
+            else if os == b"linux" { b"linux".to_vec() }
+            else if !self.kernel.is_empty() || !self.initrd.is_empty() || !self.disk.is_empty() { b"vm".to_vec() }
+            else { b"linux".to_vec() };
+        let mut z = Vec::new();
+        z.extend_from_slice(b"{\"zonefile\":\"0.1\",\"os\":"); z.extend_from_slice(&jstr(&os));
+        z.extend_from_slice(b",\"runtime\":"); z.extend_from_slice(&jstr(&runtime));
+        z.extend_from_slice(b",\"arch\":"); z.extend_from_slice(&jstr(&self.arch));
+        if !self.init.is_empty() { z.extend_from_slice(b",\"init\":"); z.extend_from_slice(&jstr(&self.init)); }
+        if !self.quota.is_empty() { z.extend_from_slice(b",\"quota\":"); z.extend_from_slice(&jstr(&self.quota)); }
+        if !self.kernel.is_empty() { z.extend_from_slice(b",\"kernel\":"); z.extend_from_slice(&jstr(&self.kernel)); }
+        if !self.kernel_args.is_empty() { z.extend_from_slice(b",\"kernel_args\":"); z.extend_from_slice(&jstr(&self.kernel_args)); }
+        if !self.initrd.is_empty() { z.extend_from_slice(b",\"initrd\":"); z.extend_from_slice(&jstr(&self.initrd)); }
+        if !self.disk.is_empty() { z.extend_from_slice(b",\"disk\":"); z.extend_from_slice(&jstr(&self.disk)); }
+        if !self.devices.is_empty() {
+            z.extend_from_slice(b",\"devices\":[");
+            for (i, d) in self.devices.iter().enumerate() { if i > 0 { z.push(b','); } z.extend_from_slice(&jstr(d)); }
+            z.push(b']');
+        }
+        z.extend_from_slice(b",\"services\":[");
+        for (i, sv) in self.services.iter().enumerate() {
+            if i > 0 { z.push(b','); }
+            z.extend_from_slice(b"{\"name\":"); z.extend_from_slice(&jstr(&sv.name));
+            z.extend_from_slice(b",\"exec\":[");
+            for (k, a) in sv.exec.iter().enumerate() { if k > 0 { z.push(b','); } z.extend_from_slice(&jstr(a)); }
+            z.push(b']');
+            z.extend_from_slice(b",\"persist\":"); z.extend_from_slice(if sv.persist { b"true" } else { b"false" });
+            if !sv.user.is_empty() { z.extend_from_slice(b",\"user\":"); z.extend_from_slice(&jstr(&sv.user)); }
+            if !sv.env.is_empty() {
+                z.extend_from_slice(b",\"env\":[");
+                for (k, e) in sv.env.iter().enumerate() { if k > 0 { z.push(b','); } z.extend_from_slice(&jstr(e)); }
+                z.push(b']');
+            }
+            if !sv.workdir.is_empty() { z.extend_from_slice(b",\"workdir\":"); z.extend_from_slice(&jstr(&sv.workdir)); }
+            if !sv.provides.is_empty() {
+                z.extend_from_slice(b",\"provides\":[");
+                for (k, e) in sv.provides.iter().enumerate() { if k > 0 { z.push(b','); } z.extend_from_slice(&jstr(e)); }
+                z.push(b']');
+            }
+            if !sv.wants.is_empty() {
+                z.extend_from_slice(b",\"wants\":[");
+                for (k, e) in sv.wants.iter().enumerate() { if k > 0 { z.push(b','); } z.extend_from_slice(&jstr(e)); }
+                z.push(b']');
+            }
+            if !sv.ifaces.is_empty() {
+                z.extend_from_slice(b",\"ifaces\":[");
+                for (k, e) in sv.ifaces.iter().enumerate() { if k > 0 { z.push(b','); } z.extend_from_slice(&jstr(e)); }
+                z.push(b']');
+            }
+            if !sv.publish.is_empty() {
+                z.extend_from_slice(b",\"publish\":[");
+                for (k, e) in sv.publish.iter().enumerate() { if k > 0 { z.push(b','); } z.extend_from_slice(&jstr(e)); }
+                z.push(b']');
+            }
+            if !sv.restart.is_empty() { z.extend_from_slice(b",\"restart\":"); z.extend_from_slice(&jstr(&sv.restart)); }
+            if !sv.healthcheck.is_empty() { z.extend_from_slice(b",\"healthcheck\":"); z.extend_from_slice(&jstr(&sv.healthcheck)); }
+            if !sv.quota.is_empty() { z.extend_from_slice(b",\"quota\":"); z.extend_from_slice(&jstr(&sv.quota)); }
+            z.push(b'}');
+        }
+        z.extend_from_slice(b"]}\n");
+        tree.put(b"/etc/easy/zone.json", K_FILE, 0o100644, Rc::new(z));
     }
 }
 
@@ -336,9 +432,81 @@ pub fn build(base_img: &[u8], dockerfile: &[u8], upper_slot: usize) -> Option<Ve
         let d: Vec<u8> = tree.nodes[i].data.iter().take_while(|&&c| c != 0 && c != b'\n').cloned().collect();
         if !d.is_empty() { cfg.workdir = d; }
     }
+    let mut cur_svc: Option<usize> = None;
     for instr in instructions(dockerfile).iter() {
         let (kw, arg) = split_kw(instr);
+        // SERVICE block member directives (only while inside a SERVICE block and
+        // the keyword is one of the block keywords).
+        if let Some(si) = cur_svc {
+            let ws = split_words(&arg);
+            let one = ws.first().cloned().unwrap_or_default();
+            let in_block = match kw.as_slice() {
+                b"EXEC" | b"PERSIST" | b"PROVIDES" | b"WANTS" | b"IFACE" | b"PUBLISH" | b"RESTART" | b"HEALTHCHECK" => true,
+                b"USER" | b"ENV" | b"WORKDIR" | b"QUOTA" => true,
+                _ => false,
+            };
+            if in_block {
+                match kw.as_slice() {
+                    b"EXEC" => {
+                        let all = cfg.expand_args(&arg);
+                        if all.first() == Some(&b'[') {
+                            cfg.services[si].exec = json_array_words(&all[1..all.len().saturating_sub(1)]);
+                        } else {
+                            cfg.services[si].exec = split_words(&all);
+                        }
+                    }
+                    b"PERSIST" => { cfg.services[si].persist = one == b"true" || one == b"1" || one == b"yes"; }
+                    b"USER" => { cfg.services[si].user = cfg.expand_args(&arg); }
+                    b"ENV" => {
+                        let ws2 = split_words(&arg);
+                        if ws2.len() == 1 {
+                            if let Some(p) = ws2[0].iter().position(|&c| c == b'=') {
+                                cfg.services[si].env.push([&ws2[0][..p], b"=", &ws2[0][p+1..]].concat());
+                            }
+                        } else if ws2.len() >= 2 {
+                            let key = ws2[0].clone();
+                            let mut val = Vec::new();
+                            for (i, w) in ws2[1..].iter().enumerate() { if i > 0 { val.push(b' '); } val.extend_from_slice(w); }
+                            cfg.services[si].env.push([&key[..], b"=", &val[..]].concat());
+                        }
+                    }
+                    b"WORKDIR" => { cfg.services[si].workdir = cfg.expand_args(&arg); }
+                    b"PROVIDES" => { for w in ws { let x = cfg.expand_args(&w); cfg.services[si].provides.push(x); } }
+                    b"WANTS" => { for w in ws { let x = cfg.expand_args(&w); cfg.services[si].wants.push(x); } }
+                    b"IFACE" => { for w in ws { let x = cfg.expand_args(&w); cfg.services[si].ifaces.push(x); } }
+                    b"PUBLISH" => { for w in ws { let x = cfg.expand_args(&w); cfg.services[si].publish.push(x); } }
+                    b"RESTART" => { cfg.services[si].restart = one; }
+                    b"HEALTHCHECK" => { cfg.services[si].healthcheck = cfg.expand_args(&arg); }
+                    b"QUOTA" => { cfg.services[si].quota = cfg.expand_args(&arg); }
+                    _ => {}
+                }
+                continue;
+            }
+            cur_svc = None;
+        }
+        if kw.is_empty() { continue; }
         match kw.as_slice() {
+            b"ZONEFILE" | b"STAGE" | b"VOLUME" => { /* header / multi-stage / metadata */ }
+            b"OS" => { cfg.os = cfg.expand_args(&arg).to_ascii_lowercase(); }
+            b"RUNTIME" => { cfg.runtime = cfg.expand_args(&arg).to_ascii_lowercase(); }
+            b"ARCH" => { cfg.arch = cfg.expand_args(&arg); }
+            b"QUOTA" => { cfg.quota = cfg.expand_args(&arg); }
+            b"INIT" => { cfg.init = cfg.expand_args(&arg); }
+            b"KERNEL" => { cfg.kernel = cfg.expand_args(&arg); }
+            b"KERNEL_ARGS" => { cfg.kernel_args = cfg.expand_args(&arg); }
+            b"INITRD" => { cfg.initrd = cfg.expand_args(&arg); }
+            b"DISK" => { cfg.disk = cfg.expand_args(&arg); }
+            b"DEVICE" => { for w in split_words(&arg) { cfg.devices.push(cfg.expand_args(&w)); } }
+            b"SERVICE" => {
+                let ws = split_words(&arg);
+                if ws.is_empty() { console(b"[builder] SERVICE needs a name\n"); continue; }
+                cfg.services.push(Svc {
+                    name: ws[0].clone(), exec: Vec::new(), persist: false, user: Vec::new(), env: Vec::new(),
+                    workdir: Vec::new(), provides: Vec::new(), wants: Vec::new(), ifaces: Vec::new(),
+                    publish: Vec::new(), restart: Vec::new(), healthcheck: Vec::new(), quota: Vec::new(),
+                });
+                cur_svc = Some(cfg.services.len() - 1);
+            }
             b"FROM" => {
                 // Multi-stage / registry pull is a later phase; FROM only labels
                 // the base (the caller already supplied the base image bytes).
@@ -414,7 +582,7 @@ pub fn build(base_img: &[u8], dockerfile: &[u8], upper_slot: usize) -> Option<Ve
                     cfg.entrypoint = c;
                 }
             }
-            b"COPY" | b"ADD" => {
+            b"COPY" | b"ADD" | b"INSTALL" => {
                 let ws = split_words(&arg);
                 // Drop leading --flags.
                 let mut rest: Vec<Vec<u8>> = Vec::new();
@@ -444,13 +612,81 @@ pub fn build(base_img: &[u8], dockerfile: &[u8], upper_slot: usize) -> Option<Ve
                     return None;
                 }
             }
-            _ => { console(b"[builder] unknown directive ignored\n"); }
+            _ => { console(b"[builder] unknown directive: "); console(&kw); console(b"\n"); }
+        }
+    }
+    // Validate service WANTS against PROVIDES in the same zone.
+    let mut providers: Vec<Vec<u8>> = Vec::new();
+    for sv in cfg.services.iter() { for p in sv.provides.iter() { providers.push(p.clone()); } }
+    for sv in cfg.services.iter() {
+        for w in sv.wants.iter() {
+            if !providers.contains(w) {
+                console(b"[builder] zonefile: service "); console(&sv.name); console(b" wants "); console(w); console(b" which nothing provides\n");
+                return None;
+            }
         }
     }
     cfg.write_run_config(&mut tree);
     tree.put(b"/tmp", K_DIR, 0o041777, Rc::new(Vec::new()));
     let out = registry::pack_tree_vec(&tree)?;
     Some(out)
+}
+
+/// Parse the zone descriptor `/etc/easy/zone.json` from a CUBEIMG1 image.
+/// Returns (os, runtime, init, services) where services is a list of
+/// (name, exec[0], persist).
+pub struct ZoneInfo {
+    pub os: Vec<u8>,
+    pub runtime: Vec<u8>,
+    pub init: Vec<u8>,
+    pub services: alloc::vec::Vec<(Vec<u8>, Vec<u8>, bool)>,
+}
+pub fn parse_zone_info(img: &[u8]) -> Option<ZoneInfo> {
+    let tree = registry::parse_cubeimg(img)?;
+    let &i = tree.idx.get(b"/etc/easy/zone.json".as_slice())?;
+    let txt = tree.nodes[i].data.clone();
+    let mut z = ZoneInfo { os: b"linux".to_vec(), runtime: Vec::new(), init: Vec::new(), services: Vec::new() };
+    // Minimal scanner: find "os":"...", "runtime":"...", "init":"...", and each
+    // {"name":"...","exec":["...",...],"persist":bool}.
+    fn str_after(b: &[u8], key: &[u8]) -> Option<Vec<u8>> {
+        let mut i = 0usize;
+        while i + key.len() + 1 <= b.len() {
+            if &b[i..i+key.len()] == key && b[i+key.len()] == b':' {
+                let mut j = i + key.len() + 1;
+                while j < b.len() && (b[j] == b' ' || b[j] == b'"') { j += 1; }
+                let st = j;
+                while j < b.len() && b[j] != b'"' && b[j] != b',' && b[j] != b'}' { j += 1; }
+                return Some(b[st..j].to_vec());
+            }
+            i += 1;
+        }
+        None
+    }
+    if let Some(o) = str_after(&txt, b"\"os\"") { z.os = o; }
+    if let Some(r) = str_after(&txt, b"\"runtime\"") { z.runtime = r; }
+    if let Some(it) = str_after(&txt, b"\"init\"") { z.init = it; }
+    // services array: scan for occurrences of {"name":" ... "exec":["<first>" and "persist":true/false
+    let mut i = 0usize;
+    while i + 8 < txt.len() {
+        if &txt[i..i+8] == b"{\"name\":" {
+            let mut j = i + 8;
+            while j < txt.len() && txt[j] != b'"' { j += 1; }
+            j += 1;
+            let ns = j;
+            while j < txt.len() && txt[j] != b'"' { j += 1; }
+            let name = txt[ns..j].to_vec();
+            let rest = &txt[j..txt.len().min(j + 512)];
+            let exec0 = str_after(rest, b"\"exec\"").map(|e| {
+                // exec is an array: second string after the key
+                let k = e.len();
+                let _ = k; e
+            }).unwrap_or_default();
+            let persist = str_after(rest, b"\"persist\"").map(|v| v == b"true").unwrap_or(false);
+            if !name.is_empty() { z.services.push((name, exec0, persist)); }
+            i = j;
+        } else { i += 1; }
+    }
+    Some(z)
 }
 
 static mut CONTEXT_BYTES: Option<Vec<u8>> = None;

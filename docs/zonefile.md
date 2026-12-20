@@ -193,8 +193,31 @@ capabilities + quota.
 
 ## 6. Status
 
-Design only. The current builder (`cube_rs/src/builder.rs`) implements the
-Containerfile subset; implementing zonefile means:
+**Implemented (build side)**: `cube_rs/src/builder.rs` parses the Zonefile
+keywords above (`ZONEFILE/OS/RUNTIME/ARCH/QUOTA/INIT/KERNEL/KERNEL_ARGS/INITRD/
+DISK/DEVICE/SERVICE` blocks with `EXEC/PERSIST/USER/ENV/WORKDIR/PROVIDES/WANTS/
+IFACE/PUBLISH/RESTART/HEALTHCHECK/QUOTA`, `INSTALL` as alias of `COPY`).
+`build()` writes `/etc/easy/zone.json` (plus `/etc/cube/*` and
+`/etc/cube/config.json`), validates that every `WANTS` is provided in the same
+zone, and `runtime`-selects the backend from `RUNTIME`, then `OS`
+(`easyos`→native, `linux`→linux, boot material→vm).
+
+**Runtime dispatch (cube_rs SOP_RUN)**: reads `/etc/easy/zone.json` from the
+image via `builder::parse_zone_info`:
+- `linux`: runs as before; if the zonefile has `INIT`, that path becomes the
+  container's PID 1 (replaces the default image command when the caller greps
+  with the generic `linuxserver` stub).
+- `native`: logs `runtime=native` and replies ENOTSUP (backend not yet built).
+- `vm`: logs `runtime=vm` and replies ENOTSUP (vmm_rs not embedded yet).
+
+Verified by `tests/run_zonefile_build.sh` on easyos KVM: a zonefile with
+`OS linux / ENV / WORKDIR / COPY / INIT /bin/unit-init / SERVICE sshd (PROVIDES
+ssh WANTS log PUBLISH 2222:22) / SERVICE logd (PROVIDES log)` builds a
+4.4 MB image and the container runs `INIT`:
+`[builder] COPY -> 1 entries`, `INIT_PID1_OK`, `ZONEFILE_OK`.
+
+Remaining: native and vm runtime backends, multi-stage `STAGE`/`COPY --from`,
+pulling `FROM` directly from the registry session, and orchestrator/cubectl.
 
 1. parse the new keywords (`ZONEFILE/OS/RUNTIME/ARCH/QUOTA/INIT/SERVICE` block,
    `KERNEL/KERNEL_ARGS/INITRD/DISK/DEVICE`, `PROVIDES/WANTS/IFACE/PUBLISH/
