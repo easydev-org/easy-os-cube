@@ -31,10 +31,24 @@ terminal endpoints granted by its launcher/zone manager.
   host proxy (QEMU slirp 10.0.2.2).
 - DNS resolution (the client takes `ip:port`; a resolver service or DoH can
   plug in front of it).
-- image cache/GC and digest verification are minimal: content is not verified
-  against the manifest digest yet (verify sha256 in the Tar/Registry path is a
-  follow-up), and each SOP_PULL_SIZE does one download then SOP_PULL copies the
-  cached bytes.
+- image cache/GC; digest verification is minimal (the client does not verify
+  layer bytes against the manifest digest yet). Each SOP_PULL_SIZE does one
+  download and caches the flattened CUBEIMG1; SOP_PULL copies it out.
+
+## Notes found while verifying a real image
+
+* The test builds `netstack_rs` from the current easyrt source (the prebuilt
+  binary bound the removed `CAP_FIND_NAME`) and patches two things in its
+  source: the single legacy TCP terminal aborts the previous socket and varies
+  the local port before `connect:` (the fixed port 49152 stays in TIME_WAIT
+  after the first request), and `now()` uses `easyrt::clock_ns() / 1_000_000`
+  because `easyrt::clock_millis()` only returns the sub-second field and wraps
+  every second, which breaks smoltcp's retransmission timers on transfers
+  longer than one second.
+* `linuxserver` rejects static non-PIE ELF executables linked at low addresses
+  (e.g. 0x400000, as in the `hello-world` image): the kernel identity-maps the
+  low 1 GiB with 2 MiB huge leaves, so `VSPACE_MAP_RANGE` refuses to install a
+  4 KiB page there. PIE/high-address binaries (busybox, alpine, debian) work.
 
 ## Test
 
@@ -43,4 +57,18 @@ terminal endpoints granted by its launcher/zone manager.
 cube_rs registry session + runtime session, `TINY_IMG=1` builds a synthetic
 static image for a fast smoke; without it uses an imported busybox image.
 
-Verified: `TINY_IMG=1` → `PHASE2_REGISTRY_PASS` (`CUBE_PULL_RUN_OK`).
+Verified: `TINY_IMG=1` → `PHASE2_REGISTRY_PASS` (`CUBE_PULL_RUN_OK`); and a
+real `busybox:latest` layer pulled from a registry-v2 mirror and run inside the
+same easyos KVM guest:
+
+```
+[reg] layer 2225642
+[reg] tar 4679680 tree 1 -> 448
+[reg] packed 4457685
+[p2] pull size=4457685
+[p2] pull got=4457685
+[lsrv] linux server up
+hi
+CUBE_PULL_RUN_OK
+PHASE2_REGISTRY_PASS
+```

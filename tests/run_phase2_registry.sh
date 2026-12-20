@@ -55,6 +55,16 @@ if old in s:
     print("patched netstack")
 else:
     print("netstack pattern not found")
+# smoltcp timers need a monotonic clock: easyrt::clock_millis() wraps every second
+# (sub-second field only) and breaks retransmission timers on transfers > 1 s.
+p2 = sys.argv[1]
+s = open(p2).read()
+old_now = "fn now() -> Instant { Instant::from_millis(e::clock_millis() as i64) }"
+new_now = "fn now() -> Instant { Instant::from_millis((e::clock_ns() / 1_000_000) as i64) }"
+if old_now in s:
+    s = s.replace(old_now, new_now)
+    open(p2, "w").write(s)
+    print("patched netstack clock")
 PYEOF
 cp /root/easy-os-userland/manifest/src/lib.rs "$NB/manifest/src/"
 cat > "$NB/manifest/Cargo.toml" <<EOF
@@ -320,9 +330,16 @@ python3 "$OUT/registry_host.py" "$OUT" "$REPO" > "$OUT/host.log" 2>&1 &
 HP=$!
 sleep 1
 
-python3 - "$OUT" "$REPO" "$PORT" <<'PY'
-import sys, os, json
+if [ "${TINY_IMG:-0}" = "1" ]; then
+  RUN_ARGS=(/hello)
+else
+  RUN_ARGS=(/bin/sh -c "echo hi > /tmp/w; cat /tmp/w; echo CUBE_PULL_RUN_OK")
+fi
+[ "$#" -gt 0 ] && RUN_ARGS=("$@")
+python3 - "$OUT" "$REPO" "$PORT" "${RUN_ARGS[@]}" <<'PY'
+import sys, os, json, struct
 out, repo, port = sys.argv[1], sys.argv[2], int(sys.argv[3])
+run_args = sys.argv[4:]
 def arr(b): return ",".join(str(x) for x in b)
 cube = open(os.path.join(out, "w/cube/target/x86_64-unknown-none/release/cube"), "rb").read()
 netstack = open(os.path.join(out, "w/netstack/target/x86_64-unknown-none/release/netstack"), "rb").read()
@@ -334,6 +351,7 @@ const CUBE_ELF: &[u8] = &[CUBE];
 const NETSTACK_ELF: &[u8] = &[NETSTACK];
 const PORT: u64 = @PORT@;
 const REPO: &[u8] = b"@REPO@";
+const RUN_BUNDLE: &[u8] = &[@RUNBUNDLE@];
 fn putn(mut v: u64) { let mut b = [0u8; 20]; let mut n = 0usize; if v == 0 { b[0] = b'0'; n = 1; } while v > 0 { b[n] = b'0' + (v % 10) as u8; n += 1; v /= 10; } for i in 0..n { e::console_put(b[n - 1 - i]); } }
 fn fnv(d: &[u8]) -> u64 { let mut h: u64 = 1469598103934665603; for &x in d { h ^= x as u64; h = h.wrapping_mul(1099511628211); } h }
 fn main() -> ! {
@@ -416,14 +434,11 @@ fn main() -> ! {
     let rep2_id = e::cap_objid(rep2_ep).unwrap_or(0);
     let rsess = match e::ClientSession::open(ctl2_id, rep2_id) { Some(s) => s, None => { e::console_write(b"[p2] run open fail\n"); e::exit(1) } };
     // argv bundle: /bin/sh -c "echo hi > /tmp/w; cat /tmp/w; echo CUBE_PULL_RUN_OK"
-    let av: [&[u8]; 3] = [b"@RUN0@", b"-c", b"@RUN2@"];
-    let mut nb = alloc::vec::Vec::new();
-    nb.extend_from_slice(&(av.len() as u32).to_le_bytes());
-    for a in av.iter() { nb.extend_from_slice(&(a.len() as u32).to_le_bytes()); nb.extend_from_slice(a); }
-    let abuf = match e::SharedBuffer::create(nb.len() + 16) { Some(mut b) => { b.as_mut_slice()[..nb.len()].copy_from_slice(&nb); b }, None => e::exit(1) };
+    let nb = RUN_BUNDLE;
+    let abuf = match e::SharedBuffer::create(nb.len() + 16) { Some(mut b) => { b.as_mut_slice()[..nb.len()].copy_from_slice(nb); b }, None => e::exit(1) };
     let code = rsess.call_buffer(0x101, &[], &abuf);
     e::console_write(b"[p2] run word="); putn(code); e::console_write(b"\n");
-    if code & (1u64 << 63) != 0 { e::console_write(b"[p2] RUN_FAIL\n"); e::exit(1); }
+    if code & (1u64 << 63) != 0 || code != 0 { e::console_write(b"[p2] RUN_FAIL\n"); e::exit(1); }
     e::console_write(b"CUBE_PULL_RUN_OK\n");
     e::exit(0)
 }
@@ -448,21 +463,36 @@ static ALLOC: Bump = Bump;
 e::easy_entry!(main);
 '''
 src = src.replace("[CUBE]", "[" + arr(cube) + "]").replace("[NETSTACK]", "[" + arr(netstack) + "]").replace("@PORT@", str(port)).replace("@REPO@", repo)
-src = src.replace("@RUN0@", "/hello" if os.environ.get("TINY_IMG") == "1" else "/bin/sh")
-src = src.replace("@RUN2@", "x" if os.environ.get("TINY_IMG") == "1" else "echo hi > /tmp/w; cat /tmp/w; echo CUBE_PULL_RUN_OK")
+bundle = struct.pack("<I", len(run_args))
+for a in run_args:
+    ab = a.encode(); bundle += struct.pack("<I", len(ab)) + ab
+src = src.replace("@RUNBUNDLE@", ",".join(str(x) for x in bundle))
 open(os.path.join(out, "launch.rs"), "w").write(src)
 PY
 rustc --edition 2021 --target $TGT $CFLAGS --extern easyrt="$LIB" -o "$OUT/launch" "$OUT/launch.rs" 2>&1 | grep -E "^error" -A8 | head -30 || true
 [ -x "$OUT/launch" ] || { echo "launch build failed"; exit 1; }
 
 LOG="$OUT/serial.log"
-timeout 170 qemu-system-x86_64 -machine microvm,accel=kvm -cpu host -smp 2 -m 512M \
+# The guest launcher exits after the run but the microkernel keeps spinning, so
+# watch the serial log and stop QEMU as soon as the marker (or failure) appears.
+( timeout 300 qemu-system-x86_64 -machine microvm,accel=kvm -cpu host -smp 2 -m 512M \
   -nographic -no-reboot -global virtio-mmio.force-legacy=false \
   -netdev user,id=n0 -device virtio-net-device,netdev=n0 \
-  -kernel "$KERNEL" -initrd "$OUT/launch" > "$LOG" 2>&1 || true
+  -kernel "$KERNEL" -initrd "$OUT/launch" > "$LOG" 2>&1 ) &
+QP=$!
+FOUND=0
+for _ in $(seq 1 300); do
+  sleep 1
+  if tr -d '\000\r' < "$LOG" 2>/dev/null | grep -q "CUBE_PULL_RUN_OK"; then FOUND=1; break; fi
+  if tr -d '\000\r' < "$LOG" 2>/dev/null | grep -q "RUN_FAIL\|PULL_SIZE_FAIL\|PULL_FAIL"; then break; fi
+  kill -0 $QP 2>/dev/null || break
+done
+kill $QP 2>/dev/null || true
+pkill -P $QP 2>/dev/null || true
+wait $QP 2>/dev/null || true
 kill -9 $HP 2>/dev/null || true
-tr -d '\000\r' < "$LOG" | tail -30
-if tr -d '\000\r' < "$LOG" | grep -q "CUBE_PULL_RUN_OK"; then
+tr -d '\000\r' < "$LOG" | grep -vE "^\[mk\]" | tail -20
+if [ "$FOUND" = "1" ]; then
   echo "PHASE2_REGISTRY_PASS"
 else
   echo "PHASE2_REGISTRY_FAIL"; exit 1

@@ -599,7 +599,6 @@ fn pull_image(ip: u32, port: u16, repo: &[u8], reference: &[u8]) -> PullResult {
     } else {
         r_image_fill(&mj, &mut layer_digests, &mut cfg_digest);
     }
-    e::console_write(b"[reg] manifest ok layers="); putn(layer_digests.len() as u64); e::console_write(b"\n");
     if layer_digests.is_empty() { return r; }
     // 2) config
     if !cfg_digest.is_empty() {
@@ -637,20 +636,11 @@ fn pull_image(ip: u32, port: u16, repo: &[u8], reference: &[u8]) -> PullResult {
     let mut wd = r.workdir.clone(); wd.push(0);
     tree.put(b"/etc/cube/workdir", K_FILE, 0o100644, Rc::new(wd));
     tree.put(b"/tmp", K_DIR, 0o041777, Rc::new(Vec::new()));
-    // 5) pack
-    let mut size_buf = Vec::new();
-    size_buf.resize(16, 0);
-    let _ = size_buf;
-    // compute size by packing into a scratch estimate: allocate and pack
-    let est = 32usize + (tree.idx.len() + 1) * 24 + 64 * 1024;
-    let datasize: usize = tree.idx.values().map(|&i| tree.nodes[i].data.len()).sum();
-    let mut img = Vec::new();
-    img.resize(est + datasize, 0);
-    let total = pack_tree(&tree, &mut img);
-    if total > 0 {
-        img.truncate(total);
-        r.image = Some(img);
-    } else { e::console_write(b"[reg] pack fail\n"); }
+    // 5) pack (hardlink-deduplicated: unique data buffers only)
+    match pack_tree_vec(&tree) {
+        Some(img) => { r.image = Some(img); }
+        None => { e::console_write(b"[reg] pack fail\n"); }
+    }
     r
 }
 
