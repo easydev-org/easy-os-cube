@@ -62,6 +62,8 @@ fn main() {
     let mut f = std::fs::File::create(format!("{}/cube_embed.rs", out)).unwrap();
     writeln!(f, "pub static IMAGEFS_ELF: &[u8] = {};", arr(&std::fs::read(std::env::var("CUBE_IMAGEFS").unwrap()).unwrap())).unwrap();
     writeln!(f, "pub static LINUXSERVER_ELF: &[u8] = {};", arr(&std::fs::read(std::env::var("CUBE_LINUXSERVER").unwrap()).unwrap())).unwrap();
+    let vm = std::env::var("CUBE_VMM").ok().and_then(|p| std::fs::read(p).ok()).unwrap_or_default();
+    writeln!(f, "pub static VMM_ELF: &[u8] = {};", arr(&vm)).unwrap();
 }
 CEOF
   fi

@@ -135,6 +135,102 @@ fn run_native(services: &[(Vec<u8>, Vec<Vec<u8>>, bool)]) -> u64 {
     if last < 0 { u64::MAX } else { last as u64 }
 }
 
+/// VM runtime backend (runtime=vm): boot the zonefile's KERNEL (raw 64-bit
+/// blob or Linux-style staged image) inside a ring-3 VMM (`vmm_rs`), giving it
+/// the guest RAM region and (optionally) the DISK region as capabilities.
+///
+/// Guest RAM layout written by this backend before starting vmm_rs (the
+/// kernel/loader convention vmm_rs reads):
+///   0x1000  u64 entry RIP (GPA 0x100000 when the image is a flat blob)
+///   0x1020  u64 virtio-mmio base (0xF0000000) when a DISK is present
+///   0x1028  u64 disk capacity in 512-byte sectors
+///   0x90000 Linux boot_params zero page (ramdisk_image @0x218, size @0x21c)
+///   0x100000 kernel image (first byte 0xFC marks "staged, do not overwrite")
+///   initrd   after the kernel, page aligned
+fn run_vm(zone: &crate::builder::ZoneInfo) -> u64 {
+    if VMM_ELF.is_empty() { e::console_write(b"[cube-run] runtime=vm: vmm_rs not embedded (CUBE_VMM)\n"); return u64::MAX - 1; }
+    if zone.kernel.is_empty() { e::console_write(b"[cube-run] runtime=vm: no KERNEL in zonefile\n"); return u64::MAX - 1; }
+    let img = image_bytes().unwrap_or(&[]);
+    let tree = match crate::registry::parse_cubeimg(img) { Some(t) => t, None => return u64::MAX };
+    let kpath = crate::registry::norm(&zone.kernel);
+    let &ki = match tree.idx.get(&kpath) { Some(i) => i, None => { e::console_write(b"[cube-run] runtime=vm: KERNEL not in image: "); e::console_write(&kpath); e::console_write(b"\n"); return u64::MAX; } };
+    let kernel = tree.nodes[ki].data.clone();
+    let mut initrd_bytes: Vec<u8> = Vec::new();
+    if !zone.initrd.is_empty() {
+        let ip = crate::registry::norm(&zone.initrd);
+        if let Some(&ii) = tree.idx.get(&ip) { initrd_bytes = tree.nodes[ii].data.as_ref().clone(); }
+        else { e::console_write(b"[cube-run] runtime=vm: INITRD not in image\n"); return u64::MAX; }
+    }
+    let mut disk_bytes: Vec<u8> = Vec::new();
+    if !zone.disk.is_empty() && zone.disk != b"rootfs+" {
+        let dp = crate::registry::norm(&zone.disk);
+        if let Some(&di) = tree.idx.get(&dp) { disk_bytes = tree.nodes[di].data.as_ref().clone(); }
+        else { e::console_write(b"[cube-run] runtime=vm: DISK not in image\n"); return u64::MAX; }
+    }
+    // Guest RAM: 256 MiB scatter region (vmm_rs keeps EPT tables near 0xFF00000).
+    let ram_pages: u64 = 256 * 1024 * 1024 / 4096;
+    let rgn = match e::region_create_scatter(ram_pages) { Some(r) => r, None => return u64::MAX };
+    let rva = match e::region_map(rgn) { Some(v) => v, None => return u64::MAX };
+    let ram_len = (ram_pages as usize) * 4096;
+    // Clear and stage.
+    unsafe {
+        core::ptr::write_bytes(rva as *mut u8, 0, ram_len);
+        let base = rva as *mut u8;
+        let k_gpa: usize = 0x10_0000;
+        if kernel.len() + k_gpa < ram_len {
+            core::ptr::copy_nonoverlapping(kernel.as_ptr(), base.add(k_gpa), kernel.len());
+        }
+        let entry: u64 = 0x10_0000;
+        core::ptr::write_unaligned((rva + 0x1000) as *mut u64, entry);
+        if !initrd_bytes.is_empty() {
+            let i_gpa = (k_gpa + kernel.len() + 0xfff) & !0xfff;
+            if i_gpa + initrd_bytes.len() < ram_len {
+                core::ptr::copy_nonoverlapping(initrd_bytes.as_ptr(), base.add(i_gpa), initrd_bytes.len());
+                core::ptr::write_unaligned((rva + 0x90000 + 0x218) as *mut u32, i_gpa as u32);
+                core::ptr::write_unaligned((rva + 0x90000 + 0x21c) as *mut u32, initrd_bytes.len() as u32);
+            }
+        }
+        if !disk_bytes.is_empty() {
+            core::ptr::write_unaligned((rva + 0x1020) as *mut u64, 0xF000_0000u64);
+            core::ptr::write_unaligned((rva + 0x1028) as *mut u64, (disk_bytes.len() / 512) as u64);
+        }
+    }
+    // Disk region (optional): named `disk-region`.
+    let disk_rgn = if !disk_bytes.is_empty() {
+        let dpages = ((disk_bytes.len() + 4095) / 4096) as u64;
+        match e::region_create_scatter(dpages) {
+            Some(r) => {
+                if let Some(dva) = e::region_map(r) {
+                    unsafe { core::ptr::copy_nonoverlapping(disk_bytes.as_ptr(), dva as *mut u8, disk_bytes.len()); }
+                }
+                Some(r)
+            }
+            None => return u64::MAX,
+        }
+    } else { None };
+    // Spawn the VMM.
+    let vpid = match e::spawn_suspended(VMM_ELF) { Some(p) => p, None => { e::console_write(b"[cube-run] runtime=vm: spawn vmm failed\n"); return u64::MAX; } };
+    let _ = e::cap_copy_named(rgn, vpid as usize, e::CAP_READ | e::CAP_WRITE | e::CAP_GRANT, b"guest-ram-region");
+    if let Some(dr) = disk_rgn {
+        let _ = e::cap_copy_named(dr, vpid as usize, e::CAP_READ | e::CAP_WRITE | e::CAP_GRANT, b"disk-region");
+    }
+    let args: [&[u8]; 1] = [b"vmm_rs"];
+    if let Some(sp) = e::build_startup_page(&args, &[], &[]) { let _ = e::map_into(vpid as usize, sp, e::STARTUP_VA); }
+    if !e::start_task(vpid) { return u64::MAX; }
+    e::console_write(b"[cube-run] runtime=vm: vmm started tid="); print_u64(vpid as u64); e::console_write(b" kernel="); print_u64(kernel.len() as u64); e::console_write(b"\n");
+    let code = e::wait(vpid);
+    e::console_write(b"[cube-run] runtime=vm: vmm exited "); print_u64(if code < 0 { 0 } else { code as u64 }); e::console_write(b"\n");
+    let _ = e::task_kill(vpid);
+    if code < 0 { u64::MAX } else { code as u64 }
+}
+
+fn print_u64(mut v: u64) {
+    let mut b = [0u8; 20]; let mut n = 0usize;
+    if v == 0 { b[0] = b'0'; n = 1; }
+    while v > 0 { b[n] = b'0' + (v % 10) as u8; n += 1; v /= 10; }
+    for i in 0..n { e::console_put(b[n - 1 - i]); }
+}
+
 fn parse_argv(buf: &[u8]) -> Option<alloc::vec::Vec<alloc::vec::Vec<u8>>> {
     // Layout: [u32 argc] then per arg [u32 len][bytes].
     if buf.len() < 4 { return None; }
@@ -197,7 +293,10 @@ impl e::Server for CubeServer {
                             }
                         }
                         let code = match backend {
-                            2 => { e::console_write(b"[cube-run] runtime=vm: vmm backend not embedded\n"); u64::MAX - 1 }
+                            2 => {
+                                let z = crate::builder::parse_zone_info(img).unwrap_or(crate::builder::ZoneInfo { os: Vec::new(), runtime: Vec::new(), init: Vec::new(), kernel: Vec::new(), initrd: Vec::new(), cmdline: Vec::new(), disk: Vec::new(), services: Vec::new() });
+                                run_vm(&z)
+                            }
                             1 => {
                                 let svcs = crate::builder::parse_zone_info(img).map(|z| z.services).unwrap_or_default();
                                 run_native(&svcs)

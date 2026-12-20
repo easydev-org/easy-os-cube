@@ -645,6 +645,11 @@ pub struct ZoneInfo {
     pub os: Vec<u8>,
     pub runtime: Vec<u8>,
     pub init: Vec<u8>,
+    /// vm boot material paths inside the image
+    pub kernel: Vec<u8>,
+    pub initrd: Vec<u8>,
+    pub cmdline: Vec<u8>,
+    pub disk: Vec<u8>,
     /// services: (name, exec argv, persist)
     pub services: alloc::vec::Vec<(Vec<u8>, alloc::vec::Vec<Vec<u8>>, bool)>,
 }
@@ -652,7 +657,7 @@ pub fn parse_zone_info(img: &[u8]) -> Option<ZoneInfo> {
     let tree = registry::parse_cubeimg(img)?;
     let &i = tree.idx.get(b"/etc/easy/zone.json".as_slice())?;
     let txt = tree.nodes[i].data.clone();
-    let mut z = ZoneInfo { os: b"linux".to_vec(), runtime: Vec::new(), init: Vec::new(), services: Vec::new() };
+    let mut z = ZoneInfo { os: b"linux".to_vec(), runtime: Vec::new(), init: Vec::new(), kernel: Vec::new(), initrd: Vec::new(), cmdline: Vec::new(), disk: Vec::new(), services: Vec::new() };
     // Minimal scanner: find "os":"...", "runtime":"...", "init":"...", and each
     // {"name":"...","exec":["...",...],"persist":bool}.
     fn str_after(b: &[u8], key: &[u8]) -> Option<Vec<u8>> {
@@ -672,6 +677,10 @@ pub fn parse_zone_info(img: &[u8]) -> Option<ZoneInfo> {
     if let Some(o) = str_after(&txt, b"\"os\"") { z.os = o; }
     if let Some(r) = str_after(&txt, b"\"runtime\"") { z.runtime = r; }
     if let Some(it) = str_after(&txt, b"\"init\"") { z.init = it; }
+    if let Some(v) = str_after(&txt, b"\"kernel\"") { z.kernel = v; }
+    if let Some(v) = str_after(&txt, b"\"initrd\"") { z.initrd = v; }
+    if let Some(v) = str_after(&txt, b"\"kernel_args\"") { z.cmdline = v; }
+    if let Some(v) = str_after(&txt, b"\"disk\"") { z.disk = v; }
     // services array: scan each object starting at {"name":"..."} and decode
     // its name, exec argv and persist flag (balanced-brace object span).
     let mut i = 0usize;

@@ -210,7 +210,11 @@ image via `builder::parse_zone_info`:
 - `native`: the native backend (`cube_rs/src/main.rs::run_native`) loads each
   SERVICE EXEC ELF from the image tree, spawns it as an easyos task with a
   startup page (argv) and waits for it — no linuxserver/imagefs involved.
-- `vm`: logs `runtime=vm` and replies ENOTSUP (vmm_rs not embedded yet).
+- `vm`: `cube_rs/src/main.rs::run_vm` stages the zonefile KERNEL at guest GPA
+  0x100000 (plus optional INITRD at the page after it, with the Linux
+  boot_params ramdisk fields, and the DISK in a `disk-region` capability), into
+  a 256 MiB guest-RAM region granted as `guest-ram-region`, then spawns the
+  embedded ring-3 `vmm_rs` (built-in as `VMM_ELF` / `CUBE_VMM`) and waits for it.
 
 Verified by `tests/run_native_backend.sh` on easyos KVM: `OS easyos /
 RUNTIME native` with `COPY ... /bin/svc1 /bin/svc2` and two SERVICE blocks
@@ -234,8 +238,26 @@ ssh WANTS log PUBLISH 2222:22) / SERVICE logd (PROVIDES log)` builds a
 4.4 MB image and the container runs `INIT`:
 `[builder] COPY -> 1 entries`, `INIT_PID1_OK`, `ZONEFILE_OK`.
 
-Remaining: vm runtime backend (vmm_rs), multi-stage `STAGE`/`COPY --from`,
-pulling `FROM` directly from the registry session, and orchestrator/cubectl.
+Verified by `tests/run_vm_backend.sh` on easyos KVM (nested VMX): a zonefile
+with `OS generic / RUNTIME vm / KERNEL /boot/gk` (a flat 64-bit guest kernel
+linked at 0x100000 built from `tests/vm_guest.S`) builds an image, `SOP_RUN`
+spawns `vmm_rs` with the guest RAM region, VMX entry runs the guest and its
+COM1 output appears:
+
+```
+[cube-run] runtime=vm: vmm started tid=4 kernel=55
+[vmm] create: vmxon_core
+... [vmm] create: done
+VM_GUEST_OK
+[cube-run] runtime=vm: vmm exited 0
+[vm] run word=0
+VM_BACKEND_OK
+VM_BACKEND_PASS
+```
+
+Remaining: multi-stage `STAGE`/`COPY --from`, pulling `FROM` directly from the
+registry session, booting a real distro kernel/initrd with virtio-blk /
+virtio-net devices, and orchestrator/cubectl.
 
 1. parse the new keywords (`ZONEFILE/OS/RUNTIME/ARCH/QUOTA/INIT/SERVICE` block,
    `KERNEL/KERNEL_ARGS/INITRD/DISK/DEVICE`, `PROVIDES/WANTS/IFACE/PUBLISH/

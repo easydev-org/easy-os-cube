@@ -227,6 +227,8 @@ fn main() {
     let ls = std::fs::read(std::env::var("CUBE_LINUXSERVER").unwrap()).unwrap();
     writeln!(f, "pub static IMAGEFS_ELF: &[u8] = {};", arr(&im)).unwrap();
     writeln!(f, "pub static LINUXSERVER_ELF: &[u8] = {};", arr(&ls)).unwrap();
+    let vm = std::env::var("CUBE_VMM").ok().and_then(|p| std::fs::read(p).ok()).unwrap_or_default();
+    writeln!(f, "pub static VMM_ELF: &[u8] = {};", arr(&vm)).unwrap();
 }
 CEOF
 ( cd "$OUT/w/cube" && CUBE_IMAGEFS="$OUT/w/imagefs/target/$TGT/release/imagefs" CUBE_LINUXSERVER="$OUT/w/lsrv/target/$TGT/release/linuxserver" cargo build --release --offline 2>&1 | grep -E "^error" -A8 | head -30 || true )
