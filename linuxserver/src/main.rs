@@ -24,24 +24,106 @@ use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use easyrt as e;
 
-// --- bump allocator over a static heap ---
-struct Bump;
-static mut HEAP: [u8; 64 << 20] = [0; 64 << 20];
-static NEXT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-unsafe impl core::alloc::GlobalAlloc for Bump {
+// --- free-list allocator over a static heap ---
+// linuxserver is long-lived: guest processes (Xorg, X clients) make many
+// short-lived allocations per syscall (Vecs, BTreeMap nodes, path buffers), so
+// a bump allocator exhausts the heap. This is a first-fit allocator with a
+// sorted free list and coalescing; every allocation carries a 16-byte header
+// immediately before the returned pointer holding its block start and size,
+// so arbitrary power-of-two alignment is supported.
+const HEAP_SIZE: usize = 64 << 20;
+#[repr(align(16))]
+struct HeapMem([u8; HEAP_SIZE]);
+static mut HEAP: HeapMem = HeapMem([0; HEAP_SIZE]);
+
+#[repr(C)]
+struct FreeBlk { size: usize, next: *mut FreeBlk }
+#[repr(C)]
+struct AllocHdr { block: *mut u8, size: usize }
+
+static mut FREE_HEAD: *mut FreeBlk = core::ptr::null_mut();
+static mut HEAP_READY: bool = false;
+
+struct HeapAlloc;
+unsafe impl core::alloc::GlobalAlloc for HeapAlloc {
     unsafe fn alloc(&self, layout: core::alloc::Layout) -> *mut u8 {
-        let base = core::ptr::addr_of_mut!(HEAP) as *mut u8;
-        let cur = NEXT.load(core::sync::atomic::Ordering::Relaxed);
-        let aligned = (cur + layout.align() - 1) & !(layout.align() - 1);
-        let end = aligned + layout.size();
-        if end > (64 << 20) { return core::ptr::null_mut(); }
-        NEXT.store(end, core::sync::atomic::Ordering::Relaxed);
-        base.add(aligned)
+        let heap_base = core::ptr::addr_of_mut!(HEAP) as *mut u8;
+        if !HEAP_READY {
+            let b = heap_base as *mut FreeBlk;
+            (*b).size = HEAP_SIZE;
+            (*b).next = core::ptr::null_mut();
+            FREE_HEAD = b;
+            HEAP_READY = true;
+        }
+        let align = if layout.align() < 16 { 16 } else { layout.align() };
+        let size = (layout.size().max(1) + 15) & !15;
+        // First fit over the address-sorted free list.
+        let mut prev: *mut FreeBlk = core::ptr::null_mut();
+        let mut cur = FREE_HEAD;
+        while !cur.is_null() {
+            let base = cur as usize;
+            let blk_size = (*cur).size;
+            let user = (base + 16 + align - 1) & !(align - 1);
+            let need_end = user + size;
+            if need_end <= base + blk_size {
+                let next = (*cur).next;
+                let total = base + blk_size - base;
+                let mut used = need_end - base;
+                let rem = base + blk_size - need_end;
+                if rem >= 32 {
+                    // Split: keep the leading allocated part, free the tail.
+                    let tail = need_end as *mut FreeBlk;
+                    (*tail).size = rem;
+                    (*tail).next = next;
+                    if prev.is_null() { FREE_HEAD = tail; } else { (*prev).next = tail; }
+                    used = need_end - base;
+                } else {
+                    used = total;
+                    if prev.is_null() { FREE_HEAD = next; } else { (*prev).next = next; }
+                }
+                let hdr = (user - 16) as *mut AllocHdr;
+                (*hdr).block = base as *mut u8;
+                (*hdr).size = used;
+                return user as *mut u8;
+            }
+            prev = cur;
+            cur = (*cur).next;
+        }
+        e::console_write(b"[lsrv] OOM heap size="); putn(layout.size() as u64); e::console_write(b"\n");
+        core::ptr::null_mut()
     }
-    unsafe fn dealloc(&self, _p: *mut u8, _l: core::alloc::Layout) {}
+    unsafe fn dealloc(&self, ptr: *mut u8, _layout: core::alloc::Layout) {
+        if ptr.is_null() { return; }
+        let hdr = (ptr as usize - 16) as *mut AllocHdr;
+        let block = (*hdr).block;
+        let size = (*hdr).size;
+        if size < 16 { return; }
+        // Insert into the address-sorted free list.
+        let mut prev: *mut FreeBlk = core::ptr::null_mut();
+        let mut cur = FREE_HEAD;
+        while !cur.is_null() && (cur as usize) < (block as usize) {
+            prev = cur;
+            cur = (*cur).next;
+        }
+        let nb = block as *mut FreeBlk;
+        (*nb).size = size;
+        (*nb).next = cur;
+        if prev.is_null() { FREE_HEAD = nb; } else { (*prev).next = nb; }
+        // Coalesce with the following block if adjacent.
+        if !cur.is_null() && (nb as usize) + (*nb).size == cur as usize {
+            (*nb).size += (*cur).size;
+            (*nb).next = (*cur).next;
+        }
+        // Coalesce with the preceding block if adjacent.
+        if !prev.is_null() && (prev as usize) + (*prev).size == nb as usize {
+            (*prev).size += (*nb).size;
+            (*prev).next = (*nb).next;
+        }
+    }
 }
 #[global_allocator]
-static ALLOC: Bump = Bump;
+static ALLOC: HeapAlloc = HeapAlloc;
+
 
 // TrapFrame word indices (x86_64).
 const R_RAX: usize = 14;
@@ -104,6 +186,7 @@ fn map_info_page(p: &mut Proc) -> bool {
     #[allow(unreachable_code)]
     {
         if map_fresh_page(p, EASYINFO_VA, P_READ | P_USER).is_none() { return false; }
+        push_vma(p, Vma { start: EASYINFO_VA, end: EASYINFO_VA + 0x1000, rights: P_READ | P_USER, backing: Backing::Anon });
         let mut info = [0u64; 16];
         info[0] = 0x45415359494e464f; // "EASYINFO"
         info[1] = p.pid;              // pid
@@ -149,6 +232,10 @@ fn map_vdso(p: &mut Proc) -> u64 {
     for i in 0..VDSO_PAGES as usize {
         p.pages.insert(VDSO_BASE + i as u64 * 0x1000, Page { slot: slots[i], objid: 0, cow: false, fb: false });
     }
+    // Register a VMA so fork()/mprotect()/munmap() know the vDSO's rights
+    // (without it fork would derive read-only rights from a missing VMA and
+    // the child's first vDSO call would #PF -> SIGSEGV).
+    push_vma(p, Vma { start: VDSO_BASE, end: VDSO_BASE + VDSO_PAGES * 0x1000, rights: rwx, backing: Backing::Anon });
     let e_phoff = rd64(img, 32) as usize;
     let e_phent = rd16(img, 54) as usize;
     let e_phnum = rd16(img, 56) as usize;
@@ -231,7 +318,7 @@ fn mono_ms() -> u64 {
         let ticks = core::ptr::read_volatile((base + 8) as *const u64);
         if hz != 0 { return ticks * 1000 / hz; }
     }
-    e::clock_millis()
+    mono_ms()
     }
 }
 
@@ -337,6 +424,7 @@ struct Fd {
     pos: usize,
     is_dir: bool,
     is_dev: u8, // 1 null, 2 zero, 3 urandom, 4/5 pipe ends, 6 = /dev/fb0, 7 = unix socket
+    flags: u32, // O_NONBLOCK / O_CLOEXEC (fcntl F_GETFL/F_SETFL/F_GETFD/F_SETFD)
 }
 
 /// Where a lazy VMA's contents come from when a page is first touched.
@@ -414,8 +502,12 @@ struct Proc {
     /// current working directory (absolute, normalized)
     cwd: Vec<u8>,
     /// blocked syscall on a pipe: (fd, guest buf/ptr, len) + saved Reply cap
-    pending_pipe: Option<(i32, u64, usize)>,
+    pending_pipe: Option<(i32, u64, usize, bool)>, // (fd, ptr, len, is_write)
     pending_pipe_reply: Option<usize>,
+    /// parked in epoll_wait: (epfd, events_ptr, maxevents, timeout_ms, deadline_ms, saved Reply cap)
+    pending_epoll: Option<(i32, u64, usize, i32, u64, usize)>,
+    /// parked in nanosleep/clock_nanosleep: (deadline_ms, saved Reply cap)
+    pending_sleep: Option<(u64, usize)>,
     /// blocked in futex(FUTEX_WAIT): (uaddr, expected, saved Reply cap)
     futex_wait: Option<(u64, u32, usize)>,
     /// saved user context while a signal handler runs: (rip, rsp, rflags, rdi..)
@@ -429,6 +521,9 @@ struct Proc {
     /// thread group: threads sharing a VSpace with the leader (CLONE_VM)
     threads: Vec<usize>, // tids of other threads in the same process
     is_thread: bool,
+    /// ITIMER_REAL (setitimer): next expiry and interval in clock_millis() ms
+    itimer_next: u64,
+    itimer_interval: u64,
 }
 
 impl Proc {
@@ -786,12 +881,13 @@ fn gwrite(p: &mut Proc, va: u64, data: &[u8]) -> usize {
 }
 fn gread_cstr(p: &mut Proc, va: u64, max: usize) -> Vec<u8> {
     let mut out = Vec::new();
-    // bulk-read a page at a time to avoid one gread per byte
+    // Bulk-read up to 256 bytes at a time (gread spans pages itself); the
+    // earlier `256 - page_off` cap truncated strings that started near the end
+    // of a page (e.g. "./compat/complete" at offset 240 became "./compat/complet").
     let mut buf = [0u8; 256];
     let mut a = va;
     while out.len() < max {
-        let page_off = (a & 0xfff) as usize;
-        let want = core::cmp::min(256 - page_off, core::cmp::min(256, max - out.len()));
+        let want = core::cmp::min(256, max - out.len());
         let got = gread(p, a, &mut buf[..want]);
         if got == 0 { break; }
         let mut stop = false;
@@ -1026,7 +1122,7 @@ fn build_initial_stack(p: &mut Proc, stack_top: u64, argv: &[Vec<u8>], envp: &[V
     // AT_RANDOM 16 bytes
     sp -= 16; sp &= !0xfu64;
     let rand_va = sp;
-    let mut seed: u64 = 0x9e3779b97f4a7c15 ^ sp ^ e::clock_millis();
+    let mut seed: u64 = 0x9e3779b97f4a7c15 ^ sp ^ mono_ms();
     let mut rb = [0u8; 16];
     for i in 0..16 { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; rb[i] = seed as u8; }
     gwrite(p, rand_va, &rb);
@@ -1511,9 +1607,12 @@ fn spawn_exec(path: &[u8], argv: &[Vec<u8>]) -> Option<Proc> {
         argv0: if argv.is_empty() { path.to_vec() } else { argv[0].clone() },
         wait_for: None, wait_reply: None, vdso_base: 0, cwd: b"/".to_vec(),
         pending_pipe: None, pending_pipe_reply: None,
+        pending_epoll: None,
+        pending_sleep: None,
         futex_wait: None, sig_saved: None,
         sig_pending: Vec::new(), sig_handler: BTreeMap::new(), sig_restorer: 0,
         threads: Vec::new(), is_thread: false,
+        itimer_next: 0, itimer_interval: 0,
     };
     if used_ldso { elf_idx = ld_idx; }
     // stdin/stdout/stderr fds: console handled specially (fd 0/1/2 not in map)
@@ -1555,7 +1654,7 @@ fn set_ret(p: &mut Proc, w: &mut [u64; 52], v: i64) {
 // epoll_wait reports fds that are "ready": pipes with data/EOF/room, console
 // fds always writable, /dev/null readable+writable. Events are recomputed on
 // every wait (level-triggered).
-struct Epoll { fds: Vec<(i32, u32)> } // (fd, events)
+struct Epoll { fds: Vec<(i32, u32, u64)> } // (fd, events, data)
 static mut EPOLLS: Option<Vec<Option<Epoll>>> = None;
 fn epolls() -> &'static mut Vec<Option<Epoll>> {
     unsafe { if EPOLLS.is_none() { EPOLLS = Some(Vec::new()); } EPOLLS.as_mut().unwrap() }
@@ -1607,8 +1706,8 @@ fn pipe_make(p: &mut Proc) -> (i32, i32) {
     pipes().push(Pipe { buf: Vec::new(), readers: 1, writers: 1 });
     let mut rfd = 3i32; while p.fds.contains_key(&rfd) { rfd += 1; }
     let mut wfd = rfd + 1; while p.fds.contains_key(&wfd) { wfd += 1; }
-    p.fds.insert(rfd, Fd { file: id, pos: 0, is_dir: false, is_dev: 4 });
-    p.fds.insert(wfd, Fd { file: id, pos: 0, is_dir: false, is_dev: 5 });
+    p.fds.insert(rfd, Fd { file: id, pos: 0, is_dir: false, is_dev: 4, flags: 0 });
+    p.fds.insert(wfd, Fd { file: id, pos: 0, is_dir: false, is_dev: 5, flags: 0 });
     (rfd, wfd)
 }
 fn fd_pipe_end(f: &Fd) -> Option<(usize, bool)> {
@@ -1655,6 +1754,7 @@ fn pipe_write(id: usize, ptr: u64, len: usize, p: &mut Proc) -> i64 {
 const SOCK_CAP: usize = 65536;
 struct UnixSock {
     kind: u8, // 0 = listener, 1 = connected endpoint
+    refs: u32, // open fd references (dup/fork); object destroyed at 0
     listening: bool, // listener has completed listen()
     path: Vec<u8>,              // bound path (listener) / for getsockname
     peer: usize,                // connected peer sock id (u64::MAX = none)
@@ -1672,7 +1772,7 @@ fn unix_socks() -> &'static mut Vec<Option<UnixSock>> {
 }
 fn unix_new(kind: u8) -> usize {
     let us = unix_socks();
-    us.push(Some(UnixSock { kind, listening: false, path: Vec::new(), peer: usize::MAX, rx: Vec::new(), tx: Vec::new(), closed_peer: false, backlog: Vec::new(), listener: usize::MAX, bound_path: Vec::new(), pending: Vec::new() }));
+    us.push(Some(UnixSock { kind, refs: 1, listening: false, path: Vec::new(), peer: usize::MAX, rx: Vec::new(), tx: Vec::new(), closed_peer: false, backlog: Vec::new(), listener: usize::MAX, bound_path: Vec::new(), pending: Vec::new() }));
     us.len() - 1
 }
 /// Extract the socket address key from a sockaddr_un: pathname sockets are
@@ -1695,9 +1795,9 @@ fn unix_find_listener(path: &[u8]) -> Option<usize> {
     None
 }
 /// Add a connected fd to `p` with lowest free fd >= 3.
-fn add_sock_fd(p: &mut Proc, sid: usize) -> i32 {
+fn add_sock_fd(p: &mut Proc, sid: usize, flags: u32) -> i32 {
     let mut fd = 3i32; while p.fds.contains_key(&fd) { fd += 1; }
-    p.fds.insert(fd, Fd { file: sid, pos: 0, is_dir: false, is_dev: 7 });
+    p.fds.insert(fd, Fd { file: sid, pos: 0, is_dir: false, is_dev: 7, flags });
     fd
 }
 fn unix_sock_fd(p: &Proc, fd: i32) -> Option<(usize, Fd)> {
@@ -1707,6 +1807,9 @@ fn unix_sock_fd(p: &Proc, fd: i32) -> Option<(usize, Fd)> {
 fn sock_close(sid: usize) {
     let us = unix_socks();
     if sid >= us.len() { return; }
+    if let Some(Some(u)) = us.get_mut(sid) {
+        if u.refs > 1 { u.refs -= 1; return; }
+    }
     let u = match us[sid].take() { Some(x) => x, None => return };
     if u.kind == 1 {
         // wake the peer (EOF on read, EPIPE on write)
@@ -1721,16 +1824,13 @@ fn sock_close(sid: usize) {
     }
 }
 fn sock_ready(u: &UnixSock, is_listen_or_conn: bool, want: u32) -> u32 {
-    // A socket fd is readable when it has buffered rx bytes, is a listener with
-    // a pending connection, or the peer closed; writable when it has room (or
-    // listener/connected endpoint always has some room in a fresh pair).
     let mut rev = 0u32;
     if u.kind == 0 {
-        if !u.pending.is_empty() { rev |= 1 | 0x10; } // EPOLLIN | EPOLLHUP? no: POLLIN
+        if !u.pending.is_empty() { rev |= 1; } // EPOLLIN
     } else {
-        if !u.rx.is_empty() || u.closed_peer { rev |= 1 | 0x10; }
+        if !u.rx.is_empty() { rev |= 1; }
+        if u.closed_peer { rev |= 1 | 0x10; }
         if u.tx.len() < SOCK_CAP { rev |= 4; }
-        if u.closed_peer { rev |= 0x10; }
     }
     let _ = is_listen_or_conn;
     rev & (want | 8 | 0x10)
@@ -1758,10 +1858,10 @@ fn close_fd_entry(f: &Fd) {
     }
 }
 fn inc_pipe_end(f: &Fd) {
-    // Socket objects have no refcount in this minimal model (dup'd fds share
-    // the id; the object is closed when any fd closes — acceptable for X11,
-    // which dup's only to hand to a child that takes over the connection).
-    if f.is_dev == 7 { return; }
+    if f.is_dev == 7 {
+        if let Some(Some(u)) = unix_socks().get_mut(f.file) { u.refs += 1; }
+        return;
+    }
     if let Some((id, is_read)) = fd_pipe_end(f) {
         let ps = pipes();
         if id < ps.len() {
@@ -1786,7 +1886,9 @@ fn proc_read(p: &mut Proc, fd: i32, ptr: u64, len: usize) -> i64 {
     if let Some(fdinfo) = p.fds.get(&fd).copied() {
         if let Some((id, is_read)) = fd_pipe_end(&fdinfo) {
             if !is_read { return -9; }
-            return pipe_read(id, ptr, len, p);
+            let r = pipe_read(id, ptr, len, p);
+            if r == i64::MIN && fdinfo.flags & 0x800 != 0 { return -11; }
+            return r;
         }
         if fdinfo.is_dev == 2 {
             let tmp = alloc::vec![0u8; len.min(4096)];
@@ -1794,7 +1896,7 @@ fn proc_read(p: &mut Proc, fd: i32, ptr: u64, len: usize) -> i64 {
         }
         if fdinfo.is_dev == 3 {
             let mut tmp = alloc::vec![0u8; len.min(4096)];
-            let mut x = e::clock_millis() ^ 0x9e3779b97f4a7c15;
+            let mut x = mono_ms() ^ 0x9e3779b97f4a7c15;
             for b in tmp.iter_mut() { x ^= x << 13; x ^= x >> 7; x ^= x << 17; *b = x as u8; }
             return gwrite(p, ptr, &tmp) as i64;
         }
@@ -1810,6 +1912,7 @@ fn proc_read(p: &mut Proc, fd: i32, ptr: u64, len: usize) -> i64 {
             };
             if !has_data {
                 if peer_closed { return 0; }
+                if fdinfo.flags & 0x800 != 0 { return -11; }
                 return i64::MIN;
             }
             let n = core::cmp::min(len, rx_len);
@@ -1889,7 +1992,9 @@ fn proc_write(p: &mut Proc, fd: i32, ptr: u64, len: usize) -> i64 {
     if let Some(fdinfo) = p.fds.get(&fd).copied() {
         if let Some((id, is_read)) = fd_pipe_end(&fdinfo) {
             if is_read { return -9; }
-            return pipe_write(id, ptr, len, p);
+            let r = pipe_write(id, ptr, len, p);
+            if r == i64::MIN && fdinfo.flags & 0x800 != 0 { return -11; }
+            return r;
         }
         if fdinfo.is_dev == 1 { return len as i64; } // /dev/null: no copy at all
         if fdinfo.is_dev == 7 {
@@ -1900,7 +2005,7 @@ fn proc_write(p: &mut Proc, fd: i32, ptr: u64, len: usize) -> i64 {
             let peer_ok = matches!(us.get(peer), Some(Some(_)));
             if !peer_ok { return -32; }
             let room = match us.get(peer) { Some(Some(pu)) => SOCK_CAP.saturating_sub(pu.rx.len()), _ => 0 };
-            if room == 0 { return i64::MIN; }
+            if room == 0 { if fdinfo.flags & 0x800 != 0 { return -11; } return i64::MIN; }
             let n = core::cmp::min(len, room);
             let mut tmp = alloc::vec![0u8; n];
             let got = gread(p, ptr, &mut tmp);
@@ -1953,15 +2058,20 @@ fn proc_write(p: &mut Proc, fd: i32, ptr: u64, len: usize) -> i64 {
 /// process cwd. Returns the absolute normalized path (symlinks resolved later).
 fn resolve_at(p: &Proc, dirfd: i64, raw: &[u8]) -> Option<Vec<u8>> {
     if raw.is_empty() { return None; }
-    if raw[0] == b'/' { return Some(norm_path(b"/", raw)); }
-    if dirfd == -100 {
-        return Some(norm_path(&p.cwd, raw));
-    }
-    let f = p.fds.get(&(dirfd as i32))?;
-    let v = vfs();
-    if f.file >= v.nodes.len() || v.kind_of(f.file) != KIND_DIR { return None; }
-    let base = v.nodes[f.file].path.clone();
-    Some(norm_path(&base, raw))
+    // Preserve a trailing slash: POSIX requires the final component to be a
+    // directory (ENOTDIR otherwise), which Xorg's module loader relies on.
+    let slash = raw.len() > 1 && raw[raw.len() - 1] == b'/';
+    let mut out = if raw[0] == b'/' { norm_path(b"/", raw) }
+    else if dirfd == -100 { norm_path(&p.cwd, raw) }
+    else {
+        let f = p.fds.get(&(dirfd as i32))?;
+        let v = vfs();
+        if f.file >= v.nodes.len() || v.kind_of(f.file) != KIND_DIR { return None; }
+        let base = v.nodes[f.file].path.clone();
+        norm_path(&base, raw)
+    };
+    if slash && out != b"/" { out.push(b'/'); }
+    Some(out)
 }
 
 fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u64; 52]) -> Option<i64> {
@@ -1991,7 +2101,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                     // allocate lowest free fd >= 3
                     let mut fd = 3i32;
                     while p.fds.contains_key(&fd) { fd += 1; }
-                    p.fds.insert(fd, Fd { file, pos: 0, is_dir, is_dev });
+                    p.fds.insert(fd, Fd { file, pos: 0, is_dir, is_dev, flags: (flags as u32) & 0x80800 });
                     ret = fd as i64;
                 }
                 Err(e) => ret = e,
@@ -2110,7 +2220,8 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                 } else {
                     let path = match resolve_at(p, a[0] as i32 as i64, &raw) { Some(x) => x, None => { ret = -2; return Some(ret); } };
                     let follow = flags & 0x100 == 0; // AT_SYMLINK_NOFOLLOW=0x100
-                    match if follow { fs_stat(&path, &mut st) } else { fs_lstat(&path, &mut st) } { Ok(()) => { gwrite(p, a[2], &st); Ok(()) } Err(e) => Err(e) }
+                    let r = if follow { fs_stat(&path, &mut st) } else { fs_lstat(&path, &mut st) };
+                    match r { Ok(()) => { gwrite(p, a[2], &st); Ok(()) } Err(e) => Err(e) }
                 }
             } else {
                 let path = gread_cstr(p, a[0], 256);
@@ -2308,6 +2419,10 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             if ptr == 0 { ret = -22; }
             else {
                 let (rfd, wfd) = pipe_make(p);
+                if a[1] as u32 & 0x800 != 0 {
+                    if let Some(f) = p.fds.get_mut(&rfd) { f.flags |= 0x800; }
+                    if let Some(f) = p.fds.get_mut(&wfd) { f.flags |= 0x800; }
+                }
                 let mut b = [0u8; 8];
                 b[0..4].copy_from_slice(&rfd.to_le_bytes());
                 b[4..8].copy_from_slice(&wfd.to_le_bytes());
@@ -2315,94 +2430,91 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                 ret = 0;
             }
         }
-        291 => { // epoll_create1(flags)
+        291 => { // epoll_create1(flags) -> an fd (is_dev 8) referring to an Epoll
             let es = epolls();
             let id = es.len();
             es.push(Some(Epoll { fds: Vec::new() }));
-            ret = id as i64;
+            let mut fd = 3i32;
+            while p.fds.contains_key(&fd) { fd += 1; }
+            p.fds.insert(fd, Fd { file: id, pos: 0, is_dir: false, is_dev: 8, flags: 0 });
+            ret = fd as i64;
         }
         233 => { // epoll_ctl(epfd, op, fd, event)
-            let epfd = a[0] as i64; let op = a[1] as i32; let fd = a[2] as i32; let evp = a[3];
+            let epfd = a[0] as i32; let op = a[1] as i32; let fd = a[2] as i32; let evp = a[3];
             let es = epolls();
-            if epfd < 0 || epfd as usize >= es.len() || es[epfd as usize].is_none() { ret = -9; }
+            let epid = p.fds.get(&epfd).filter(|f| f.is_dev == 8).map(|f| f.file);
+            if epid.is_none() || epid.unwrap() >= es.len() || es[epid.unwrap()].is_none() { ret = -9; }
             else {
-                let mut ev = 0u32;
-                if evp != 0 { let mut b = [0u8; 8]; gread(p, evp, &mut b); ev = u32::from_le_bytes([b[0],b[1],b[2],b[3]]); }
-                let tbl = es[epfd as usize].as_mut().unwrap();
+                let epid = epid.unwrap();
+                let mut ev = 0u32; let mut data = 0u64;
+                if evp != 0 {
+                    let mut b = [0u8; 12]; gread(p, evp, &mut b);
+                    ev = u32::from_le_bytes([b[0],b[1],b[2],b[3]]);
+                    data = u64::from_le_bytes([b[4],b[5],b[6],b[7],b[8],b[9],b[10],b[11]]);
+                }
+                let tbl = es[epid].as_mut().unwrap();
                 if op == 1 { // ADD
-                    if tbl.fds.iter().any(|&(f, _)| f == fd) { ret = -17; }
-                    else { tbl.fds.push((fd, ev)); ret = 0; }
+                    if tbl.fds.iter().any(|&(f, _, _)| f == fd) { ret = -17; }
+                    else { tbl.fds.push((fd, ev, data)); ret = 0; }
                 } else if op == 2 { // DEL
                     let before = tbl.fds.len();
-                    tbl.fds.retain(|&(f, _)| f != fd);
+                    tbl.fds.retain(|&(f, _, _)| f != fd);
                     ret = if tbl.fds.len() == before { -2 } else { 0 };
                 } else if op == 3 { // MOD
-                    for e in tbl.fds.iter_mut() { if e.0 == fd { e.1 = ev; } }
+                    for e in tbl.fds.iter_mut() { if e.0 == fd { e.1 = ev; e.2 = data; } }
                     ret = 0;
                 } else { ret = -22; }
             }
         }
         232 | 281 => { // epoll_wait / epoll_pwait(epfd, events, maxevents, timeout)
-            let epfd = a[0] as i64; let evp = a[1]; let maxev = a[2] as usize; let timeout = a[3] as i32;
+            let epfd = a[0] as i32; let evp = a[1]; let maxev = a[2] as usize; let timeout = a[3] as i32;
             let es = epolls();
-            if epfd < 0 || epfd as usize >= es.len() || es[epfd as usize].is_none() { ret = -9; }
+            let epid = p.fds.get(&epfd).filter(|f| f.is_dev == 8).map(|f| f.file);
+            if epid.is_none() || epid.unwrap() >= es.len() || es[epid.unwrap()].is_none() { ret = -9; }
             else if maxev == 0 { ret = -22; }
             else {
+                let snapshot: Vec<(i32, u32, u64)> = es[epid.unwrap()].as_ref().unwrap().fds.clone();
                 let mut ready = 0i64;
                 let mut out: Vec<u8> = Vec::new();
-                let snapshot: Vec<(i32, u32)> = es[epfd as usize].as_ref().unwrap().fds.clone();
-                for &(fd, ev) in snapshot.iter() {
+                for &(fd, ev, data) in snapshot.iter() {
                     if ready as usize >= maxev { break; }
                     let rev = fd_ready(p, fd, ev);
                     if rev != 0 {
                         out.extend_from_slice(&(rev).to_le_bytes());
-                        out.extend_from_slice(&0u64.to_le_bytes()); // data
+                        out.extend_from_slice(&data.to_le_bytes());
                         ready += 1;
                     }
                 }
-                if ready == 0 && timeout != 0 {
-                    // Blocking-ish wait: sleep in short slices, rescanning until
-                    // an fd is ready or the timeout (ms; -1 = infinite up to 5 s
-                    // slices) elapses.
-                    let mut waited = 0i32;
-                    loop {
-                        e::sleep(1);
-                        waited += 10;
-                        out.clear(); ready = 0;
-                        for &(fd, ev) in snapshot.iter() {
-                            if ready as usize >= maxev { break; }
-                            let rev = fd_ready(p, fd, ev);
-                            if rev != 0 {
-                                out.extend_from_slice(&(rev).to_le_bytes());
-                                out.extend_from_slice(&0u64.to_le_bytes());
-                                ready += 1;
-                            }
-                        }
-                        if ready > 0 { break; }
-                        if timeout > 0 && waited >= timeout { break; }
-                        if timeout < 0 && waited >= 5000 { break; }
-                    }
+                if ready > 0 {
+                    if evp != 0 { gwrite(p, evp, &out); }
+                    ret = ready;
+                } else if timeout == 0 {
+                    ret = 0;
+                } else if !p.sig_pending.is_empty() {
+                    ret = -4; // EINTR
+                } else if p.itimer_next != 0 && mono_ms() >= p.itimer_next {
+                    p.sig_pending.push(14); // SIGALRM
+                    if p.itimer_interval != 0 { p.itimer_next = mono_ms() + p.itimer_interval; }
+                    else { p.itimer_next = 0; }
+                    ret = -4;
+                } else {
+                    ret = i64::MIN; // park: the outer loop saves the Reply cap
                 }
-                if ready > 0 && evp != 0 { gwrite(p, evp, &out); }
-                ret = ready;
             }
         }
-        35 | 230 => { // nanosleep / clock_nanosleep(req, rem) -> sleep, reply 0
-            // A long-running container service waits on a sleep: yield the CPU
-            // back to the scheduler for the requested duration (ms), without
-            // holding the fault endpoint so cube_rs's orchestrator can run.
-            let ms = if nr == 35 { a[1] } else { a[3] };
-            // req = [ts_sec i64][ts_nsec i64]
+        35 | 230 => { // nanosleep / clock_nanosleep(req, rem)
+            // Never block the ABI server: a guest sleep is parked (Reply cap
+            // saved) and resumed by wake_timers once its deadline passes, so
+            // other guest tasks (e.g. Xorg while its client sleeps) keep
+            // getting service.
+            let ms = if nr == 35 { a[0] } else { a[2] };
             let mut b = [0u8; 16];
             if gread(p, ms, &mut b) == 16 {
                 let sec = i64::from_le_bytes([b[0],b[1],b[2],b[3],b[4],b[5],b[6],b[7]]);
                 let nsec = i64::from_le_bytes([b[8],b[9],b[10],b[11],b[12],b[13],b[14],b[15]]);
                 let total_ms = (sec.max(0) as u64) * 1000 + (nsec.max(0) as u64) / 1_000_000;
-                // easyos sleep() takes scheduler ticks (100 Hz): cap a single nap.
-                let ticks = core::cmp::min(total_ms / 10 + 1, 100);
-                e::sleep(ticks);
-            } else { e::yield_now(); }
-            ret = 0;
+                if total_ms == 0 { ret = 0; } else { ret = i64::MIN; }
+            } else { ret = 0; }
         }
         24 => { ret = 0; } // sched_yield
         28 => { ret = 0; } // madvise
@@ -2592,7 +2704,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                     let mut buf = alloc::vec![0u8; count];
                     let mut off = f.pos;
                     let mut o = 0usize;
-                    while off <= ents.len() {
+                    while off < ents.len() + 2 {
                         let (kind, name): (u8, Vec<u8>) = if off == 0 { (KIND_DIR, b".".to_vec()) }
                             else if off == 1 { (KIND_DIR, b"..".to_vec()) }
                             else if off - 2 < ents.len() { ents[off - 2].clone() }
@@ -2712,7 +2824,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             let oldp = a[3];
             if oldp != 0 {
                 let res = a[1];
-                let v: u64 = if res == 3 { 64 * 1024 * 1024 } else { 0x7fff_ffff_ffff_ffff };
+                let v: u64 = if res == 3 { 64 * 1024 * 1024 } else if res == 7 { 1024 * 1024 } else { 0x7fff_ffff_ffff_ffff };
                 let mut b = [0u8; 16];
                 b[0..8].copy_from_slice(&v.to_le_bytes());
                 b[8..16].copy_from_slice(&v.to_le_bytes());
@@ -2723,7 +2835,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
         318 => { // getrandom
             let ptr = a[0]; let len = (a[1] as usize).min(256);
             let mut b = [0u8; 256];
-            let mut x: u64 = 0x9e3779b97f4a7c15u64 ^ p.tid as u64 ^ e::clock_millis();
+            let mut x: u64 = 0x9e3779b97f4a7c15u64 ^ p.tid as u64 ^ mono_ms();
             for i in 0..len { x ^= x << 13; x ^= x >> 7; x ^= x << 17; b[i] = x as u8; }
             if len > 0 { gwrite(p, ptr, &b[..len]); }
             ret = len as i64;
@@ -2782,10 +2894,13 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                 ret = 0;
             }
         }
-        72 => { // fcntl
-            match a[1] {
-                1 | 2 => { ret = 0; }
-                3 | 4 => { ret = 0x800; }
+        72 => { // fcntl(fd, cmd, arg)
+            let fd = a[0] as i32; let cmd = a[1] as i32;
+            match cmd {
+                1 => { ret = p.fds.get(&fd).map(|f| if f.flags & 0x80000 != 0 { 1 } else { 0 }).unwrap_or(0); } // F_GETFD
+                2 => { if let Some(f) = p.fds.get_mut(&fd) { if a[2] as u32 & 1 != 0 { f.flags |= 0x80000; } else { f.flags &= !0x80000; } } ret = 0; } // F_SETFD
+                3 => { ret = p.fds.get(&fd).map(|f| (f.flags as i64) | 2).unwrap_or(0); } // F_GETFL
+                4 => { if let Some(f) = p.fds.get_mut(&fd) { f.flags = (a[2] as u32) & 0x80800; } ret = 0; } // F_SETFL
                 _ => { ret = 0; }
             }
         }
@@ -3010,7 +3125,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                     let mut buf = alloc::vec![0u8; count];
                     let mut off = f.pos;
                     let mut o = 0usize;
-                    while off <= ents.len() {
+                    while off < ents.len() + 2 {
                         let (kind, name): (u8, Vec<u8>) = if off == 0 { (KIND_DIR, b".".to_vec()) }
                             else if off == 1 { (KIND_DIR, b"..".to_vec()) }
                             else if off - 2 < ents.len() { ents[off - 2].clone() }
@@ -3130,7 +3245,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             let oldp = a[3];
             if oldp != 0 {
                 let res = a[1];
-                let v: u64 = if res == 3 { 64 * 1024 * 1024 } else { 0x7fff_ffff_ffff_ffff };
+                let v: u64 = if res == 3 { 64 * 1024 * 1024 } else if res == 7 { 1024 * 1024 } else { 0x7fff_ffff_ffff_ffff };
                 let mut b = [0u8; 16];
                 b[0..8].copy_from_slice(&v.to_le_bytes());
                 b[8..16].copy_from_slice(&v.to_le_bytes());
@@ -3141,7 +3256,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
         318 => { // getrandom
             let ptr = a[0]; let len = (a[1] as usize).min(256);
             let mut b = [0u8; 256];
-            let mut x: u64 = 0x9e3779b97f4a7c15u64 ^ p.tid as u64 ^ e::clock_millis();
+            let mut x: u64 = 0x9e3779b97f4a7c15u64 ^ p.tid as u64 ^ mono_ms();
             for i in 0..len { x ^= x << 13; x ^= x >> 7; x ^= x << 17; b[i] = x as u8; }
             if len > 0 { gwrite(p, ptr, &b[..len]); }
             ret = len as i64;
@@ -3200,10 +3315,13 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                 ret = 0;
             }
         }
-        72 => { // fcntl
-            match a[1] {
-                1 | 2 => { ret = 0; }
-                3 | 4 => { ret = 0x800; }
+        72 => { // fcntl(fd, cmd, arg)
+            let fd = a[0] as i32; let cmd = a[1] as i32;
+            match cmd {
+                1 => { ret = p.fds.get(&fd).map(|f| if f.flags & 0x80000 != 0 { 1 } else { 0 }).unwrap_or(0); } // F_GETFD
+                2 => { if let Some(f) = p.fds.get_mut(&fd) { if a[2] as u32 & 1 != 0 { f.flags |= 0x80000; } else { f.flags &= !0x80000; } } ret = 0; } // F_SETFD
+                3 => { ret = p.fds.get(&fd).map(|f| (f.flags as i64) | 2).unwrap_or(0); } // F_GETFL
+                4 => { if let Some(f) = p.fds.get_mut(&fd) { f.flags = (a[2] as u32) & 0x80800; } ret = 0; } // F_SETFL
                 _ => { ret = 0; }
             }
         }
@@ -3238,7 +3356,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             let _ = a;
             ret = -38;
         }
-        57 | 58 => { // fork / vfork
+        57 | 58 | 435 => { // fork / vfork / clone3
             ret = -38; // handled by outer loop (needs mutable procs)
         }
         59 => { // execve
@@ -3253,9 +3371,19 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                     argv.push(gread_cstr(p, pp, 512));
                 }
             }
+            let mut envp_g: Vec<Vec<u8>> = Vec::new();
+            if a[2] != 0 {
+                for i in 0..128u64 {
+                    let mut pb = [0u8; 8];
+                    if gread(p, a[2] + i * 8, &mut pb) < 8 { break; }
+                    let pp = rd64(&pb, 0);
+                    if pp == 0 { break; }
+                    envp_g.push(gread_cstr(p, pp, 1024));
+                }
+            }
             // Load the new image into the same process's VSpace: unmap all pages,
             // load ELF, build stack, restart the TCB at the new entry.
-            match exec_into(p, &path, &argv) {
+            match exec_into_env(p, &path, &argv, &envp_g) {
                 Ok((entry, rsp)) => {
                     // Update the trap frame: when the syscall returns, jump to entry.
                     w[R_RAX] = 0;
@@ -3288,7 +3416,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                 if base_ty != 1 && base_ty != 5 { ret = -94; } // SOCK_STREAM / SOCK_SEQPACKET only
                 else {
                     let sid = unix_new(0);
-                    let fd = add_sock_fd(p, sid);
+                    let fd = add_sock_fd(p, sid, (if nonblock { 0x800u32 } else { 0 }) | (if cloexec { 0x80000 } else { 0 }));
                     if nonblock || cloexec { let _ = (nonblock, cloexec); }
                     ret = fd as i64;
                 }
@@ -3316,11 +3444,13 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                         if let Some(Some(sv)) = us.get_mut(csid) { sv.peer = sid; sv.listener = lid; sv.bound_path = lpath.clone(); }
                         if let Some(Some(l)) = us.get_mut(lid) { l.pending.push(csid); }
                         ret = 0;
+                    } else if !path.is_empty() && path[0] != 0 && vfs().lstat(&path).is_err() {
+                        ret = -2; // ENOENT (pathname socket does not exist)
                     } else { ret = -111; } // ECONNREFUSED
                 }
             }
         }
-        43 => { // accept(fd, addr, addrlen)
+        43 | 288 => { // accept / accept4(fd, addr, addrlen[, flags])
             let fd = a[0] as i32; let addr = a[1]; let alenp = a[2];
             let (sid, _) = match unix_sock_fd(p, fd) { Some(x) => x, None => { ret = -88; return Some(ret); } };
             let us = unix_socks();
@@ -3328,7 +3458,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             match pending_pop {
                 Some(peer_sid) => {
                     if let Some(Some(l)) = us.get_mut(sid) { l.pending.remove(0); }
-                    let nfd = add_sock_fd(p, peer_sid);
+                    let nfd = add_sock_fd(p, peer_sid, 0);
                     if addr != 0 {
                         // write sockaddr_un { sa_family=AF_UNIX, path }
                         let mut sb = [0u8; 110];
@@ -3391,10 +3521,9 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                     got += r;
                     if (r as usize) < l { break; }
                 }
-                // zero msg_flags/controllen in msghdr
-                let mut z = [0u8; 8];
+                // zero msg_controllen (8 bytes @40) and msg_flags (4 bytes @48)
+                let z = [0u8; 12];
                 gwrite(p, msgp + 40, &z);
-                let _ = &mut z;
                 ret = got;
             }
         }
@@ -3423,10 +3552,12 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                     else if unix_find_listener(&path).is_some() { ret = -98; } // EADDRINUSE
                     else {
                         if let Some(Some(u)) = unix_socks().get_mut(sid) { u.path = path.to_vec(); }
+                        // A pathname socket appears in the filesystem namespace
+                        // (X clients poll for /tmp/.X11-unix/X0 with access()).
                         ret = 0;
                     }
                 }
-            } else { ret = -88; }
+            } else { console(b"[lsrv] bind: bad fd\n"); ret = -88; }
         }
         50 => { // listen(fd, backlog)
             let fd = a[0] as i32;
@@ -3434,7 +3565,17 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                 let us = unix_socks();
                 if let Some(Some(u)) = us.get_mut(sid) {
                     if u.path.is_empty() { ret = -22; }
-                    else { u.kind = 0; u.listening = true; ret = 0; }
+                    else {
+                        u.kind = 0; u.listening = true; ret = 0;
+                        // A listening pathname socket appears in the filesystem
+                        // namespace (X clients poll for /tmp/.X11-unix/X0). Create
+                        // it only at listen() so clients cannot race ahead of the
+                        // listening state.
+                        let path = u.path.clone();
+                        if path[0] != 0 && path.len() < 108 {
+                            vfs().create_upper(&path, KIND_FILE, Vec::new(), 0o140777);
+                        }
+                    }
                 } else { ret = -88; }
             } else { ret = -88; }
         }
@@ -3485,7 +3626,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                     if let Some(Some(u)) = us.get_mut(a_id) { u.peer = b_id; }
                     if let Some(Some(u)) = us.get_mut(b_id) { u.peer = a_id; }
                 }
-                let fa = add_sock_fd(p, a_id); let fb = add_sock_fd(p, b_id);
+                let fl = if ty & 0x800 != 0 { 0x800u32 } else { 0 }; let fa = add_sock_fd(p, a_id, fl); let fb = add_sock_fd(p, b_id, fl);
                 let mut b = [0u8; 8];
                 b[0..4].copy_from_slice(&fa.to_le_bytes());
                 b[4..8].copy_from_slice(&fb.to_le_bytes());
@@ -3520,6 +3661,73 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                 ret = 0;
             }
         }
+        137 | 138 => { // statfs / fstatfs
+            let ptr = a[1];
+            if ptr != 0 {
+                let mut b = [0u8; 120];
+                b[0..8].copy_from_slice(&0x0102_1994u64.to_le_bytes());
+                b[8..16].copy_from_slice(&4096u64.to_le_bytes());
+                b[16..24].copy_from_slice(&(1u64 << 16).to_le_bytes());
+                b[24..32].copy_from_slice(&(1u64 << 16).to_le_bytes());
+                b[32..40].copy_from_slice(&(1u64 << 16).to_le_bytes());
+                b[40..48].copy_from_slice(&(1u64 << 16).to_le_bytes());
+                b[56..64].copy_from_slice(&255u64.to_le_bytes());
+                gwrite(p, ptr, &b);
+            }
+            ret = 0;
+        }
+        157 => { // prctl
+            let opt = a[0] as i32;
+            ret = match opt { 23 => 1, _ => 0 };
+        }
+        95 => { ret = 0o022; } // umask
+        86 => { // link(oldpath, newpath)
+            let oldraw = gread_cstr(p, a[0], 256); let newraw = gread_cstr(p, a[1], 256);
+            let op = resolve_at(p, 0xffff_ffff, &oldraw); let np = resolve_at(p, 0xffff_ffff, &newraw);
+            match (op, np) {
+                (Some(op), Some(np)) => {
+                    let v = vfs();
+                    match v.resolve(&op, false) {
+                        Ok((rp, kind, sz, mode)) => {
+                            if v.lstat(&np).is_ok() { ret = -17; }
+                            else {
+                                let data = if kind == KIND_FILE { v.node_for_lower(&rp, kind, sz).ok().map(|i| v.data_of(i).to_vec()).unwrap_or_default() } else { Vec::new() };
+                                v.create_upper(&np, kind, data, mode);
+                                ret = 0;
+                            }
+                        }
+                        Err(e) => ret = e,
+                    }
+                }
+                _ => ret = -2,
+            }
+        }
+        90 | 91 | 93 | 268 => { ret = 0; } // chmod / fchmod / fchown / fchmodat
+        118 => { for ptr in [a[0], a[1], a[2]] { if ptr != 0 { gwrite(p, ptr, &0u32.to_le_bytes()); } } ret = 0; } // getresuid
+        120 => { for ptr in [a[0], a[1], a[2]] { if ptr != 0 { gwrite(p, ptr, &0u32.to_le_bytes()); } } ret = 0; } // getresgid
+        115 => { ret = 0; } // getgroups
+        111 | 121 | 112 | 109 => { ret = p.pid as i64; } // getpgrp/getpgid/setsid/setpgid
+        36 => { // getitimer(which, curr)
+            if a[1] != 0 { gwrite(p, a[1], &[0u8; 32]); }
+            ret = 0;
+        }
+        38 => { // setitimer(which, new, old)
+            let which = a[0] as i32;
+            if a[2] != 0 { gwrite(p, a[2], &[0u8; 32]); }
+            if which == 0 {
+                let mut b = [0u8; 32];
+                if a[1] != 0 { gread(p, a[1], &mut b); }
+                let isec = i64::from_le_bytes([b[0],b[1],b[2],b[3],b[4],b[5],b[6],b[7]]);
+                let iusec = i64::from_le_bytes([b[8],b[9],b[10],b[11],b[12],b[13],b[14],b[15]]);
+                let vsec = i64::from_le_bytes([b[16],b[17],b[18],b[19],b[20],b[21],b[22],b[23]]);
+                let vusec = i64::from_le_bytes([b[24],b[25],b[26],b[27],b[28],b[29],b[30],b[31]]);
+                let interval = (isec.max(0) as u64) * 1000 + (iusec.max(0) as u64) / 1000;
+                let value = (vsec.max(0) as u64) * 1000 + (vusec.max(0) as u64) / 1000;
+                p.itimer_interval = interval;
+                p.itimer_next = if value == 0 { 0 } else { mono_ms() + value.max(1) };
+            }
+            ret = 0;
+        }
         _ => { ret = -38; }
     }
     Some(ret)
@@ -3527,6 +3735,9 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
 
 /// execve into an existing Proc: unmap all pages, load the ELF, build stack.
 fn exec_into(p: &mut Proc, path: &[u8], argv: &[Vec<u8>]) -> Result<(u64, u64), i64> {
+    exec_into_env(p, path, argv, &[])
+}
+fn exec_into_env(p: &mut Proc, path: &[u8], argv: &[Vec<u8>], envp_g: &[Vec<u8>]) -> Result<(u64, u64), i64> {
     let which = find_executable(path).ok_or(-2i64)?;
     let mut elf: &[u8] = executable_slice(which);
     let mut args: Vec<Vec<u8>> = argv.to_vec();
@@ -3572,7 +3783,16 @@ fn exec_into(p: &mut Proc, path: &[u8], argv: &[Vec<u8>]) -> Result<(u64, u64), 
     let _ = map_info_page(p);
     let vdso = map_vdso(p);
     if vdso != 0 { auxv.push((33, vdso)); } // AT_SYSINFO_EHDR
-    let envp = default_env(elf);
+    let mut envp = default_env(elf);
+    // Guest-supplied environment (execve envp) overrides/extends the defaults:
+    // a key present in the guest env replaces the same default key.
+    for g in envp_g.iter() {
+        if let Some(eq) = g.iter().position(|&c| c == b'=') {
+            let key = &g[..=eq];
+            envp.retain(|e| !(e.len() >= key.len() && &e[..key.len()] == key));
+        }
+        envp.push(g.clone());
+    }
     let rsp = build_initial_stack(p, stack_top, &args, &envp, &auxv);
     p.argv0 = args.first().cloned().unwrap_or_default();
     Ok((loaded.entry, rsp))
@@ -3760,6 +3980,10 @@ fn main() -> ! {
     }
     unsafe { STARTUP_ENV = Some(ev.clone()); }
     fb_init(&ev);
+    {
+        let (w, h) = match fb_dev() { Some(f) => (f.w, f.h), None => (64, 48) };
+        vfs_sysfs_init(w, h);
+    }
     let mut procs: Vec<Proc> = Vec::new();
     let mut init = match spawn_exec(&prog, &argv) {
         Some(p) => p,
@@ -3782,7 +4006,28 @@ fn main() -> ! {
         // err] (kind 1=VM fault, 2=user exception, 3=delegated syscall) and the
         // faulting task's tid as the message badge (seL4 fault endpoint).
         if !have_msg {
-            n = e::recvv(ep_id, &mut w[..8]);
+            // If a task is parked in epoll_wait, poll (so timer deadlines and
+            // fd readiness are re-checked) instead of blocking forever.
+            let has_epoll = procs.iter().any(|p| p.pending_epoll.is_some() || p.pending_sleep.is_some());
+            if has_epoll {
+                let mut idle = 0u32;
+                loop {
+                    n = e::recvv_nb(ep_id, &mut w[..8]);
+                    if n != 0 && n != usize::MAX { break; }
+                    let woke = wake_epoll_waiters(&mut procs) | wake_sleepers(&mut procs);
+                    if woke { continue; }
+                    // Yield while waiting for guest syscalls (a 10 ms sleep per
+                    // message would slow every guest syscall); back off to a
+                    // real sleep when the guest is quiet so timers still fire.
+                    // Busy-poll: yield_now/sleep here would cost a full timer
+                    // tick (10 ms) per guest syscall; a plain spin keeps
+                    // syscall latency low while still checking epoll timers.
+                    idle += 1;
+                    if idle % 200000 == 0 { e::sleep(1); }
+                }
+            } else {
+                n = e::recvv(ep_id, &mut w[..8]);
+            }
         }
         have_msg = false;
         if n == 0 || n == usize::MAX {
@@ -3923,30 +4168,54 @@ fn main() -> ! {
             }
             continue;
         }
-        if nr == 57 || nr == 58 || nr == 56 {
-            let flags = if nr == 56 { a[0] } else { 0x11 };
-            let is_thread = nr == 56 && flags & 0x100 != 0;
+        if nr == 57 || nr == 58 || nr == 56 || nr == 435 {
+            let mut cflags = if nr == 56 { a[0] } else { 0x11 };
+            let mut cstack = if nr == 56 { a[1] } else { 0 };
+            let mut cptid = if nr == 56 { a[2] } else { 0 };
+            let mut cctid = if nr == 56 { a[3] } else { 0 };
+            let mut ctls = if nr == 56 { a[4] } else { 0 };
+            let mut clone3_exit_sig = 0u64;
+            if nr == 435 {
+                // clone3(struct clone_args *cl_args, size_t size)
+                let mut ca = [0u8; 88];
+                gread(&mut procs[pi], a[0], &mut ca);
+                let rd = |o: usize| u64::from_le_bytes([ca[o],ca[o+1],ca[o+2],ca[o+3],ca[o+4],ca[o+5],ca[o+6],ca[o+7]]);
+                cflags = rd(0);
+                cctid = rd(16);
+                cptid = rd(24);
+                clone3_exit_sig = rd(32);
+                let stack = rd(40); let stack_size = rd(48);
+                cstack = if stack != 0 { stack + stack_size } else { 0 };
+                ctls = rd(56);
+            }
+            let flags = cflags;
+            // A real thread is CLONE_VM + CLONE_THREAD. clone(CLONE_VM|CLONE_VFORK)
+            // without CLONE_THREAD (glibc posix_spawn) is a separate process that
+            // execs immediately: it must NOT share the parent's VSpace (its execve
+            // would wipe the parent's address space).
+            let is_thread = (nr == 56 || nr == 435) && (flags & 0x100 != 0) && (flags & 0x10000 != 0);
             if is_thread {
                 // CLONE_VM: a thread sharing the parent's VSpace, pages, VMAs and
                 // fds. New TCB in the same VSpace; entry = parent RIP after the
                 // syscall, stack = child_stack (or parent RSP), arg = 0. The
                 // thread shares the trap frame by mapping the same frames into
                 // the same VSpace; it gets its own TCB and returns 0 from clone.
-                let child_stack = a[1];
-                let child_tid_ptr = a[3];
-                let tls = a[4];
+                let child_stack = cstack;
+                let child_tid_ptr = cctid;
+                let tls = ctls;
                 let mut tw = wregs;
                 tw[R_RAX] = 0; // thread sees clone() == 0
                 if child_stack != 0 { tw[R_RSP] = child_stack; }
                 let interp_entry = wregs[R_RIP];
-                let ctid = do_clone_thread(&mut procs[pi], &tw, interp_entry);
+                let ctid = do_clone_thread(&mut procs[pi], &tw, interp_entry, tls);
                 match ctid {
                     Some(t) => {
                         let ctid_pid = t.pid;
                         procs.push(t);
                         // write tid to ctid pointer in the child's (shared) memory
                         if child_tid_ptr != 0 { gwrite(&mut procs[pi], child_tid_ptr, &(ctid_pid as u32).to_le_bytes()); }
-                        if tls != 0 { procs[pi].fs_base = tls; }
+                        if cptid != 0 { gwrite(&mut procs[pi], cptid, &(ctid_pid as u32).to_le_bytes()); }
+                        // CLONE_SETTLS: the NEW thread gets `tls`; the parent's TLS is untouched.
                         wregs[R_RAX] = ctid_pid;
                         tf_store(&procs[pi], &wregs);
                         let _ = e::reply(0);
@@ -3977,10 +4246,62 @@ fn main() -> ! {
             continue;
         }
 
+        // kill(pid, sig): self is handled in do_syscall; killing another task
+        // needs cross-process state, so handle it here like futex. A fatal
+        // signal (SIGKILL, or a default-action signal with no handler) retires
+        // the target immediately so waitpid()/exit_group see it.
+        if nr == 62 {
+            let target_pid = a[0] as i64;
+            let sig = a[1] as u32;
+            let pi_pid = procs[pi].pid as i64;
+            if target_pid != pi_pid && target_pid > 0 {
+                let mut killed = false;
+                for j in 0..procs.len() {
+                    if j == pi || procs[j].exited || procs[j].pid as i64 != target_pid { continue; }
+                    if sig == 0 { killed = true; break; }
+                    let has_handler = procs[j].sig_handler.get(&sig).map(|&h| h > 1).unwrap_or(false);
+                    if sig == 9 || sig == 15 || !has_handler {
+                        procs[j].exited = true;
+                        procs[j].exit_code = if sig == 9 { -9 } else { 128 + sig as i32 };
+                        let t = procs[j].tid;
+                        let _ = e::task_kill(t);
+                        // exit_group: stop sibling threads sharing the VSpace.
+                        let tids: Vec<usize> = procs[j].threads.clone();
+                        for tt in tids {
+                            if let Some(i) = procs.iter().position(|p| p.tid == tt && !p.exited) {
+                                procs[i].exited = true; procs[i].exit_code = procs[j].exit_code;
+                                let _ = e::task_kill(tt);
+                            }
+                        }
+                        destroy_proc_space(&mut procs[j]);
+                        close_all_fds(&mut procs[j]);
+                        killed = true;
+                    } else {
+                        procs[j].sig_pending.push(sig);
+                        killed = true;
+                    }
+                    break;
+                }
+                if killed {
+                    wake_pipe_waiters(&mut procs);
+                    reap_waiters(&mut procs);
+                    wregs[R_RAX] = 0;
+                    tf_store(&procs[pi], &wregs);
+                    let _ = e::reply(0);
+                    continue;
+                }
+                wregs[R_RAX] = (-3i64) as u64; // ESRCH
+                tf_store(&procs[pi], &wregs);
+                let _ = e::reply(0);
+                continue;
+            }
+        }
+
         // futex operations need cross-process state (waiters/wakers), so they are
         // handled here in the outer loop rather than in do_syscall.
         if nr == 202 {
             let op = a[1] & 0x7f;
+            let op = if op == 9 { 0 } else if op == 10 { 1 } else { op };
             let uaddr = a[0];
             if op == 0 {
                 let mut b = [0u8; 4];
@@ -4052,14 +4373,50 @@ fn main() -> ! {
             }
         }
         if let Some(v) = ret {
+            if v == i64::MIN && (nr == 35 || nr == 230) {
+                let ms = if nr == 35 { a[0] } else { a[2] };
+                let mut b = [0u8; 16];
+                let mut total_ms = 0u64;
+                if gread(&mut procs[pi], ms, &mut b) == 16 {
+                    let sec = i64::from_le_bytes([b[0],b[1],b[2],b[3],b[4],b[5],b[6],b[7]]);
+                    let nsec = i64::from_le_bytes([b[8],b[9],b[10],b[11],b[12],b[13],b[14],b[15]]);
+                    total_ms = (sec.max(0) as u64) * 1000 + (nsec.max(0) as u64) / 1_000_000;
+                }
+                match e::save_caller() {
+                    Some(rc) => { procs[pi].pending_sleep = Some((mono_ms() + total_ms, rc)); }
+                    None => { wregs[R_RAX] = (-11i64) as u64; tf_store(&procs[pi], &wregs); let _ = e::reply(0); }
+                }
+                if procs[pi].pending_sleep.is_some() { continue; }
+                continue;
+            }
+            if v == i64::MIN && (nr == 232 || nr == 281) {
+                // epoll_wait with no ready fd: park the task; wake_epoll_waiters
+                // resumes it when an fd becomes ready or the timeout expires.
+                let timeout = a[3] as i32;
+                let deadline = if timeout < 0 { u64::MAX } else { mono_ms() + timeout as u64 };
+                match e::save_caller() {
+                    Some(rc) => {
+                        procs[pi].pending_epoll = Some((a[0] as i32, a[1], a[2] as usize, timeout, deadline, rc));
+                    }
+                    None => {
+                        wregs[R_RAX] = (-11i64) as u64;
+                        tf_store(&procs[pi], &wregs);
+                        let _ = e::reply(0);
+                    }
+                }
+                if procs[pi].pending_epoll.is_some() { continue; }
+                continue;
+            }
             if v == i64::MIN {
                 // Blocking pipe read/write: park the task (save its one-shot
                 // Reply cap; the waiter wakes it when the pipe has data/room).
-                let ptr = if nr == 0 { a[1] } else { a[1] };
-                let len = if nr == 0 { a[2] as usize } else { a[2] as usize };
+                let ptr = a[1];
+                let len = a[2] as usize;
+                // write-family syscalls: write, writev, sendto, sendmsg
+                let is_write = nr == 1 || nr == 20 || nr == 44 || nr == 46;
                 match e::save_caller() {
                     Some(rc) => {
-                        procs[pi].pending_pipe = Some((a[0] as i32, ptr, len));
+                        procs[pi].pending_pipe = Some((a[0] as i32, ptr, len, is_write));
                         procs[pi].pending_pipe_reply = Some(rc);
                     }
                     None => {
@@ -4080,13 +4437,23 @@ fn main() -> ! {
             }
             wregs[R_RAX] = v as u64;
         }
-        // A pipe write or close may have unblocked readers/writers.
-        if nr == 0 || nr == 1 || nr == 3 || nr == 33 || nr == 19 || nr == 20 {
+        // A pipe/socket write or close may have unblocked readers/writers.
+        if nr == 0 || nr == 1 || nr == 3 || nr == 33 || nr == 19 || nr == 20 || nr == 41 || nr == 42 || nr == 43 || nr == 44 || nr == 45 || nr == 46 || nr == 47 || nr == 48 || nr == 288 {
             let _ = wake_pipe_waiters(&mut procs);
         }
+        let _ = wake_epoll_waiters(&mut procs);
+        let _ = wake_sleepers(&mut procs);
         // One syscall: write the edited register context into the TCB, reply to
         // the guest, and block for the next fault-endpoint message (L4
         // reply_and_wait + seL4 ReplyRecv).
+        if procs.iter().any(|p| p.pending_epoll.is_some() || p.pending_sleep.is_some()) {
+            // At least one task is parked in epoll_wait/nanosleep: reply and
+            // return to the poll loop so readiness/timers are re-checked (a
+            // blocking reply_recv_regs would never reach the wakers).
+            tf_store(&procs[pi], &wregs);
+            let _ = e::reply(0);
+            continue;
+        }
         let nrx = e::reply_recv_regs(ep_id, 0, &mut w, &wregs[..TF_WORDS]);
 
         if nrx == usize::MAX { continue; }
@@ -4171,13 +4538,83 @@ fn reap_waiters(procs: &mut Vec<Proc>) {
     }
 }
 
+/// Resume tasks parked in nanosleep whose deadline passed (or with a pending
+/// signal, which interrupts the sleep with -EINTR). Returns true if any woke.
+fn wake_sleepers(procs: &mut Vec<Proc>) -> bool {
+    let mut woke = false;
+    for i in 0..procs.len() {
+        if procs[i].exited { continue; }
+        let (deadline, cap) = match procs[i].pending_sleep { Some(v) => v, None => continue };
+        let now = mono_ms();
+        let res = if !procs[i].sig_pending.is_empty() { Some(-4i64) } else if now >= deadline { Some(0i64) } else { None };
+        if let Some(r) = res {
+            procs[i].pending_sleep = None;
+            let mut w = tf_load(&procs[i]);
+            w[R_RAX] = r as u64;
+            tf_store(&procs[i], &w);
+            let _ = e::reply_cap(cap, 0);
+            woke = true;
+        }
+    }
+    woke
+}
+
+/// Resume tasks parked in epoll_wait whose fds became ready or whose timeout
+/// expired (or a signal is pending). Returns true if any waiter was resumed.
+fn wake_epoll_waiters(procs: &mut Vec<Proc>) -> bool {
+    let mut woke = false;
+    for i in 0..procs.len() {
+        if procs[i].exited { continue; }
+        let (epfd, evp, maxev, _timeout, deadline, cap) = match procs[i].pending_epoll { Some(v) => v, None => continue };
+        let epid = procs[i].fds.get(&epfd).filter(|f| f.is_dev == 8).map(|f| f.file);
+        let snapshot: Vec<(i32, u32, u64)> = match epid {
+            Some(id) => epolls().get(id).and_then(|e| e.as_ref()).map(|e| e.fds.clone()).unwrap_or_default(),
+            None => Vec::new(),
+        };
+        let mut ready = 0i64;
+        let mut out: Vec<u8> = Vec::new();
+        for &(fd, ev, data) in snapshot.iter() {
+            if ready as usize >= maxev { break; }
+            let rev = fd_ready(&procs[i], fd, ev);
+            if rev != 0 {
+                out.extend_from_slice(&(rev).to_le_bytes());
+                out.extend_from_slice(&data.to_le_bytes());
+                ready += 1;
+            }
+        }
+        let mut result: Option<i64> = None;
+        if ready > 0 {
+            if evp != 0 { gwrite(&mut procs[i], evp, &out); }
+            result = Some(ready);
+        } else if !procs[i].sig_pending.is_empty() {
+            result = Some(-4);
+        } else if procs[i].itimer_next != 0 && mono_ms() >= procs[i].itimer_next {
+            procs[i].sig_pending.push(14);
+            if procs[i].itimer_interval != 0 { procs[i].itimer_next = mono_ms() + procs[i].itimer_interval; }
+            else { procs[i].itimer_next = 0; }
+            result = Some(-4);
+        } else if deadline != u64::MAX && mono_ms() >= deadline {
+            result = Some(0);
+        }
+        if let Some(res) = result {
+            procs[i].pending_epoll = None;
+            let mut w = tf_load(&procs[i]);
+            w[R_RAX] = res as u64;
+            tf_store(&procs[i], &w);
+            let _ = e::reply_cap(cap, 0);
+            woke = true;
+        }
+    }
+    woke
+}
+
 /// Wake processes parked on a pipe read/write that can now proceed. Returns
 /// true if any waiter was resumed.
 fn wake_pipe_waiters(procs: &mut Vec<Proc>) -> bool {
     let mut woke = false;
     for i in 0..procs.len() {
         if procs[i].exited { continue; }
-        let (fd, ptr, len) = match procs[i].pending_pipe { Some(v) => v, None => continue };
+        let (fd, ptr, len, is_write) = match procs[i].pending_pipe { Some(v) => v, None => continue };
         let f = match procs[i].fds.get(&fd).copied() { Some(f) => f, None => {
             procs[i].pending_pipe = None;
             let cap = procs[i].pending_pipe_reply.take();
@@ -4187,6 +4624,19 @@ fn wake_pipe_waiters(procs: &mut Vec<Proc>) -> bool {
             if let Some(c) = cap { let _ = e::reply_cap(c, 0); woke = true; }
             continue;
         } };
+        // Sockets (is_dev 7) park on the same pending_pipe slot: retry the
+        // read/write (proc_read/proc_write return i64::MIN if still blocked).
+        if f.is_dev == 7 {
+            let res = if is_write { proc_write(&mut procs[i], fd, ptr, len) } else { proc_read(&mut procs[i], fd, ptr, len) };
+            if res == i64::MIN { continue; }
+            procs[i].pending_pipe = None;
+            let cap = procs[i].pending_pipe_reply.take();
+            let mut w = tf_load(&procs[i]);
+            w[R_RAX] = res as u64;
+            tf_store(&procs[i], &w);
+            if let Some(c) = cap { let _ = e::reply_cap(c, 0); woke = true; }
+            continue;
+        }
         let (id, is_read) = match fd_pipe_end(&f) { Some(x) => x, None => {
             procs[i].pending_pipe = None;
             let cap = procs[i].pending_pipe_reply.take();
@@ -4376,19 +4826,22 @@ fn populate_window(p: &mut Proc, page: u64, win_pages: u64, vma: &Vma) -> bool {
 /// shares the parent's pages/huge/vmas/fds/vspace (COW-free: direct sharing),
 /// with a fresh TCB at the same RIP and the given stack/registers. Returns the
 /// new tid.
-fn do_clone_thread(parent: &mut Proc, tw: &[u64; 52], entry: u64) -> Option<Proc> {
+fn do_clone_thread(parent: &mut Proc, tw: &[u64; 52], entry: u64, tls: u64) -> Option<Proc> {
     let pid = unsafe { let p = NEXT_PID; NEXT_PID += 1; p };
     let tid = e::create_task_in_vspace(parent.vspace, entry, tw[R_RSP], 0)?;
     let mut t = Proc {
         pid, tid, vspace: parent.vspace, pages: BTreeMap::new(), huge: BTreeMap::new(),
         vmas: parent.vmas.clone(), brk_base: parent.brk_base, brk_cur: parent.brk_cur,
-        mmap_next: parent.mmap_next, fs_base: parent.fs_base, fds: parent.fds.clone(),
+        mmap_next: parent.mmap_next, fs_base: if tls != 0 { tls } else { parent.fs_base }, fds: parent.fds.clone(),
         exited: false, exit_code: 0, parent_pid: parent.pid, argv0: parent.argv0.clone(),
         wait_for: None, wait_reply: None, vdso_base: parent.vdso_base, cwd: parent.cwd.clone(),
         pending_pipe: None, pending_pipe_reply: None,
+        pending_epoll: None,
+        pending_sleep: None,
         futex_wait: None, sig_saved: None,
         sig_pending: Vec::new(), sig_handler: parent.sig_handler.clone(), sig_restorer: parent.sig_restorer,
         threads: Vec::new(), is_thread: true,
+        itimer_next: 0, itimer_interval: 0,
     };
     for f in t.fds.values() { inc_pipe_end(f); }
     // Share all currently materialised pages (same Frame slots; no COW so both
@@ -4417,9 +4870,12 @@ fn do_fork(parent: &mut Proc, parent_w: &[u64; 52]) -> Option<Proc> {
         fs_base: parent.fs_base, fds: parent.fds.clone(), exited: false, exit_code: 0,
         parent_pid: parent.pid, argv0: parent.argv0.clone(), wait_for: None, wait_reply: None, vdso_base: 0, cwd: parent.cwd.clone(),
         pending_pipe: None, pending_pipe_reply: None,
+        pending_epoll: None,
+        pending_sleep: None,
         futex_wait: None, sig_saved: None,
         sig_pending: Vec::new(), sig_handler: parent.sig_handler.clone(), sig_restorer: parent.sig_restorer,
         threads: Vec::new(), is_thread: false,
+        itimer_next: 0, itimer_interval: 0,
     };
     for f in child.fds.values() { inc_pipe_end(f); }
     // COW fork: share the parent's materialised Frames read-only with the child.

@@ -272,6 +272,10 @@ impl Vfs {
     /// Follow symlinks including the final component. Returns the resolved path
     /// and its lstat info.
     fn resolve(&mut self, path: &[u8], follow_final: bool) -> Result<(Vec<u8>, u8, u64, u32), i64> {
+        // A trailing slash requires the final component to be a directory
+        // (POSIX): Xorg's module loader probes each candidate with `path/` and
+        // relies on ENOTDIR to skip regular files.
+        let trailing_slash = path.len() > 1 && path[path.len() - 1] == b'/';
         let mut cur = norm_path(b"/", path);
         for _ in 0..40 {
             // Walk component by component checking symlinks.
@@ -313,6 +317,7 @@ impl Vfs {
             }
             if !redirected {
                 let (k, sz, mode) = self.lstat(&cur)?;
+                if trailing_slash && k != KIND_DIR { return Err(-20); } // ENOTDIR
                 return Ok((cur, k, sz, mode));
             }
         }
@@ -585,6 +590,55 @@ fn procfs_open(path: &[u8]) -> Option<usize> {
     Some(i)
 }
 
+/// Synthesise the minimal sysfs tree Xorg's fbdev driver probes for a
+/// framebuffer device: a single PCI function 0000:00:02.0 owning fb0.
+/// Pure VFS upper-layer entries (no kernel changes).
+pub fn vfs_sysfs_init(w: u32, h: u32) {
+    let v = vfs();
+    let mkdir = |v: &mut Vfs, p: &[u8]| { v.create_upper(p, KIND_DIR, Vec::new(), 0o040755); };
+    let mkfile = |v: &mut Vfs, p: &[u8], d: &[u8]| { v.create_upper(p, KIND_FILE, d.to_vec(), 0o100444); };
+    let mklink = |v: &mut Vfs, p: &[u8], t: &[u8]| { v.create_upper(p, KIND_SYMLINK, t.to_vec(), 0o120777); };
+    for d in [b"/sys".as_slice(), b"/sys/bus", b"/sys/bus/pci", b"/sys/bus/pci/devices",
+              b"/sys/bus/pci/devices/0000:00:02.0", b"/sys/bus/pci/devices/0000:00:02.0/graphics",
+              b"/sys/class", b"/sys/class/graphics", b"/sys/class/graphics/fb0"] {
+        mkdir(v, d);
+    }
+    let dev = b"/sys/bus/pci/devices/0000:00:02.0";
+    let devfile = |v: &mut Vfs, name: &[u8], val: &[u8]| {
+        let mut p = dev.to_vec(); p.push(b'/'); p.extend_from_slice(name); mkfile(v, &p, val);
+    };
+    devfile(v, b"vendor", b"0x1a03\n");
+    devfile(v, b"device", b"0x2000\n");
+    devfile(v, b"class", b"0x030000\n");
+    devfile(v, b"revision", b"0x00\n");
+    devfile(v, b"subsystem_vendor", b"0x1a03\n");
+    devfile(v, b"subsystem_device", b"0x2000\n");
+    mklink(v, b"/sys/bus/pci/devices/0000:00:02.0/subsystem", b"../../../../bus/pci");
+    mkfile(v, b"/sys/bus/pci/devices/0000:00:02.0/graphics/fb0", b"");
+    let fb = b"/sys/class/graphics/fb0";
+    let fbnum = |v: &mut Vfs, name: &[u8], val: &[u8]| {
+        let mut p = fb.to_vec(); p.push(b'/'); p.extend_from_slice(name); mkfile(v, &p, val);
+    };
+    let num = |x: u32, out: &mut Vec<u8>| { let mut b = [0u8; 12]; let mut n = 0; let mut x = x; if x == 0 { b[0] = b'0'; n = 1; } while x > 0 { b[n] = b'0' + (x % 10) as u8; n += 1; x /= 10; } for i in (0..n).rev() { out.push(b[i]); } };
+    let mut vs = Vec::new(); num(w, &mut vs); vs.push(b','); num(h, &mut vs); vs.push(b'\n');
+    let mut st = Vec::new(); num(w * 4, &mut st); st.push(b'\n');
+    let mut md = b"U:".to_vec(); num(w, &mut md); md.push(b'x'); num(h, &mut md); md.extend_from_slice(b"p-0\n");
+    fbnum(v, b"name", b"easyos-fb0\n");
+    fbnum(v, b"bits_per_pixel", b"32\n");
+    fbnum(v, b"virtual_size", &vs);
+    fbnum(v, b"stride", &st);
+    fbnum(v, b"dev", b"0:0\n");
+    fbnum(v, b"modes", &md);
+    fbnum(v, b"mode", &md);
+    fbnum(v, b"blank", b"0\n");
+    fbnum(v, b"console", b"0\n");
+    fbnum(v, b"cursor", b"0\n");
+    fbnum(v, b"pan", b"0\n");
+    fbnum(v, b"rotate", b"0\n");
+    fbnum(v, b"uevent", b"");
+    mklink(v, b"/sys/class/graphics/fb0/device", b"../../../bus/pci/devices/0000:00:02.0");
+}
+
 fn fs_is_dir(path: &[u8]) -> bool {
     let v = vfs();
     matches!(v.resolve(path, true), Ok((_, KIND_DIR, _, _)))
@@ -616,10 +670,19 @@ fn fs_stat(path: &[u8], out: &mut [u8; 144]) -> Result<(), i64> {
 fn fs_lstat(path: &[u8], out: &mut [u8; 144]) -> Result<(), i64> {
     fs_stat_mode(path, out, false)
 }
+/// Stable per-path inode number (FNV-1a 32-bit). Distinct paths get distinct
+/// inodes even for lower-layer files that are not materialised in `nodes`
+/// (Xorg's mkdir sanity check compares the inodes of a directory and its
+/// freshly created child).
+pub fn path_ino(path: &[u8]) -> u64 {
+    let mut h: u64 = 0x811c9dc5;
+    for &c in path { h = ((h ^ c as u64) & 0xffff_ffff).wrapping_mul(0x01000193) & 0xffff_ffff; }
+    if h == 0 { 1 } else { h }
+}
 fn fs_stat_mode(path: &[u8], out: &mut [u8; 144], follow: bool) -> Result<(), i64> {
     let v = vfs();
     let (rp, kind, sz, mode) = v.resolve(path, follow)?;
-    let ino = v.idx.get(&rp).map(|&i| i as u64 + 1).unwrap_or(1);
+    let ino = path_ino(&rp);
     fill_stat_from(out, kind, sz, ino, Some(mode));
     Ok(())
 }
@@ -627,6 +690,7 @@ fn fs_fstat(idx: usize, out: &mut [u8; 144]) -> Result<(), i64> {
     let v = vfs();
     if idx >= v.nodes.len() { return Err(-9); }
     let n = &v.nodes[idx];
-    fill_stat_from(out, n.kind, n.data.len() as u64, idx as u64 + 1, Some(n.mode));
+    let ino = path_ino(&n.path);
+    fill_stat_from(out, n.kind, n.data.len() as u64, ino, Some(n.mode));
     Ok(())
 }
