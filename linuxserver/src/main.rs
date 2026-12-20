@@ -147,7 +147,7 @@ fn map_vdso(p: &mut Proc) -> u64 {
         for i in 0..VDSO_PAGES as usize { let _ = e::vspace_map_rights(p.vspace, slots[i], VDSO_BASE + i as u64 * 0x1000, rwx); }
     }
     for i in 0..VDSO_PAGES as usize {
-        p.pages.insert(VDSO_BASE + i as u64 * 0x1000, Page { slot: slots[i], objid: 0, cow: false });
+        p.pages.insert(VDSO_BASE + i as u64 * 0x1000, Page { slot: slots[i], objid: 0, cow: false, fb: false });
     }
     let e_phoff = rd64(img, 32) as usize;
     let e_phent = rd16(img, 54) as usize;
@@ -336,7 +336,7 @@ struct Fd {
     file: usize,
     pos: usize,
     is_dir: bool,
-    is_dev: u8, // 1 null, 2 zero, 3 urandom
+    is_dev: u8, // 1 null, 2 zero, 3 urandom, 4/5 pipe ends, 6 = /dev/fb0
 }
 
 /// Where a lazy VMA's contents come from when a page is first touched.
@@ -344,6 +344,8 @@ struct Fd {
 enum Backing {
     /// zero-filled anonymous page
     Anon,
+    /// virtual /dev/fb0: pages are pre-mapped SharedPages (Page.fb = true)
+    Fb,
     /// bytes from VFS node `idx` at file offset `off + (va - vaddr)`,
     /// for the first `filesz` bytes of the region [vaddr, vaddr+filesz);
     /// `None` = INIT_GUEST_ELF (the compile-time single-guest fast path)
@@ -368,6 +370,9 @@ struct Page {
     slot: usize,
     objid: u64,
     cow: bool,
+    /// true for a page directly mapped from the zone framebuffer SharedPages
+    /// (owned by the zone fb, not pooled/freed by linuxserver)
+    fb: bool,
 }
 
 /// A 2 MiB huge page (Frame of FRAME_SIZE_2M) mapped at a 2 MiB-aligned VA.
@@ -460,6 +465,7 @@ fn resolve_page_objid(pg: &mut Page) -> u64 {
 /// Release one Proc's reference to `pg`; pool/destroy the Frame when it was the
 /// last reference. objid == 0 means a private (never shared) page.
 fn release_page(pg: &Page) {
+    if pg.fb { return; } // zone framebuffer SharedPages are owned by the zone fb, not pooled
     if pg.objid == 0 { free_frame(pg.slot, 0); return; }
     let rf = frame_refs();
     let last = match rf.get(&pg.objid) { Some(&c) => c <= 1, None => true };
@@ -569,7 +575,7 @@ fn split_huge_page(p: &mut Proc, hb: u64) -> bool {
         rf.insert(hp.objid, 512);
     }
     for k in 0..512u64 {
-        p.pages.insert(hb + k * 0x1000, Page { slot: hp.slot, objid: hp.objid, cow: false });
+        p.pages.insert(hb + k * 0x1000, Page { slot: hp.slot, objid: hp.objid, cow: false, fb: false });
     }
     true
 }
@@ -709,7 +715,7 @@ fn ensure_pages(p: &mut Proc, va: u64, len: usize) {
                         }
                     } else { false }
                 }
-                Backing::Anon => false,
+                Backing::Anon | Backing::Fb => false,
             };
             let (slot, _) = match if full_page { alloc_frame_uninit() } else { alloc_frame_zeroed() } {
                 Some(x) => x,
@@ -745,7 +751,7 @@ fn ensure_pages(p: &mut Proc, va: u64, len: usize) {
                     }
                 }
             }
-            p.pages.insert(qv, Page { slot: slots[k], objid: 0, cow: false });
+            p.pages.insert(qv, Page { slot: slots[k], objid: 0, cow: false, fb: false });
         }
         for k in ok..n { free_frame(slots[k], 0); }
         page = q;
@@ -799,6 +805,108 @@ fn gread_cstr(p: &mut Proc, va: u64, max: usize) -> Vec<u8> {
     out
 }
 
+// ---- virtual /dev/fb0 (zone framebuffer passthrough, ring 3 only) ----
+// The launcher grants linuxserver one or more SharedPage capabilities holding
+// the zone framebuffer pixels (named `fb0-buf` = page 0, `fb0-buf.1` = page 1,
+// ...). Each SharedPage is mapped into the guest process's VSpace with
+// TCB_MAP_INTO at mmap(/dev/fb0) time: zero-copy (the guest writes the very
+// pages that zonecomp/displaysrv read). The geometry comes from the startup
+// env FB0_W/FB0_H (default 64x48).
+struct FbDev {
+    w: u32,
+    h: u32,
+    pages: Vec<usize>, // SharedPage cap slots (owned by the launcher, not freed here)
+    map: BTreeMap<usize, u64>, // page index -> guest VA (per-process mapping kept in Proc.fb_maps)
+    present: Vec<u8>, // last bytes written via write()/pwrite() (shadow for readback)
+}
+static mut FB_DEV: Option<FbDev> = None;
+fn fb_dev() -> Option<&'static mut FbDev> { unsafe { FB_DEV.as_mut() } }
+fn fb_init(env: &[Vec<u8>]) {
+    let mut w = 64u32; let mut h = 48u32;
+    for e in env {
+        if let Some(r) = e.strip_prefix(b"FB0_W=") { w = parse_u32(r).unwrap_or(w); }
+        if let Some(r) = e.strip_prefix(b"FB0_H=") { h = parse_u32(r).unwrap_or(h); }
+    }
+    let mut pages: Vec<usize> = Vec::new();
+    // `fb0-buf` (page 0) then `fb0-buf.1`.. in order.
+    if let Some(s) = e::cap_slot_named(e::CAP_SHAREDPAGE, b"fb0-buf") { pages.push(s); }
+    for i in 1..64u32 {
+        let mut nm = [0u8; 32];
+        let pre = b"fb0-buf.";
+        let mut nl = 0usize;
+        for &c in pre { nm[nl] = c; nl += 1; }
+        let mut d = [0u8; 4]; let mut n = 0usize; let mut v = i;
+        while v > 0 { d[n] = b'0' + (v % 10) as u8; n += 1; v /= 10; }
+        for k in (0..n).rev() { nm[nl] = d[k]; nl += 1; }
+        if let Some(s) = e::cap_slot_named(e::CAP_SHAREDPAGE, &nm[..nl]) { pages.push(s); } else { break; }
+    }
+    let need = ((w as usize * h as usize * 4) + 4095) / 4096;
+    if pages.len() < need {
+        // No zone framebuffer was granted: synthesize an in-memory shadow so
+        // /dev/fb0 still works as a headless framebuffer (tests/legacy guests).
+        let mut v = Vec::new();
+        for _ in pages.len()..need {
+            match e::create_shared_page(e::CAP_READ | e::CAP_WRITE | e::CAP_GRANT) { Some(s) => v.push(s), None => break }
+        }
+        pages.extend(v);
+    }
+    unsafe { FB_DEV = Some(FbDev { w, h, pages, map: BTreeMap::new(), present: Vec::new() }); }
+}
+fn parse_u32(b: &[u8]) -> Option<u32> {
+    let mut v = 0u32; let mut any = false;
+    for &c in b { if c.is_ascii_digit() { v = v.saturating_mul(10).saturating_add((c - b'0') as u32); any = true; } }
+    if any { Some(v) } else { None }
+}
+/// Build fb_var_screeninfo (160 bytes) for the current geometry.
+fn fb_fill_var(out: &mut [u8; 160]) {
+    let (w, h) = match fb_dev() { Some(f) => (f.w, f.h), None => (64, 48) };
+    for b in out.iter_mut() { *b = 0; }
+    out[0..4].copy_from_slice(&w.to_le_bytes());
+    out[4..8].copy_from_slice(&h.to_le_bytes());
+    out[8..12].copy_from_slice(&w.to_le_bytes());
+    out[12..16].copy_from_slice(&h.to_le_bytes());
+    out[24..28].copy_from_slice(&32u32.to_le_bytes()); // bits_per_pixel
+    // red/green/blue bitfields: offset,length (XRGB8888 little-endian = B,G,R,X)
+    out[32..36].copy_from_slice(&16u32.to_le_bytes()); out[36..40].copy_from_slice(&8u32.to_le_bytes());
+    out[44..48].copy_from_slice(&8u32.to_le_bytes());  out[48..52].copy_from_slice(&8u32.to_le_bytes());
+    out[56..60].copy_from_slice(&0u32.to_le_bytes());  out[60..64].copy_from_slice(&8u32.to_le_bytes());
+    out[68..72].copy_from_slice(&24u32.to_le_bytes()); out[72..76].copy_from_slice(&8u32.to_le_bytes());
+    let _ = h;
+}
+/// Build fb_fix_screeninfo (80 bytes).
+fn fb_fill_fix(out: &mut [u8; 80]) {
+    let (w, h) = match fb_dev() { Some(f) => (f.w, f.h), None => (64, 48) };
+    for b in out.iter_mut() { *b = 0; }
+    let id = b"easyos-fb0";
+    out[..id.len()].copy_from_slice(id);
+    out[24..28].copy_from_slice(&(w * h * 4).to_le_bytes()); // smem_len
+    out[28..32].copy_from_slice(&0u32.to_le_bytes()); // FB_TYPE_PACKED_PIXELS
+    out[36..40].copy_from_slice(&2u32.to_le_bytes()); // FB_VISUAL_TRUECOLOR
+    out[48..52].copy_from_slice(&(w * 4).to_le_bytes()); // line_length
+}
+/// Map the fb SharedPages into the process VSpace at `va` (all pages).
+fn fb_map_proc(p: &mut Proc, va: u64, len: usize, rights: u8) -> bool {
+    let f = match fb_dev() { Some(f) => f, None => return false };
+    let n = core::cmp::min(len / 0x1000, f.pages.len());
+    if n == 0 { return false; }
+    // TCB_MAP_INTO maps one SharedPage into the caller's child (the process's
+    // current task tid). The pages are mapped at consecutive guest VAs.
+    if p.tid == 0 { return false; }
+    for i in 0..n {
+        let slot = f.pages[i];
+        let gva = va + (i as u64) * 0x1000;
+        if e::map_into(p.tid, slot, gva).is_none() {
+            // Roll back the pages mapped so far (the VMA is not installed yet).
+            let _ = e::vspace_unmap_range(p.vspace, va, i as u64);
+            return false;
+        }
+        // map_into maps with the SharedPage cap's rights (READ|WRITE), which is
+        // what we want for a writable fb mapping.
+        let _ = rights;
+        p.pages.insert(gva, Page { slot, objid: 0, cow: false, fb: true });
+    }
+    true
+}
 /// Allocate a Frame and map it into the process VSpace at `va`.
 fn map_fresh_page(p: &mut Proc, va: u64, rights: u8) -> Option<usize> {
     let (slot, objid) = alloc_frame_zeroed()?;
@@ -815,7 +923,7 @@ fn map_frame_slot(p: &mut Proc, va: u64, rights: u8, slot: usize, objid: u64) ->
     }
     // objid stays 0 (unresolved) for a private page; resolve_page_objid is
     // called lazily if the page is shared by fork.
-    p.pages.insert(va & !0xfff, Page { slot, objid, cow: false });
+    p.pages.insert(va & !0xfff, Page { slot, objid, cow: false, fb: false });
     Some(slot)
 }
 
@@ -857,12 +965,12 @@ fn populate_page(p: &mut Proc, page: u64) -> Option<usize> {
                 }
             } else { false }
         }
-        Backing::Anon => false,
+        Backing::Anon | Backing::Fb => false,
     };
     let slot = if full_page { map_fresh_page_uninit(p, page, vma.rights)? }
                else { map_fresh_page(p, page, vma.rights)? };
     match vma.backing {
-        Backing::Anon => {}
+        Backing::Anon | Backing::Fb => {}
         Backing::Rootfs { idx, vaddr, off, filesz } => {
             let poff = page + 0x1000;
             let lo = core::cmp::max(page, vaddr);
@@ -1589,6 +1697,29 @@ fn proc_read(p: &mut Proc, fd: i32, ptr: u64, len: usize) -> i64 {
             return gwrite(p, ptr, &tmp) as i64;
         }
         if fdinfo.is_dev == 1 { return 0; }
+        if fdinfo.is_dev == 6 {
+            // /dev/fb0 readback: copy from the SharedPages via the server's map.
+            let f = match fb_dev() { Some(f) => f, None => return -9 };
+            let total = f.w as usize * f.h as usize * 4;
+            let pos = fdinfo.pos;
+            if pos >= total { return 0; }
+            let want = core::cmp::min(len.min(65536), total - pos);
+            let mut done = 0usize;
+            while done < want {
+                let off = pos + done;
+                let page = off / 0x1000; let poff = off % 0x1000;
+                if page >= f.pages.len() { break; }
+                let n = core::cmp::min(want - done, 0x1000 - poff);
+                if let Some(va) = e::map_shared(f.pages[page]) {
+                    let src = unsafe { core::slice::from_raw_parts((va + poff) as *const u8, n) };
+                    let g = gwrite(p, ptr + done as u64, src);
+                    done += g;
+                    if g < n { break; }
+                } else { break; }
+            }
+            if let Some(fd2) = p.fds.get_mut(&fd) { fd2.pos += done; }
+            return done as i64;
+        }
         if fdinfo.is_dir { return -21; } // EISDIR
         let v = vfs();
         if fdinfo.file >= v.nodes.len() { return -9; }
@@ -1641,6 +1772,31 @@ fn proc_write(p: &mut Proc, fd: i32, ptr: u64, len: usize) -> i64 {
             return pipe_write(id, ptr, len, p);
         }
         if fdinfo.is_dev == 1 { return len as i64; } // /dev/null: no copy at all
+        if fdinfo.is_dev == 6 {
+            // /dev/fb0 write at the fd's offset: copy guest bytes into the
+            // SharedPages (the zone framebuffer) through the server's mapping.
+            let f = match fb_dev() { Some(f) => f, None => return -9 };
+            let total = f.w as usize * f.h as usize * 4;
+            let pos = fdinfo.pos;
+            if pos >= total { return 0; }
+            let want = core::cmp::min(len.min(65536), total - pos);
+            let mut tmp = alloc::vec![0u8; want];
+            let got = gread(p, ptr, &mut tmp);
+            let mut done = 0usize;
+            while done < got {
+                let off = pos + done;
+                let page = off / 0x1000; let poff = off % 0x1000;
+                if page >= f.pages.len() { break; }
+                let n = core::cmp::min(got - done, 0x1000 - poff);
+                if let Some(va) = e::map_shared(f.pages[page]) {
+                    let dst = unsafe { core::slice::from_raw_parts_mut((va + poff) as *mut u8, n) };
+                    dst.copy_from_slice(&tmp[done..done + n]);
+                    done += n;
+                } else { break; }
+            }
+            if let Some(fd2) = p.fds.get_mut(&fd) { fd2.pos += done; }
+            return done as i64;
+        }
         if len > 65536 { return 0; }
         let mut tmp = alloc::vec![0u8; len];
         let got = gread(p, ptr, &mut tmp);
@@ -1695,7 +1851,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             match fs_open(&path, flags) {
                 Ok(file) => {
                     let is_dir = vfs().kind_of(file) == KIND_DIR;
-                    let is_dev = if path == b"/dev/null" { 1 } else if path == b"/dev/zero" { 2 } else if path == b"/dev/urandom" { 3 } else { 0 };
+                    let is_dev = if path == b"/dev/null" { 1 } else if path == b"/dev/zero" { 2 } else if path == b"/dev/urandom" { 3 } else if path == b"/dev/fb0" { 6 } else { 0 };
                     // allocate lowest free fd >= 3
                     let mut fd = 3i32;
                     while p.fds.contains_key(&fd) { fd += 1; }
@@ -1713,7 +1869,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
         8 => { // lseek(fd, off, whence)
             let fd = a[0] as i32; let off = a[1] as i64; let whence = a[2] as i32;
             if let Some(f) = p.fds.get_mut(&fd) {
-                let sz = vfs().size_of(f.file) as i64;
+                let sz = if f.is_dev == 6 { fb_dev().map(|d| d.w as i64 * d.h as i64 * 4).unwrap_or(0) } else { vfs().size_of(f.file) as i64 };
                 let np = match whence { 0 => off, 1 => f.pos as i64 + off, 2 => sz + off, _ => -22 };
                 if np < 0 { ret = -22; } else { f.pos = np as usize; ret = np; }
             } else { ret = -9; }
@@ -1721,6 +1877,11 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
         17 => { // pread64(fd, buf, len, off)
             let fd = a[0] as i32; let ptr = a[1]; let len = a[2] as usize; let off = a[3] as usize;
             if let Some(f) = p.fds.get(&fd).copied() {
+                if f.is_dev == 6 {
+                    if let Some(fd2) = p.fds.get_mut(&fd) { fd2.pos = off; }
+                    ret = proc_read(p, fd, ptr, len);
+                    return Some(ret);
+                }
                 let v = vfs();
                 if f.file >= v.nodes.len() { ret = -9; }
                 else if off as u64 >= v.size_of(f.file) { ret = 0; }
@@ -1741,6 +1902,11 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
         18 => { // pwrite64
             let fd = a[0] as i32; let ptr = a[1]; let len = a[2] as usize; let off = a[3] as usize;
             if let Some(f) = p.fds.get(&fd).copied() {
+                if f.is_dev == 6 {
+                    if let Some(fd2) = p.fds.get_mut(&fd) { fd2.pos = off; }
+                    ret = proc_write(p, fd, ptr, len);
+                    return Some(ret);
+                }
                 let mut tmp = alloc::vec![0u8; len];
                 let got = gread(p, ptr, &mut tmp);
                 let v = vfs();
@@ -1901,10 +2067,24 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             let mut rights = P_READ | P_USER;
             if prot & 2 != 0 { rights |= P_WRITE; }
             if prot & 4 != 0 { rights |= P_EXEC; }
+            let fb_fd = !anon && p.fds.get(&fd).map(|f| f.is_dev == 6).unwrap_or(false);
             if anon {
                 // Lazy: register the VMA; pages are materialised on first touch.
                 push_vma(p, Vma { start: base, end: base + len, rights, backing: Backing::Anon });
                 ret = base as i64;
+            } else if fb_fd {
+                // /dev/fb0: map the zone framebuffer SharedPages into the guest
+                // (zero-copy: guest writes the zone's framebuffer pages directly).
+                let fb_len = match fb_dev() { Some(f) => f.w as usize * f.h as usize * 4, None => 0 };
+                if fb_len == 0 || len == 0 { ret = -22; }
+                else {
+                    let map_len = core::cmp::min(len as usize, (fb_len + 0xfff) & !0xfff);
+                    if !fb_map_proc(p, base, map_len, rights) { ret = -12; }
+                    else {
+                        push_vma(p, Vma { start: base, end: base + map_len as u64, rights, backing: Backing::Fb });
+                        ret = base as i64;
+                    }
+                }
             } else {
                 let file = match p.fds.get(&fd).copied() { Some(f) => f.file, None => { ret = -9; return Some(ret); } };
                 let filesz = vfs().size_of(file).saturating_sub(off).min(len);
@@ -2447,7 +2627,20 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             // isatty() uses TCGETS2 on modern systems; missing it makes programs
             // (jq) think stdout is a tty and then block reading stdin.
             let is_tty_req = (req >= 0x5400 && req <= 0x54ff) || (req & 0xffff_f000) == 0x802c_5000;
-            if a[0] <= 2 && is_tty_req {
+            let is_fb_fd = p.fds.get(&(a[0] as i32)).map(|f| f.is_dev == 6).unwrap_or(false);
+            if is_fb_fd {
+                match req {
+                    0x4600 => { // FBIOGET_VSCREENINFO
+                        let mut v = [0u8; 160]; fb_fill_var(&mut v); gwrite(p, a[2], &v); ret = 0;
+                    }
+                    0x4602 => { // FBIOGET_FSCREENINFO
+                        let mut v = [0u8; 80]; fb_fill_fix(&mut v); gwrite(p, a[2], &v); ret = 0;
+                    }
+                    0x4601 | 0x4606 | 0x4611 => { ret = 0; } // FBIOPUT_VSCREENINFO / FBIOPAN_DISPLAY / FBIOBLANK
+                    0x40044620 => { ret = 0; } // FBIO_WAITFORVSYNC
+                    _ => { ret = -25; }
+                }
+            } else if a[0] <= 2 && is_tty_req {
                 ret = -25; // ENOTTY
             } else {
                 ret = 0;
@@ -2852,7 +3045,20 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             // isatty() uses TCGETS2 on modern systems; missing it makes programs
             // (jq) think stdout is a tty and then block reading stdin.
             let is_tty_req = (req >= 0x5400 && req <= 0x54ff) || (req & 0xffff_f000) == 0x802c_5000;
-            if a[0] <= 2 && is_tty_req {
+            let is_fb_fd = p.fds.get(&(a[0] as i32)).map(|f| f.is_dev == 6).unwrap_or(false);
+            if is_fb_fd {
+                match req {
+                    0x4600 => { // FBIOGET_VSCREENINFO
+                        let mut v = [0u8; 160]; fb_fill_var(&mut v); gwrite(p, a[2], &v); ret = 0;
+                    }
+                    0x4602 => { // FBIOGET_FSCREENINFO
+                        let mut v = [0u8; 80]; fb_fill_fix(&mut v); gwrite(p, a[2], &v); ret = 0;
+                    }
+                    0x4601 | 0x4606 | 0x4611 => { ret = 0; } // FBIOPUT_VSCREENINFO / FBIOPAN_DISPLAY / FBIOBLANK
+                    0x40044620 => { ret = 0; } // FBIO_WAITFORVSYNC
+                    _ => { ret = -25; }
+                }
+            } else if a[0] <= 2 && is_tty_req {
                 ret = -25; // ENOTTY
             } else {
                 ret = 0;
@@ -3174,7 +3380,8 @@ fn main() -> ! {
         let d: Vec<u8> = d.into_iter().take_while(|&c| c != 0 && c != b'\n').collect();
         if !d.is_empty() { initial_cwd = norm_path(b"/", &d); }
     }
-    unsafe { STARTUP_ENV = Some(ev); }
+    unsafe { STARTUP_ENV = Some(ev.clone()); }
+    fb_init(&ev);
     let mut procs: Vec<Proc> = Vec::new();
     let mut init = match spawn_exec(&prog, &argv) {
         Some(p) => p,
@@ -3666,7 +3873,7 @@ fn handle_fault(p: &mut Proc, page: u64, is_write: bool) -> bool {
             }
             // release this Proc's reference to the shared old Frame
             release_page(&pg);
-            p.pages.insert(page, Page { slot: nslot, objid: 0, cow: false });
+            p.pages.insert(page, Page { slot: nslot, objid: 0, cow: false, fb: false });
             return true;
         }
         // Already mapped and writable (or a read fault): re-execute.
@@ -3675,11 +3882,24 @@ fn handle_fault(p: &mut Proc, page: u64, is_write: bool) -> bool {
     // Anonymous VMAs that fully cover a 2 MiB-aligned range get one huge Frame
     // (one fault for 512 pages). Otherwise fall through to the 4 KiB path.
     if try_map_huge(p, page, &vma) { return true; }
+    // /dev/fb0 VMA: map the zone framebuffer SharedPage at this VA (zero-copy).
+    if matches!(vma.backing, Backing::Fb) {
+        if let Some(f) = fb_dev() {
+            let idx = ((page - vma.start) / 0x1000) as usize;
+            if idx < f.pages.len() && p.tid != 0 {
+                if e::map_into(p.tid, f.pages[idx], page).is_some() {
+                    p.pages.insert(page, Page { slot: f.pages[idx], objid: 0, cow: false, fb: true });
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
     // Lazy first touch: materialise a forward window of the VMA from the
     // faulting page in one trap. File-backed (rootfs) segments are dense and
     // read through at startup, so they get a much larger window than anonymous
     // mappings (which may be large and sparse, e.g. a 2 MiB heap or a mmap).
-    let win_pages: u64 = match vma.backing { Backing::Rootfs { .. } => 512, Backing::Anon => 64 };
+    let win_pages: u64 = match vma.backing { Backing::Rootfs { .. } => 512, Backing::Anon | Backing::Fb => 64 };
     populate_window(p, page, win_pages, &vma)
 }
 
@@ -3719,7 +3939,7 @@ fn populate_window(p: &mut Proc, page: u64, win_pages: u64, vma: &Vma) -> bool {
                         }
                     } else { false }
                 }
-                Backing::Anon => false,
+                Backing::Anon | Backing::Fb => false,
             };
             let (slot, objid) = match if full_page { alloc_frame_uninit() } else { alloc_frame_zeroed() } {
                 Some(x) => x,
@@ -3761,7 +3981,7 @@ fn populate_window(p: &mut Proc, page: u64, win_pages: u64, vma: &Vma) -> bool {
                     }
                 }
             }
-            p.pages.insert(va, Page { slot: slots[k], objid: 0, cow: false });
+            p.pages.insert(va, Page { slot: slots[k], objid: 0, cow: false, fb: false });
         }
         // Release any frames that failed to map (or were never mapped).
         for k in ok..n { free_frame(slots[k], objs[k]); }
@@ -3824,7 +4044,12 @@ fn do_fork(parent: &mut Proc, parent_w: &[u64; 52]) -> Option<Proc> {
         threads: Vec::new(), is_thread: false,
     };
     for f in child.fds.values() { inc_pipe_end(f); }
-    // COW fork: share the parent's materialised Frames read-only with the child
+    // COW fork: share the parent's materialised Frames read-only with the child.
+    // /dev/fb0 pages are zone framebuffer SharedPages: they are NOT COW-shared
+    // (writes must stay visible to the zone). Drop them from the COW set and let
+    // the child fault them in via Backing::Fb / handle_fault.
+    for (&va, pg) in parent.pages.iter() { let _ = (va, pg); }
+    // (fb pages keep fb=true; see the mapping loop below)
     // and protect the parent's PTEs read-only. The first write in either process
     // faults and handle_fault copies the page. Kernel c035a4f fixed the #PF
     // shared-IST stack bug that corrupted the child's trap frame (#18), and
@@ -3838,6 +4063,7 @@ fn do_fork(parent: &mut Proc, parent_w: &[u64; 52]) -> Option<Proc> {
     let mut i = 0usize;
     while i < pages_sorted.len() {
         let (va0, pg0) = pages_sorted[i];
+        if pg0.fb { i += 1; continue; } // see below: re-map fb pages in the child
         let vma0 = vma_for(parent, va0);
         let x0 = if vma0.map(|v| v.rights & P_EXEC != 0).unwrap_or(false) { P_EXEC } else { 0 };
         let ro0 = P_READ | P_USER | x0;
@@ -3876,7 +4102,7 @@ fn do_fork(parent: &mut Proc, parent_w: &[u64; 52]) -> Option<Proc> {
                 o
             } else { 0 };
             frame_ref_inc(oid);
-            child.pages.insert(va, Page { slot: pg.slot, objid: oid, cow: np0 });
+            child.pages.insert(va, Page { slot: pg.slot, objid: oid, cow: np0, fb: false });
         }
         if np0 {
             let r = e::vspace_protect_range(parent.vspace, va0, n as u64, ro0);
@@ -3907,6 +4133,14 @@ fn do_fork(parent: &mut Proc, parent_w: &[u64; 52]) -> Option<Proc> {
     // create the child TCB in the new VSpace, seed its register context, bind
     // the fault endpoint and start it.
     let tid = e::create_task_in_vspace(child.vspace, parent_w[R_RIP], parent_w[R_RSP], 0)?;
+    // Map the zone framebuffer SharedPages into the child VSpace (zero-copy
+    // shared with the parent; /dev/fb0 is shared memory, not COW).
+    for (&va, pg) in parent.pages.iter() {
+        if !pg.fb { continue; }
+        if e::map_into(tid, pg.slot, va).is_some() {
+            child.pages.insert(va, Page { slot: pg.slot, objid: 0, cow: false, fb: true });
+        }
+    }
     child.tid = tid;
     if e::write_regs(tid, &w[..TF_WORDS]).is_none() { return None; }
     if !e::set_fault_endpoint(tid, Some(unsafe { HANDLER_EP })) { return None; }

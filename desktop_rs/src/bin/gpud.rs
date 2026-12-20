@@ -64,6 +64,7 @@ const OP_SCANOUT: u64 = 2;
 const OP_QUERY: u64 = 3;
 const OP_INFO: u64 = 4;
 const OP_UNREF: u64 = 5;
+const OP_CREATE_PAGES: u64 = 6; // res_id | w<<8 | h<<20 | zone_letter<<40 (pages named fb-zone-<c>[.N])
 
 const MAX_RES: usize = 32;
 
@@ -160,6 +161,42 @@ impl Gpu {
         let isr = rd(self.base, R_ISTATUS);
         wr(self.base, R_IACK, isr);
         Some(unsafe { core::ptr::read_volatile(self.resp_v as *const u32) })
+    }
+
+    /// Attach a list of SharedPage caps named `fb-zone-<letter>` (page 0),
+    /// `fb-zone-<letter>.1`, ... as the backing of `res_id` (zero-copy: the
+    /// pages the compositor and the guest's /dev/fb0 write are the GPU backing).
+    fn attach_named_pages(&mut self, res_id: u32, letter: u8, w: u32, h: u32) -> bool {
+        let need = (w as usize * h as usize * 4 + 4095) / 4096;
+        if need == 0 || need > 110 { return false; }
+        let cmd_len = (32 + 16 * need) as u32;
+        out(self.cmd_v, 0, CMD_RESOURCE_ATTACH_BACKING);
+        out(self.cmd_v, 4, 0);
+        out(self.cmd_v, 8, cmd_len);
+        out(self.cmd_v, 12, 0); out(self.cmd_v, 16, 0); out(self.cmd_v, 20, 0);
+        out(self.cmd_v, 24, res_id);
+        out(self.cmd_v, 28, need as u32);
+        let mut o = 32usize;
+        for p in 0..need {
+            let mut nm = [0u8; 24];
+            nm[..8].copy_from_slice(b"fb-zone-");
+            let mut nl = 9usize;
+            nm[8] = letter;
+            if p > 0 {
+                nm[nl] = b'.'; nl += 1;
+                let mut v = p as u32; let mut d = [0u8; 8]; let mut dn = 0usize;
+                while v > 0 { d[dn] = b'0' + (v % 10) as u8; dn += 1; v /= 10; }
+                for k in (0..dn).rev() { nm[nl] = d[k]; nl += 1; }
+            }
+            let Some(slot) = e::cap_slot_named(e::CAP_SHAREDPAGE, &nm[..nl]) else { return false };
+            let pa = e::shared_phys(slot);
+            if pa == 0 || pa == u64::MAX { return false; }
+            out64(self.cmd_v, o, pa);
+            out(self.cmd_v, o + 8, 4096);
+            out(self.cmd_v, o + 12, 0);
+            o += 16;
+        }
+        self.ctrl(cmd_len, 24) == Some(RESP_OK_NODATA)
     }
 
     fn create_2d(&mut self, res_id: u32, w: u32, h: u32) -> bool {
@@ -308,6 +345,22 @@ pub extern "C" fn main() -> ! {
             }
             OP_QUERY => { e::send(rep_ep, cur_res as u64); }
             OP_INFO => { e::send(rep_ep, (cur_w as u64) | ((cur_h as u64) << 16) | ((hw as u64) << 32) | ((hh as u64) << 48)); }
+            OP_CREATE_PAGES => {
+                let res_id = ((word >> 8) & 0xff) as u32;
+                let w = ((word >> 16) & 0xfff) as u32;
+                let h = ((word >> 28) & 0xfff) as u32;
+                let letter = ((word >> 40) & 0xff) as u8;
+                if res_id == 0 || res_id as usize > MAX_RES || w == 0 || h == 0 { e::send(rep_ep, 0); continue; }
+                let ok_c = gpu.create_2d(res_id, w, h);
+                let ok_a = if ok_c { gpu.attach_named_pages(res_id, letter, w, h) } else { false };
+                e::console_write(b"[gpud] res="); putn(res_id as u64);
+                e::console_write(b" "); putn(w as u64); e::console_write(b"x"); putn(h as u64);
+                e::console_write(b" pages create="); putn(if ok_c {1} else {0});
+                e::console_write(b" attach="); putn(if ok_a {1} else {0});
+                e::console_write(b"\n");
+                if ok_c && ok_a { res[res_id as usize - 1] = Res { id: res_id, w, h, live: true }; e::send(rep_ep, 1); }
+                else { if ok_c { let _ = gpu.unref(res_id); } e::send(rep_ep, 0); }
+            }
             OP_UNREF => {
                 if res_id == 0 || res_id as usize > MAX_RES { e::send(rep_ep, 0); continue; }
                 let ok = if res[res_id as usize - 1].live { gpu.unref(res_id) } else { false };

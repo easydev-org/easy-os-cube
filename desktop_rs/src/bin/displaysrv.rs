@@ -31,6 +31,7 @@ const OP_CREATE: u64 = 1;
 const OP_SCANOUT: u64 = 2;
 const OP_QUERY: u64 = 3;
 const OP_INFO: u64 = 4;
+const OP_CREATE_PAGES: u64 = 6;
 const BACKEND_VIRTIO_GPU: u64 = 1;
 const BACKEND_NULL: u64 = 0;
 
@@ -110,13 +111,24 @@ pub extern "C" fn main() -> ! {
         let mut nl = 0usize;
         for &c in pre { name[nl] = c; nl += 1; }
         name[nl] = letters[z]; nl += 1;
-        let slot = match e::cap_slot_named(e::CAP_REGION, &name[..nl]) {
-            Some(s) => s,
-            None => { e::console_write(b"[displaysrv] missing "); e::console_write(&name[..nl]); e::console_write(b"\n"); e::exit(1); }
-        };
-        slots[z] = slot;
         let id = (z + 1) as u32;
-        let ok = backend.create(id, w, h, slot);
+        let ok = if let Some(slot) = e::cap_slot_named(e::CAP_REGION, &name[..nl]) {
+            // Region-backed zone fb: forward the region capability to gpud.
+            slots[z] = slot;
+            backend.create(id, w, h, slot)
+        } else if e::cap_slot_named(e::CAP_SHAREDPAGE, &name[..nl]).is_some() {
+            // Page-list-backed zone fb (zero-copy SharedPages): gpud resolves
+            // the `fb-zone-<letter>[.N]` page caps itself.
+            if backend.kind == BACKEND_NULL { true }
+            else {
+                let word = OP_CREATE_PAGES | ((id as u64) << 8) | ((w as u64) << 16) | ((h as u64) << 28) | ((letters[z] as u64) << 40);
+                e::send(backend.req, word);
+                e::recv(backend.rep) != 0
+            }
+        } else {
+            e::console_write(b"[displaysrv] missing "); e::console_write(&name[..nl]); e::console_write(b"\n");
+            e::exit(1);
+        };
         e::console_write(b"[displaysrv] zone="); e::console_put(letters[z]);
         e::console_write(b" res="); putn(id as u64);
         e::console_write(b" create="); putn(if ok {1} else {0});

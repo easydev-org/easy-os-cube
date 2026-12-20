@@ -457,7 +457,7 @@ fn fs_open(path: &[u8], flags: i32) -> Result<usize, i64> {
     let trunc = flags & 0x200 != 0;
     let excl = flags & 0x80 != 0;
     let v = vfs();
-    if path == b"/dev/null" || path == b"/dev/zero" || path == b"/dev/urandom" {
+    if path == b"/dev/null" || path == b"/dev/zero" || path == b"/dev/urandom" || path == b"/dev/fb0" {
         // Virtual device nodes: synthesize a node entry.
         return Ok(v.create_upper(path, KIND_FILE, Vec::new(), 0o100666));
     }
