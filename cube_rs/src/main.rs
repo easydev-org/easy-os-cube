@@ -270,13 +270,59 @@ struct Replica {
     ls_tid: usize,   // linuxserver task tid (the container process)
     restarts: u32,
     exited: bool,
+    zone: u8,        // placement zone index
+}
+struct Zone {
+    name: Vec<u8>,
+    caps: u64,          // capability bitmask available in this zone
+    mem_limit: u32,     // quota in 4 KiB pages (0 = unlimited)
 }
 struct Workload {
     desired: u32,
     argv: Vec<Vec<u8>>,
+    env: Vec<Vec<u8>>,   // extra env for replicas (CUBE_* keys)
     replicas: Vec<Replica>,
     generation: u32,
-    quota_mem_pages: u32, // 0 = unlimited (informational)
+    req_caps: u64,       // required capability mask (from CUBE_REQ_CAPS=hex)
+    quota_mem: u32,      // per-replica quota pages (from CUBE_QUOTA_MEM=)
+    quota_max: u32,      // max replicas allowed by "cluster" quota (CUBE_MAX_REPLICAS=)
+    max_restarts: u32,   // health: stop restarting after N restarts (CUBE_MAX_RESTARTS=)
+    quota_rejected: u32, // replicas rejected due to quota/caps
+    unhealthy: u32,      // replicas that exceeded max_restarts
+    name: Vec<u8>,       // service-discovery name (CUBE_NAME=)
+}
+static mut ZONES: Option<Vec<Zone>> = None;
+fn zones() -> &'static mut Vec<Zone> {
+    unsafe {
+        if ZONES.is_none() {
+            ZONES = Some(alloc::vec![
+                Zone { name: b"zone-a".to_vec(), caps: 0b11, mem_limit: 64 },
+                Zone { name: b"zone-b".to_vec(), caps: 0b11, mem_limit: 64 },
+                Zone { name: b"zone-c".to_vec(), caps: 0b01, mem_limit: 8 },
+            ]);
+        }
+        ZONES.as_mut().unwrap()
+    }
+}
+/// Pick a placement zone for a replica: must satisfy req_caps and have free
+/// quota (sum of replicas placed there * quota_mem < mem_limit, or unlimited).
+/// Round-robin among eligible zones.
+fn place_zone(w: &Workload, replica_index: usize) -> Option<u8> {
+    let zs = zones();
+    let n = zs.len();
+    if n == 0 { return None; }
+    for k in 0..n {
+        let zi = (replica_index + k) % n;
+        let z = &zs[zi];
+        if w.req_caps != 0 && (z.caps & w.req_caps) != w.req_caps { continue; }
+        if z.mem_limit != 0 {
+            let used: u32 = w.replicas.iter().filter(|r| !r.exited && r.zone as usize == zi).count() as u32
+                * core::cmp::max(w.quota_mem, 1);
+            if used + core::cmp::max(w.quota_mem, 1) > z.mem_limit { continue; }
+        }
+        return Some(zi as u8);
+    }
+    None
 }
 
 static mut WORKLOADS: Option<Vec<Workload>> = None;
@@ -286,7 +332,7 @@ fn workloads() -> &'static mut Vec<Workload> {
 
 /// Spawn one replica (imagefs_rs + linuxserver) for workload template argv.
 /// Returns the (fs_tid, ls_tid) pair, or None on failure.
-fn spawn_replica(argv: &[Vec<u8>]) -> Option<(usize, usize)> {
+fn spawn_replica(argv: &[Vec<u8>], env: &[Vec<u8>]) -> Option<(usize, usize)> {
     let fs_open = e::create_endpoint(e::CAP_SEND | e::CAP_RECV | e::CAP_GRANT)?;
     let rgn = unsafe { IMG_REGION };
     if rgn == usize::MAX { return None; }
@@ -298,14 +344,15 @@ fn spawn_replica(argv: &[Vec<u8>]) -> Option<(usize, usize)> {
     let lpid = e::spawn_suspended(LINUXSERVER_ELF)?;
     let _ = e::cap_copy_named(fs_open, lpid as usize, e::CAP_SEND, b"fs-open-send");
     let args: Vec<&[u8]> = argv.iter().map(|v| v.as_slice()).collect();
-    if let Some(sp) = e::build_startup_page(&args, &[], &[]) { let _ = e::map_into(lpid as usize, sp, e::STARTUP_VA); }
+    let envs: Vec<&[u8]> = env.iter().map(|v| v.as_slice()).collect();
+    if let Some(sp) = e::build_startup_page(&args, &envs, &[]) { let _ = e::map_into(lpid as usize, sp, e::STARTUP_VA); }
     if !e::start_task(lpid) { let _ = e::task_kill(fpid); return None; }
     Some((fpid, lpid))
 }
 
 /// Parse an orchestrator template buffer:
 ///   [u32 replicas][u32 argc][u32 len_i][bytes_i]...
-fn parse_template(buf: &[u8]) -> Option<(u32, Vec<Vec<u8>>)> {
+fn parse_template(buf: &[u8]) -> Option<(u32, Vec<Vec<u8>>, Vec<Vec<u8>>)> {
     if buf.len() < 8 { return None; }
     let reps = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
     if reps > 64 { return None; }
@@ -321,7 +368,56 @@ fn parse_template(buf: &[u8]) -> Option<(u32, Vec<Vec<u8>>)> {
         out.push(buf[p..p+l].to_vec());
         p += l;
     }
-    Some((reps, out))
+    // Optional env section: [u32 nenv][u32 len][bytes]...
+    let mut env = Vec::new();
+    if p + 4 <= buf.len() {
+        let nenv = u32::from_le_bytes([buf[p], buf[p+1], buf[p+2], buf[p+3]]) as usize;
+        if nenv > 64 { return None; }
+        p += 4;
+        for _ in 0..nenv {
+            if p + 4 > buf.len() { return None; }
+            let l = u32::from_le_bytes([buf[p], buf[p+1], buf[p+2], buf[p+3]]) as usize;
+            p += 4;
+            if p + l > buf.len() { return None; }
+            env.push(buf[p..p+l].to_vec());
+            p += l;
+        }
+    }
+    Some((reps, out, env))
+}
+fn env_u32(env: &[Vec<u8>], key: &[u8]) -> u32 {
+    for e in env {
+        if e.starts_with(key) && e.len() > key.len() && e[key.len()] == b'=' {
+            let v = &e[key.len()+1..];
+            let mut n = 0u32;
+            for &c in v { if c.is_ascii_digit() { n = n.saturating_mul(10).saturating_add((c - b'0') as u32); } }
+            return n;
+        }
+    }
+    0
+}
+fn env_u64(env: &[Vec<u8>], key: &[u8]) -> u64 {
+    for e in env {
+        if e.starts_with(key) && e.len() > key.len() && e[key.len()] == b'=' {
+            let v = &e[key.len()+1..];
+            let mut n = 0u64;
+            for &c in v {
+                let d = if c >= b'0' && c <= b'9' { (c - b'0') as u64 }
+                    else if c >= b'a' && c <= b'f' { (c - b'a' + 10) as u64 }
+                    else if c >= b'A' && c <= b'F' { (c - b'A' + 10) as u64 }
+                    else { break };
+                n = n.wrapping_mul(16).wrapping_add(d);
+            }
+            return n;
+        }
+    }
+    0
+}
+fn env_bytes(env: &[Vec<u8>], key: &[u8]) -> Vec<u8> {
+    for e in env {
+        if e.starts_with(key) && e.len() > key.len() && e[key.len()] == b'=' { return e[key.len()+1..].to_vec(); }
+    }
+    Vec::new()
 }
 
 /// Count running replicas of workload `w`. A replica is running if its
@@ -338,18 +434,38 @@ fn reconcile(w: &mut Workload, allow_restart: bool) -> u32 {
             }
         }
     }
+    // O3 health: a replica that keeps exiting is restarted up to max_restarts
+    // (when set); beyond that it is marked unhealthy and not restarted again.
+    if w.max_restarts != 0 {
+        w.unhealthy = w.replicas.iter()
+            .filter(|r| r.exited && r.restarts >= w.max_restarts).count() as u32;
+    }
     let mut live = 0u32;
     for r in w.replicas.iter() { if !r.exited { live += 1; } }
     // 2) (O1 self-heal) if enabled, replace dead replicas up to desired.
     if allow_restart {
-        while live < w.desired {
-            match spawn_replica(&w.argv) {
+        let mut guard = 0u32;
+        while live < w.desired && guard < 64 {
+            guard += 1;
+            // O3 quota: cluster-wide replica cap.
+            if w.quota_max != 0 && live >= w.quota_max {
+                if w.quota_rejected == 0 { w.quota_rejected = 1; }
+                break;
+            }
+            // O3 placement: pick a zone satisfying required caps and memory quota.
+            let zi = match place_zone(w, live as usize) {
+                Some(z) => z,
+                None => { if w.quota_rejected == 0 { w.quota_rejected = 1; } break; }
+            };
+            // health: skip slots that already exhausted their restart budget.
+            let slot = w.replicas.iter().position(|r| r.exited && !(w.max_restarts != 0 && r.restarts >= w.max_restarts));
+            match spawn_replica(&w.argv, &w.env) {
                 Some((f, l)) => {
-                    // find a dead slot to replace, else append
-                    if let Some(r) = w.replicas.iter_mut().find(|r| r.exited) {
-                        r.fs_tid = f; r.ls_tid = l; r.exited = false; r.restarts += 1;
+                    if let Some(si) = slot {
+                        let r = &mut w.replicas[si];
+                        r.fs_tid = f; r.ls_tid = l; r.exited = false; r.restarts += 1; r.zone = zi;
                     } else {
-                        w.replicas.push(Replica { fs_tid: f, ls_tid: l, restarts: 0, exited: false });
+                        w.replicas.push(Replica { fs_tid: f, ls_tid: l, restarts: 0, exited: false, zone: zi });
                     }
                     live += 1;
                 }
@@ -361,14 +477,23 @@ fn reconcile(w: &mut Workload, allow_restart: bool) -> u32 {
 }
 
 fn orch_apply(buf: &[u8]) -> Option<u64> {
-    let (desired, argv) = parse_template(buf)?;
+    let (desired, argv, env) = parse_template(buf)?;
+    let req_caps = env_u64(&env, b"CUBE_REQ_CAPS");
+    let quota_mem = env_u32(&env, b"CUBE_QUOTA_MEM");
+    let quota_max = env_u32(&env, b"CUBE_MAX_REPLICAS");
+    let max_restarts = env_u32(&env, b"CUBE_MAX_RESTARTS");
+    let name = env_bytes(&env, b"CUBE_NAME");
     // Determine the effective argv: if the caller passed only a stub like
     // "linuxserver" or "zone", keep it (image default command); the runtime
     // dispatch in run_container handles the image's /etc/cube/cmd.
     let ws = workloads();
     if let Some(w) = ws.first_mut() {
-        let rotation = w.argv != argv;
+        let rotation = w.argv != argv || w.env != env;
         w.desired = desired;
+        w.req_caps = req_caps; w.quota_mem = quota_mem; w.quota_max = quota_max;
+        w.max_restarts = max_restarts; w.name = name.clone();
+        w.quota_rejected = 0; w.unhealthy = 0;
+        w.env = env;
         if rotation {
             // O2 rollout: a new template version -> replace every replica with the
             // new spec (stop old ones, let reconcile start the new generation).
@@ -381,6 +506,7 @@ fn orch_apply(buf: &[u8]) -> Option<u64> {
             }
             w.argv = argv;
             w.generation += 1;
+            w.quota_rejected = 0; w.unhealthy = 0;
         }
         // scale-down: kill extras.
         let mut live = 0u32;
@@ -397,7 +523,7 @@ fn orch_apply(buf: &[u8]) -> Option<u64> {
         let restarts: u32 = w.replicas.iter().map(|r| r.restarts).sum();
         return Some(orch_pack(w.desired, n, restarts) | ((w.generation as u64) << 48));
     }
-    let mut w = Workload { desired, argv, replicas: Vec::new(), generation: 0, quota_mem_pages: 0 };
+    let mut w = Workload { desired, argv, env, replicas: Vec::new(), generation: 0, req_caps, quota_mem, quota_max, max_restarts, quota_rejected: 0, unhealthy: 0, name };
     let n = reconcile(&mut w, true);
     let restarts: u32 = w.replicas.iter().map(|r| r.restarts).sum();
     ws.push(w);
@@ -415,6 +541,46 @@ fn orch_status() -> u64 {
         let n = reconcile(w, false);
         let restarts: u32 = w.replicas.iter().map(|r| r.restarts).sum();
         return orch_pack(w.desired, n, restarts) | ((w.generation as u64) << 48);
+    }
+    0
+}
+
+fn orch_status_detail() -> u64 {
+    let ws = workloads();
+    if let Some(w) = ws.first_mut() {
+        let n = reconcile(w, false);
+        let restarts: u32 = w.replicas.iter().map(|r| r.restarts).sum();
+        let za = w.replicas.iter().filter(|r| !r.exited && r.zone == 0).count() as u64;
+        let zb = w.replicas.iter().filter(|r| !r.exited && r.zone == 1).count() as u64;
+        let _ = (za, zb);
+        return (n as u64 & 0xffff)
+            | ((w.desired as u64 & 0xffff) << 16)
+            | ((restarts as u64 & 0xffff) << 32)
+            | ((w.generation as u64 & 0xffff) << 48);
+    }
+    0
+}
+fn orch_status_detail2() -> u64 {
+    let ws = workloads();
+    if let Some(w) = ws.first_mut() {
+        let n = reconcile(w, false);
+        let za = w.replicas.iter().filter(|r| !r.exited && r.zone == 0).count() as u64;
+        let zb = w.replicas.iter().filter(|r| !r.exited && r.zone == 1).count() as u64;
+        let _ = n;
+        return (w.quota_rejected as u64 & 0xffff)
+            | ((w.unhealthy as u64 & 0xffff) << 16)
+            | ((za & 0xffff) << 32)
+            | ((zb & 0xffff) << 48);
+    }
+    0
+}
+fn orch_discover(name: &[u8]) -> u64 {
+    let ws = workloads();
+    for w in ws.iter() {
+        if w.name == name {
+            let n = w.replicas.iter().filter(|r| !r.exited && e::task_state(r.ls_tid) != e::TASK_DEAD && e::task_state(r.ls_tid) != e::TASK_UNUSED).count();
+            return n as u64;
+        }
     }
     0
 }
@@ -523,6 +689,16 @@ impl CubeServer {
             },
             0x131 => Ok(orch_status()),
             0x132 => Ok(orch_stop()),
+            // O3 detail status: [u16 running][u16 desired][u16 restarts][u16 gen]
+            //   [u16 quota_rejected][u16 unhealthy][u16 zone_a][u16 zone_b]
+            0x133 => Ok(orch_status_detail()),
+            0x135 => Ok(orch_status_detail2()),
+            // service discovery: reply running replica count for workload `name`
+            0x134 => {
+                let mut name = req.data.as_ref().map(|b| b.as_slice().to_vec()).unwrap_or_default();
+                while name.last() == Some(&0) { name.pop(); }
+                Ok(orch_discover(&name))
+            }
             _ => Err(38),
         };
         r

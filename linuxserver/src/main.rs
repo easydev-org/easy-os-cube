@@ -3114,7 +3114,9 @@ fn main() -> ! {
                 if n > 0 {
                     let v = tmp[..n].to_vec();
                     // Internal zone plumbing is not part of the guest environment.
-                    if v.starts_with(b"ZONE_FS_ROOT=") || v.starts_with(b"CUBE_") { continue; }
+                    if v.starts_with(b"ZONE_FS_ROOT=") { continue; }
+                    // CUBE_REQ_CAPS / CUBE_QUOTA_MEM / CUBE_NAME are orchestrator
+                    // metadata; keep them visible to the container's processes.
                     if v.starts_with(b"ZONE_LOCAL_PORT=") || v.starts_with(b"ZONE_NET_PORT=") { continue; }
                     if v.starts_with(b"ZONE_NAME=") {
                         let mut e = b"EASYOS_ZONE=".to_vec(); e.extend_from_slice(&v[10..]); ev.push(e); continue;

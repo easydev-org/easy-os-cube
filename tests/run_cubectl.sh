@@ -189,8 +189,9 @@ fn main() -> ! {
     let rc2 = run_ctl(ctl_id, ctl_ep, &[b"cubectl", b"apply", b"1", b"/bin/sh", b"-c", b"echo CTL_RUN_MARK"]);
     e::sleep(200);
     let rc3 = run_ctl(ctl_id, ctl_ep, &[b"cubectl", b"status"]);
-    let rc4 = run_ctl(ctl_id, ctl_ep, &[b"cubectl", b"stop"]);
-    e::console_write(b"[cubectl-test] rc="); putn(rc1); e::console_write(b","); putn(rc2); e::console_write(b","); putn(rc3); e::console_write(b","); putn(rc4); e::console_write(b"\n");
+    let rc4 = run_ctl(ctl_id, ctl_ep, &[b"cubectl", b"status-detail"]);
+    let rc5 = run_ctl(ctl_id, ctl_ep, &[b"cubectl", b"stop"]);
+    e::console_write(b"[cubectl-test] rc="); putn(rc1); e::console_write(b","); putn(rc2); e::console_write(b","); putn(rc3); e::console_write(b","); putn(rc4); e::console_write(b","); putn(rc5); e::console_write(b"\n");
     e::console_write(b"CUBECTL_OK\n");
     e::exit(0)
 }

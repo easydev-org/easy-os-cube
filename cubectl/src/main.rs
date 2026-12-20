@@ -6,6 +6,8 @@
 //!   cubectl apply <replicas> <argv...> -> SOP_ORCH_APPLY (0x130)
 //!   cubectl status                 -> SOP_ORCH_STATUS (0x131)
 //!   cubectl stop                   -> SOP_ORCH_STOP (0x132)
+//!   cubectl status-detail          -> O3 detail (0x133 + 0x135)
+//!   cubectl discover <name>        -> service discovery, running replicas (0x134)
 //! The caller (init/zonemgr) grants `cube-ctl` and, for pull/run/build, the
 //! `cube-image`/`cube-out` regions and `cube-upper`.
 #![no_std]
@@ -39,6 +41,9 @@ const SOP_VER: u32 = 0x102;
 const SOP_ORCH_APPLY: u32 = 0x130;
 const SOP_ORCH_STATUS: u32 = 0x131;
 const SOP_ORCH_STOP: u32 = 0x132;
+const SOP_ORCH_DETAIL: u32 = 0x133;
+const SOP_ORCH_DISCOVER: u32 = 0x134;
+const SOP_ORCH_DETAIL2: u32 = 0x135;
 
 fn putn(mut v: u64) { let mut b = [0u8; 20]; let mut n = 0usize; if v == 0 { b[0] = b'0'; n = 1; } while v > 0 { b[n] = b'0' + (v % 10) as u8; n += 1; v /= 10; } for i in 0..n { e::console_put(b[n - 1 - i]); } }
 
@@ -64,6 +69,28 @@ fn main() -> ! {
         sess.rpc(SOP_ORCH_STATUS, 0)
     } else if cmd == b"stop" {
         sess.rpc(SOP_ORCH_STOP, 0)
+    } else if cmd == b"status-detail" {
+        let d = sess.rpc(SOP_ORCH_DETAIL, 0);
+        let d2 = sess.rpc(SOP_ORCH_DETAIL2, 0);
+        e::console_write(b"cubectl: running="); putn(d & 0xffff);
+        e::console_write(b" desired="); putn((d >> 16) & 0xffff);
+        e::console_write(b" restarts="); putn((d >> 32) & 0xffff);
+        e::console_write(b" gen="); putn((d >> 48) & 0xffff);
+        e::console_write(b" quota_rejected="); putn(d2 & 0xffff);
+        e::console_write(b" unhealthy="); putn((d2 >> 16) & 0xffff);
+        e::console_write(b" zone_a="); putn((d2 >> 32) & 0xffff);
+        e::console_write(b" zone_b="); putn((d2 >> 48) & 0xffff);
+        e::console_write(b"\n");
+        d & 0xffff
+    } else if cmd == b"discover" {
+        let name = argv.get(2).map(|v| v.as_slice()).unwrap_or(b"");
+        match e::SharedBuffer::create(name.len().max(1) + 1) {
+            Some(mut buf) => {
+                buf.as_mut_slice()[..name.len()].copy_from_slice(name);
+                sess.call_buffer(SOP_ORCH_DISCOVER, &[], &buf)
+            }
+            None => { e::console_write(b"cubectl: out of memory\n"); e::exit(1) }
+        }
     } else if cmd == b"run" {
         let mut b = Vec::new();
         let args = &argv[2..];
@@ -90,6 +117,7 @@ fn main() -> ! {
     };
     e::console_write(b"cubectl: reply=");
     putn(r & 0xffff);
+    if cmd == b"discover" { e::console_write(b" replicas="); putn(r); }
     if cmd == b"status" || cmd == b"apply" {
         e::console_write(b" running="); putn(r & 0xffff);
         e::console_write(b" desired="); putn((r >> 16) & 0xffff);
