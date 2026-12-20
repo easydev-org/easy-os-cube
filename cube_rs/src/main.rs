@@ -729,7 +729,7 @@ impl CubeServer {
                         }
                         let code = match backend {
                             2 => {
-                                let z = crate::builder::parse_zone_info(img).unwrap_or(crate::builder::ZoneInfo { os: Vec::new(), runtime: Vec::new(), init: Vec::new(), kernel: Vec::new(), initrd: Vec::new(), cmdline: Vec::new(), disk: Vec::new(), services: Vec::new() });
+                                let z = crate::builder::parse_zone_info(img).unwrap_or(crate::builder::ZoneInfo { os: Vec::new(), runtime: Vec::new(), init: Vec::new(), kernel: Vec::new(), initrd: Vec::new(), cmdline: Vec::new(), disk: Vec::new(), display: Vec::new(), services: Vec::new() });
                                 run_vm(&z)
                             }
                             1 => {

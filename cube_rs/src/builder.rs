@@ -180,6 +180,7 @@ struct BuildCfg {
     runtime: Vec<u8>,
     arch: Vec<u8>,
     quota: Vec<u8>,
+    display: Vec<u8>,
     init: Vec<u8>,
     kernel: Vec<u8>,
     kernel_args: Vec<u8>,
@@ -194,7 +195,7 @@ impl BuildCfg {
         BuildCfg { entrypoint: Vec::new(), cmd: Vec::new(), env: Vec::new(), workdir: b"/".to_vec(),
                    user: Vec::new(), expose: Vec::new(), labels: Vec::new(),
                    shell: alloc::vec![b"/bin/sh".to_vec(), b"-c".to_vec()], args: Vec::new(),
-                   os: Vec::new(), runtime: Vec::new(), arch: b"amd64".to_vec(), quota: Vec::new(),
+                   os: Vec::new(), runtime: Vec::new(), arch: b"amd64".to_vec(), quota: Vec::new(), display: Vec::new(),
                    init: Vec::new(), kernel: Vec::new(), kernel_args: Vec::new(), initrd: Vec::new(),
                    disk: Vec::new(), devices: Vec::new(), services: Vec::new() }
     }
@@ -271,6 +272,7 @@ impl BuildCfg {
         z.extend_from_slice(b",\"arch\":"); z.extend_from_slice(&jstr(&self.arch));
         if !self.init.is_empty() { z.extend_from_slice(b",\"init\":"); z.extend_from_slice(&jstr(&self.init)); }
         if !self.quota.is_empty() { z.extend_from_slice(b",\"quota\":"); z.extend_from_slice(&jstr(&self.quota)); }
+        if !self.display.is_empty() { z.extend_from_slice(b",\"display\":"); z.extend_from_slice(&jstr(&self.display)); }
         if !self.kernel.is_empty() { z.extend_from_slice(b",\"kernel\":"); z.extend_from_slice(&jstr(&self.kernel)); }
         if !self.kernel_args.is_empty() { z.extend_from_slice(b",\"kernel_args\":"); z.extend_from_slice(&jstr(&self.kernel_args)); }
         if !self.initrd.is_empty() { z.extend_from_slice(b",\"initrd\":"); z.extend_from_slice(&jstr(&self.initrd)); }
@@ -497,6 +499,7 @@ pub fn build(base_img: &[u8], dockerfile: &[u8], upper_slot: usize) -> Option<Ve
             b"RUNTIME" => { cfg.runtime = cfg.expand_args(&arg).to_ascii_lowercase(); }
             b"ARCH" => { cfg.arch = cfg.expand_args(&arg); }
             b"QUOTA" => { cfg.quota = cfg.expand_args(&arg); }
+            b"DISPLAY" => { cfg.display = cfg.expand_args(&arg); }
             b"INIT" => { cfg.init = cfg.expand_args(&arg); }
             b"KERNEL" => { cfg.kernel = cfg.expand_args(&arg); }
             b"KERNEL_ARGS" => { cfg.kernel_args = cfg.expand_args(&arg); }
@@ -650,6 +653,8 @@ pub struct ZoneInfo {
     pub initrd: Vec<u8>,
     pub cmdline: Vec<u8>,
     pub disk: Vec<u8>,
+    /// per-zone desktop id (Zonefile `DISPLAY <id>`); empty = no desktop
+    pub display: Vec<u8>,
     /// services: (name, exec argv, persist)
     pub services: alloc::vec::Vec<(Vec<u8>, alloc::vec::Vec<Vec<u8>>, bool)>,
 }
@@ -657,7 +662,7 @@ pub fn parse_zone_info(img: &[u8]) -> Option<ZoneInfo> {
     let tree = registry::parse_cubeimg(img)?;
     let &i = tree.idx.get(b"/etc/easy/zone.json".as_slice())?;
     let txt = tree.nodes[i].data.clone();
-    let mut z = ZoneInfo { os: b"linux".to_vec(), runtime: Vec::new(), init: Vec::new(), kernel: Vec::new(), initrd: Vec::new(), cmdline: Vec::new(), disk: Vec::new(), services: Vec::new() };
+    let mut z = ZoneInfo { os: b"linux".to_vec(), runtime: Vec::new(), init: Vec::new(), kernel: Vec::new(), initrd: Vec::new(), cmdline: Vec::new(), disk: Vec::new(), display: Vec::new(), services: Vec::new() };
     // Minimal scanner: find "os":"...", "runtime":"...", "init":"...", and each
     // {"name":"...","exec":["...",...],"persist":bool}.
     fn str_after(b: &[u8], key: &[u8]) -> Option<Vec<u8>> {
@@ -681,6 +686,7 @@ pub fn parse_zone_info(img: &[u8]) -> Option<ZoneInfo> {
     if let Some(v) = str_after(&txt, b"\"initrd\"") { z.initrd = v; }
     if let Some(v) = str_after(&txt, b"\"kernel_args\"") { z.cmdline = v; }
     if let Some(v) = str_after(&txt, b"\"disk\"") { z.disk = v; }
+    if let Some(v) = str_after(&txt, b"\"display\"") { z.display = v; }
     // services array: scan each object starting at {"name":"..."} and decode
     // its name, exec argv and persist flag (balanced-brace object span).
     let mut i = 0usize;
