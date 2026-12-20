@@ -24,6 +24,9 @@ build_rs() { # <src> <out> <name> [env LSRV_*...]
   local src="$1" out="$2" name="$3"; shift 3
   local d="$OUT/b_$name"; mkdir -p "$d/src" "$d/.cargo" "$d/vdso" "$d/fastlib"
   cp "$S/$src" "$d/src/main.rs"
+  if [ "$name" = "cube" ]; then
+    cp "$S/cube_rs/src/"*.rs "$d/src/"
+  fi
   if [ "$name" = "linuxserver" ]; then
     cp "$S/linuxserver/src/vfs.rs" "$d/src/"
     cp "$S/linuxserver/build.rs" "$d/"
@@ -40,6 +43,7 @@ name = "$name"
 path = "src/main.rs"
 [dependencies]
 easyrt = { path = "$EASYRT" }
+$( [ "$name" = "cube" ] && echo 'miniz_oxide = { git = "https://github.com/Frommi/miniz_oxide.git", tag = "0.8.9", default-features = false, features = ["with-alloc"] }' )
 [profile.release]
 opt-level = 2
 CEOF

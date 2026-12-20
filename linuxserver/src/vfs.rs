@@ -461,6 +461,11 @@ fn fs_open(path: &[u8], flags: i32) -> Result<usize, i64> {
         // Virtual device nodes: synthesize a node entry.
         return Ok(v.create_upper(path, KIND_FILE, Vec::new(), 0o100666));
     }
+    if path.starts_with(b"/proc/") {
+        // /proc/<x>/fd, /proc/<x>/task etc. are directories; files are synthesized.
+        if let Some(i) = procfs_open(path) { return Ok(i); }
+        return Ok(v.create_upper(path, KIND_DIR, Vec::new(), 0o040555));
+    }
     let follow = flags & 0x20000 == 0; // O_NOFOLLOW
     let res = v.resolve(path, follow);
     match res {
@@ -490,6 +495,46 @@ fn fs_open(path: &[u8], flags: i32) -> Result<usize, i64> {
         }
         Err(e) => Err(e),
     }
+}
+
+// ---- /proc synthesis (Phase 4) ----
+// Minimal procfs: /proc/self/{status,stat,cmdline,cwd,exe}, /proc/{pid}/... and
+// /proc/self/maps, /proc/self/fd, /proc/mounts, /proc/cpuinfo, /proc/meminfo.
+// Content is generated on open (static snapshot in the upper layer).
+fn proc_read_file(path: &[u8]) -> Option<Vec<u8>> {
+    // Resolve /proc/self or /proc/<pid> to "self".
+    let rest = path.strip_prefix(b"/proc/")?;
+    let (who, tail) = match rest.iter().position(|&c| c == b'/') {
+        Some(i) => (&rest[..i], &rest[i+1..]),
+        None => (rest, b"".as_slice()),
+    };
+    let is_pid = who == b"self" || who.iter().all(|c| c.is_ascii_digit());
+    if !is_pid {
+        return match rest {
+            b"mounts" => Some(b"proc on /proc type proc (rw,nosuid,nodev,noexec,relatime)\n".to_vec()),
+            b"cpuinfo" => Some(b"processor\t: 0\nmodel name\t: easyos virtual cpu\nflags\t\t: fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush mmx fxsr sse sse2 ss syscall nx lm\n\n".to_vec()),
+            b"meminfo" => Some(b"MemTotal:        524288 kB\nMemFree:         262144 kB\nMemAvailable:    262144 kB\n".to_vec()),
+            b"version" => Some(b"Linux version 6.1.0 (easyos) #1 SMP\n".to_vec()),
+            _ => None,
+        };
+    }
+    match tail {
+        b"status" => Some(b"Name:\tproc\nState:\tR (running)\nPid:\t1\nPPid:\t0\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nThreads:\t1\nVmSize:\t  4096 kB\nVmRSS:\t  1024 kB\n".to_vec()),
+        b"stat" => Some(b"1 (proc) R 0 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 1 0 0 0\n".to_vec()),
+        b"cmdline" => Some(Vec::new()),
+        b"cwd" | b"exe" | b"root" => Some(b"/\0".to_vec()),
+        b"maps" => Some(Vec::new()),
+        b"comm" => Some(b"proc\n".to_vec()),
+        _ => None,
+    }
+}
+
+/// Create a transient VFS node holding a procfs file's contents.
+fn procfs_open(path: &[u8]) -> Option<usize> {
+    let data = proc_read_file(path)?;
+    let v = vfs();
+    let i = v.create_upper(path, KIND_FILE, data, 0o100444);
+    Some(i)
 }
 
 fn fs_is_dir(path: &[u8]) -> bool {

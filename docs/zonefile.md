@@ -1,0 +1,205 @@
+# Zonefile — a Containerfile superset for easyos zones
+
+A **zonefile** describes an easyos **zone** (the unit of isolation: capability
+boundary + address space + supervised task tree), not just an application
+rootfs. It is a backwards-compatible superset of the Dockerfile/Containerfile
+syntax. A plain Containerfile is a valid zonefile whose only service is the
+container entrypoint.
+
+The build output is still a single **OCI artifact**:
+
+```
+OCI manifest
+  config          (os/arch, Env/Entrypoint/Cmd/WorkingDir, annotations)
+  layers[]        rootfs deltas (identical to Containerfile build layers)
+  + zone layer    /etc/easy/zone.json  (zone descriptor, machine readable)
+  + (vm) boot     OCI artifact layers: kernel, initrd, disk (or one disk image)
+```
+
+So registry v2 pull, digest verification, layer caching, image distribution and
+the orchestrator (replicas / rollout / placement / quota) are unchanged: only
+the runtime backend reads the zone descriptor and decides *what executes the
+rootfs*.
+
+## 1. Why Containerfile is not enough
+
+| need | Containerfile | zonefile |
+|---|---|---|
+| rootfs deltas | `FROM/RUN/COPY/ENV/...` | same (identical semantics) |
+| entrypoint process | `CMD`/`ENTRYPOINT` | same; optional `INIT` for PID 1 |
+| multiple services (+ ordering/caps) | not expressible | `SERVICE` / `PROVIDES` / `WANTS` / `IFACE` |
+| run backend / OS kernel | not expressible | `OS`, `RUNTIME`, `KERNEL`, `INITRD`, `CMDLINE`, `DISK`, `DEVICE` |
+| lifecycle (restart/health) | `HEALTHCHECK` only | `RESTART`, `HEALTHCHECK`, `QUOTA` |
+| port exposure | `EXPOSE` (metadata) | `EXPOSE` + `PUBLISH` (zone net mapping) |
+| LXC-style metadata | not expressible | the zone layer (`/etc/easy/zone.json`) |
+
+## 2. Syntax
+
+Line oriented; `\` continuation, `#` comments, `$VAR`/`${VAR}` expansion from
+`ARG`/`ENV` (same as the builder). Keywords are case-insensitive.
+
+### 2.1 Header / backend (zone level)
+
+```
+ZONEFILE 0.1
+OS        linux            # linux | easyos | <vendor-os> (selects translation)
+RUNTIME   linux            # native | linux | vm  (overrides OS inference)
+ARCH      amd64
+QUOTA     cpu=2 mem=256M pids=64 net=64
+```
+
+- `OS` is written to `config.os` (`easyos` / `linux` / other).
+- `RUNTIME` becomes annotation `org.easyos.runtime` and wins over `OS`.
+- Inference when `RUNTIME` is absent: `OS easyos` -> native; `OS linux` ->
+  linux; anything else -> vm (if boot material is present).
+
+Backend-specific directives:
+
+```
+# vm backend: boot material (stored as OCI artifact layers, paths in rootfs or
+# a boot context)
+KERNEL    /boot/vmlinuz
+KERNEL_ARGS root=/dev/vda rw console=ttyS0
+INITRD    /boot/initrd.img
+DISK      rootfs+            # build a disk from rootfs, or reference an image
+DEVICE    virtio-blk
+DEVICE    virtio-net
+```
+
+### 2.2 Build (identical to Containerfile)
+
+```
+FROM      debian:bookworm-slim     # registry ref, or `scratch`, or a named stage
+ARG       DEBIAN_FRONTEND=noninteractive
+ENV       PATH=/usr/sbin:/usr/bin:/sbin:/bin
+WORKDIR   /
+COPY      rootfs/ /
+RUN       apt-get update && apt-get install -y --no-install-recommends openssh-server
+USER      root
+EXPOSE    22
+LABEL     org.opencontainers.image.title=...
+STAGE     tools                    # multi-stage: later `COPY --from=tools ...`
+```
+
+### 2.3 Services (system container)
+
+```
+INIT      /sbin/init               # optional PID 1; default: ENTRYPOINT
+
+SERVICE sshd
+  EXEC      /usr/sbin/sshd -D
+  PERSIST   true                   # supervised; restarted on exit (default false = task)
+  USER      root
+  ENV       ...
+  WORKDIR   /
+  PROVIDES  ssh                    # capability it offers to other services in the zone
+  WANTS     log                    # capability it consumes
+  IFACE     net-local:2222         # named easyos interface, bound to netstack
+  PUBLISH   2222:22                # external:local port mapping (netstack policy)
+  RESTART   on-failure             # no | always | on-failure
+  HEALTHCHECK CMD /usr/bin/true
+  QUOTA     mem=64M
+
+SERVICE logd
+  EXEC      /usr/sbin/rsyslogd -n
+  PERSIST   true
+  PROVIDES  log
+  IFACE     tcp-req-send,tcp-rep-recv
+```
+
+Semantics:
+
+- Every `SERVICE` becomes a record in the zone's private **manifest v3
+  fragment** (`name`, `path`, `persist`, `provides`/`wants` -> named interfaces,
+  `ifaces`). `zonemgr`/`init_rs` already consume exactly this fragment.
+- `WANTS` must match some `PROVIDES` in the same zone (checked at build time);
+  unresolved wants are a build error.
+- `PUBLISH` is emitted as a `net-publish:<ext>:<local>` zone rule, not inside
+  the service (policy stays in ring 3, granted by the zone manager).
+- `PERSIST true` services are supervised (self-heal in the zone); `PERSIST
+  false` are run-to-completion tasks.
+- With no `SERVICE`, the zone runs `ENTRYPOINT`/`CMD` once — a normal
+  application container.
+
+### 2.4 Application vs system container
+
+| form | how | runs |
+|---|---|---|
+| app container (linux) | `OS linux` + `CMD`/`ENTRYPOINT` | `linuxserver` + imagefs, one process tree |
+| system container (linux) | `OS linux` + `INIT /sbin/init` + `SERVICE ...` | `linuxserver` as PID 1 supervisor + multi-service |
+| native container | `OS easyos` + `SERVICE` | easyos services directly from the zone fragment, no `linuxserver` |
+| VM | `OS <vendor>` + `RUNTIME vm` + `KERNEL`/`INITRD`/`CMDLINE`/`DISK` | `vmm_rs` + guest RAM/disk regions |
+
+## 3. What the build produces
+
+`cubectl build -f Zonefile -t <ref> <context>` (or `SOP_BUILD` 0x120 with the
+zonefile instead of a Dockerfile):
+
+1. runs the build directives exactly like the Dockerfile builder (FROM pull or
+   base image, COPY/ADD from context, RUN in a temporary container, ...);
+2. writes run config to the rootfs: `/etc/cube/{cmd,env,workdir,config.json}`;
+3. writes the zone descriptor `/etc/easy/zone.json`:
+
+```json
+{
+  "zonefile": "0.1",
+  "os": "linux",
+  "runtime": "linux",
+  "arch": "amd64",
+  "init": "/sbin/init",
+  "quota": {"cpu": 2, "mem": "256M", "pids": 64},
+  "services": [
+    {"name": "sshd", "exec": ["/usr/sbin/sshd", "-D"], "persist": true,
+     "provides": ["ssh"], "wants": ["log"], "ifaces": ["net-local:2222"],
+     "publish": ["2222:22"], "restart": "on-failure"}
+  ]
+}
+```
+
+4. sets OCI config/annotations:
+   - `config.os = <OS>`, `annotations["org.easyos.runtime"] = <RUNTIME>`
+   - `annotations["org.easyos.zone"]` = digest of the zone layer
+   - for vm: `annotations["org.easyos.boot"]` = digest of the boot artifact and
+     the kernel/initrd/cmdline/disk entries as extra layers;
+5. packs the rootfs as CUBEIMG1 and returns the OCI artifact.
+
+## 4. Runtime dispatch
+
+```
+OCI artifact
+  ├─ runtime=native → write zone fragment (manifest v3) to the zone-cfg region,
+  │                   start zonemgr/init from the image; no linuxserver
+  ├─ runtime=linux  → imagefs_rs (rootfs) + linuxserver (VFS lower = imagefs)
+  │                   INIT present  → PID 1 is INIT, services from zone.json
+  │                   else          → ENTRYPOINT/CMD
+  └─ runtime=vm     → vmm_rs + guest-RAM/disk regions from the boot layers
+                      (kernel/initrd/cmdline/devices), rootfs in initrd/disk
+```
+
+All three are the same `cube_rs` runtime session (`SOP_RUN`) with a zone
+template; the orchestrator only sees a workload template + required
+capabilities + quota.
+
+## 5. Compatibility
+
+- Plain Containerfile: valid; `RUNTIME` inferred from `OS` (default `linux`),
+  output byte-compatible with the existing Dockerfile builder (plus a
+  `/etc/easy/zone.json` with one implicit service).
+- LXC mapping: `distrobuilder` YAML `packages`/`post-packages` -> `RUN`;
+  `post-unpack` -> build-time `RUN`/`COPY`; LXC `meta.tar.xz` -> the zone layer
+  (`/etc/easy/zone.json`); `lxc.init.cmd`/`systemd` -> `INIT`.
+- Zonefile is a *build-time* format; the run-time format stays the OCI artifact
+  + zone descriptor so registries, digests and caching keep working.
+
+## 6. Status
+
+Design only. The current builder (`cube_rs/src/builder.rs`) implements the
+Containerfile subset; implementing zonefile means:
+
+1. parse the new keywords (`ZONEFILE/OS/RUNTIME/ARCH/QUOTA/INIT/SERVICE` block,
+   `KERNEL/KERNEL_ARGS/INITRD/DISK/DEVICE`, `PROVIDES/WANTS/IFACE/PUBLISH/
+   RESTART/HEALTHCHECK`);
+2. emit `/etc/easy/zone.json` + annotations/boot layers in the artifact;
+3. runtime: parse the zone descriptor and pick native/linux/vm; for the linux
+   system container, launch `INIT` as the container PID 1 (linuxserver already
+   supports fork/exec/pipe/signals/threads/epoll/proc from Phase 4).

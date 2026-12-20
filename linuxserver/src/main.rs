@@ -408,6 +408,18 @@ struct Proc {
     vdso_base: u64,
     /// current working directory (absolute, normalized)
     cwd: Vec<u8>,
+    /// blocked syscall on a pipe: (fd, guest buf/ptr, len) + saved Reply cap
+    pending_pipe: Option<(i32, u64, usize)>,
+    pending_pipe_reply: Option<usize>,
+    /// pending signal numbers to deliver (delivered at syscall return)
+    sig_pending: Vec<u32>,
+    /// handler addresses per signal (0 = default, 1 = ignore)
+    sig_handler: BTreeMap<u32, u64>,
+    /// old signal mask (we do not block signals: mask ignored)
+    sig_restorer: u64,
+    /// thread group: threads sharing a VSpace with the leader (CLONE_VM)
+    threads: Vec<usize>, // tids of other threads in the same process
+    is_thread: bool,
 }
 
 impl Proc {
@@ -1386,6 +1398,9 @@ fn spawn_exec(path: &[u8], argv: &[Vec<u8>]) -> Option<Proc> {
         fds: BTreeMap::new(), exited: false, exit_code: 0, parent_pid: 0,
         argv0: if argv.is_empty() { path.to_vec() } else { argv[0].clone() },
         wait_for: None, wait_reply: None, vdso_base: 0, cwd: b"/".to_vec(),
+        pending_pipe: None, pending_pipe_reply: None,
+        sig_pending: Vec::new(), sig_handler: BTreeMap::new(), sig_restorer: b"/bin/sh".len() as u64 * 0 + 0,
+        threads: Vec::new(), is_thread: false,
     };
     if used_ldso { elf_idx = ld_idx; }
     // stdin/stdout/stderr fds: console handled specially (fd 0/1/2 not in map)
@@ -1423,6 +1438,128 @@ fn set_ret(p: &mut Proc, w: &mut [u64; 52], v: i64) {
 }
 
 
+// ---- epoll (Phase 4): minimal level-triggered epoll over fds ----
+// epoll_wait reports fds that are "ready": pipes with data/EOF/room, console
+// fds always writable, /dev/null readable+writable. Events are recomputed on
+// every wait (level-triggered).
+struct Epoll { fds: Vec<(i32, u32)> } // (fd, events)
+static mut EPOLLS: Option<Vec<Option<Epoll>>> = None;
+fn epolls() -> &'static mut Vec<Option<Epoll>> {
+    unsafe { if EPOLLS.is_none() { EPOLLS = Some(Vec::new()); } EPOLLS.as_mut().unwrap() }
+}
+const EPOLLIN: u32 = 1;
+const EPOLLOUT: u32 = 4;
+const EPOLLERR: u32 = 8;
+const EPOLLHUP: u32 = 0x10;
+fn fd_ready(p: &Proc, fd: i32, want: u32) -> u32 {
+    if fd < 0 { return 0; }
+    let mut rev = 0u32;
+    if let Some(f) = p.fds.get(&fd).copied() {
+        if let Some((id, is_read)) = fd_pipe_end(&f) {
+            let ps = pipes();
+            if id < ps.len() {
+                if is_read {
+                    if !ps[id].buf.is_empty() || ps[id].writers == 0 { rev |= EPOLLIN | EPOLLHUP; }
+                } else {
+                    if ps[id].readers == 0 { rev |= EPOLLERR; }
+                    if ps[id].buf.len() < PIPE_CAP { rev |= EPOLLOUT; }
+                }
+            }
+        } else if f.is_dev == 1 { rev = EPOLLIN | EPOLLOUT; }
+        else if f.is_dev == 2 || f.is_dev == 3 { rev = EPOLLIN; }
+        else { rev = EPOLLIN | EPOLLOUT; }
+    } else if fd <= 2 { rev = EPOLLOUT; if fd == 0 { rev |= EPOLLIN; } }
+    rev & (want | EPOLLERR | EPOLLHUP)
+}
+
+// ---- pipes (Phase 4) ----
+// Pipe rings live in the server; readers/writers block via saved Reply caps and
+// are re-tried whenever bytes arrive or an end closes.
+struct Pipe {
+    buf: Vec<u8>,
+    readers: u32,
+    writers: u32,
+}
+static mut PIPES: Option<Vec<Pipe>> = None;
+fn pipes() -> &'static mut Vec<Pipe> {
+    unsafe { if PIPES.is_none() { PIPES = Some(Vec::new()); } PIPES.as_mut().unwrap() }
+}
+const PIPE_CAP: usize = 65536;
+
+fn pipe_make(p: &mut Proc) -> (i32, i32) {
+    let id = pipes().len();
+    pipes().push(Pipe { buf: Vec::new(), readers: 1, writers: 1 });
+    let mut rfd = 3i32; while p.fds.contains_key(&rfd) { rfd += 1; }
+    let mut wfd = rfd + 1; while p.fds.contains_key(&wfd) { wfd += 1; }
+    p.fds.insert(rfd, Fd { file: id, pos: 0, is_dir: false, is_dev: 4 });
+    p.fds.insert(wfd, Fd { file: id, pos: 0, is_dir: false, is_dev: 5 });
+    (rfd, wfd)
+}
+fn fd_pipe_end(f: &Fd) -> Option<(usize, bool)> {
+    if f.is_dev == 4 { Some((f.file, true)) } else if f.is_dev == 5 { Some((f.file, false)) } else { None }
+}
+/// Pipe read: returns >0, 0 (EOF: no writers left, buffer empty), or i64::MIN
+/// meaning "would block" (caller parks the task).
+fn pipe_read(id: usize, ptr: u64, len: usize, p: &mut Proc) -> i64 {
+    let ps = pipes();
+    if id >= ps.len() { return -9; }
+    let n = {
+        let pi = &mut ps[id];
+        if pi.buf.is_empty() {
+            if pi.writers == 0 { return 0; }
+            return i64::MIN;
+        }
+        let n = core::cmp::min(len, pi.buf.len());
+        let out = pi.buf[..n].to_vec();
+        pi.buf.drain(..n);
+        out
+    };
+    gwrite(p, ptr, &n) as i64
+}
+/// Pipe write: returns bytes written (>0), or i64::MIN meaning "would block"
+/// (pipe full, or no readers left -> -EPIPE handled by caller before calling).
+fn pipe_write(id: usize, ptr: u64, len: usize, p: &mut Proc) -> i64 {
+    let ps = pipes();
+    if id >= ps.len() { return -9; }
+    if ps[id].readers == 0 { return -32; } // EPIPE
+    let room = PIPE_CAP.saturating_sub(ps[id].buf.len());
+    if room == 0 { return i64::MIN; }
+    let n = core::cmp::min(len, room);
+    let mut tmp = alloc::vec![0u8; n];
+    let got = gread(p, ptr, &mut tmp);
+    if got == 0 { return 0; }
+    ps[id].buf.extend_from_slice(&tmp[..got]);
+    got as i64
+}
+/// Release a pipe end held by an fd (refcount) on close / process exit.
+fn close_fd(p: &mut Proc, fd: i32) -> bool {
+    let f = match p.fds.remove(&fd) { Some(f) => f, None => return false };
+    close_fd_entry(&f);
+    true
+}
+fn close_fd_entry(f: &Fd) {
+    if let Some((id, is_read)) = fd_pipe_end(f) {
+        let ps = pipes();
+        if id < ps.len() {
+            if is_read { if ps[id].readers > 0 { ps[id].readers -= 1; } }
+            else { if ps[id].writers > 0 { ps[id].writers -= 1; } }
+        }
+    }
+}
+fn inc_pipe_end(f: &Fd) {
+    if let Some((id, is_read)) = fd_pipe_end(f) {
+        let ps = pipes();
+        if id < ps.len() {
+            if is_read { ps[id].readers += 1; } else { ps[id].writers += 1; }
+        }
+    }
+}
+fn close_all_fds(p: &mut Proc) {
+    let fds: Vec<Fd> = p.fds.values().copied().collect();
+    for f in fds { close_fd_entry(&f); }
+    p.fds.clear();
+}
+
 fn proc_read(p: &mut Proc, fd: i32, ptr: u64, len: usize) -> i64 {
     if fd == 0 && !p.fds.contains_key(&fd) {
         let st = stdin_buf();
@@ -1432,6 +1569,10 @@ fn proc_read(p: &mut Proc, fd: i32, ptr: u64, len: usize) -> i64 {
         return gwrite(p, ptr, &tmp) as i64;
     }
     if let Some(fdinfo) = p.fds.get(&fd).copied() {
+        if let Some((id, is_read)) = fd_pipe_end(&fdinfo) {
+            if !is_read { return -9; }
+            return pipe_read(id, ptr, len, p);
+        }
         if fdinfo.is_dev == 2 {
             let tmp = alloc::vec![0u8; len.min(4096)];
             return gwrite(p, ptr, &tmp) as i64;
@@ -1490,6 +1631,10 @@ fn proc_write(p: &mut Proc, fd: i32, ptr: u64, len: usize) -> i64 {
         return done as i64;
     }
     if let Some(fdinfo) = p.fds.get(&fd).copied() {
+        if let Some((id, is_read)) = fd_pipe_end(&fdinfo) {
+            if is_read { return -9; }
+            return pipe_write(id, ptr, len, p);
+        }
         if fdinfo.is_dev == 1 { return len as i64; } // /dev/null: no copy at all
         if len > 65536 { return 0; }
         let mut tmp = alloc::vec![0u8; len];
@@ -1557,7 +1702,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
         3 => { // close
             let fd = a[0] as i32;
             if fd <= 2 { ret = 0; }
-            else if p.fds.remove(&fd).is_some() { ret = 0; } else { ret = -9; }
+            else if close_fd(p, fd) { ret = 0; } else { ret = -9; }
         }
         8 => { // lseek(fd, off, whence)
             let fd = a[0] as i32; let off = a[1] as i64; let whence = a[2] as i32;
@@ -1633,7 +1778,12 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             let r = if nr == 5 {
                 let fd = a[0] as i32;
                 if fd <= 2 { stat_mode(&mut st, 0o010600, 0, 100 + fd as u64); Ok(()) } // FIFO (pipe), not a tty: matches the real serial/pipe stdout
-                else if let Some(f) = p.fds.get(&fd).copied() { fs_fstat(f.file, &mut st) } else { Err(-9) }
+                else if let Some(f) = p.fds.get(&fd).copied() {
+                    if let Some((id, _)) = fd_pipe_end(&f) {
+                        let avail = pipes().get(id).map(|pi| pi.buf.len()).unwrap_or(0);
+                        stat_mode(&mut st, 0o010600, avail as u64, 900 + id as u64); Ok(())
+                    } else { fs_fstat(f.file, &mut st) }
+                } else { Err(-9) }
             } else if nr == 262 {
                 let raw = gread_cstr(p, a[1], 256);
                 let flags = a[3] as i32;
@@ -1641,7 +1791,12 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                 if raw.is_empty() && flags & 0x1000 != 0 {
                     let fd = a[0] as i32;
                     let r = if fd <= 2 { stat_mode(&mut st, 0o010600, 0, 100 + fd as u64); Ok(()) }
-                        else if let Some(f) = p.fds.get(&fd).copied() { fs_fstat(f.file, &mut st) } else { Err(-9) };
+                        else if let Some(f) = p.fds.get(&fd).copied() {
+                    if let Some((id, _)) = fd_pipe_end(&f) {
+                        let avail = pipes().get(id).map(|pi| pi.buf.len()).unwrap_or(0);
+                        stat_mode(&mut st, 0o010600, avail as u64, 900 + id as u64); Ok(())
+                    } else { fs_fstat(f.file, &mut st) }
+                } else { Err(-9) };
                     if r.is_ok() { gwrite(p, a[2], &st); }
                     r
                 } else {
@@ -1663,7 +1818,12 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             let stat_res: Result<(), i64> = if raw.is_empty() && flags & 0x1000 != 0 {
                 let fd = a[0] as i32;
                 if fd <= 2 { stat_mode(&mut st, 0o010600, 0, 100 + fd as u64); Ok(()) }
-                else if let Some(f) = p.fds.get(&fd).copied() { fs_fstat(f.file, &mut st) } else { Err(-9) }
+                else if let Some(f) = p.fds.get(&fd).copied() {
+                    if let Some((id, _)) = fd_pipe_end(&f) {
+                        let avail = pipes().get(id).map(|pi| pi.buf.len()).unwrap_or(0);
+                        stat_mode(&mut st, 0o010600, avail as u64, 900 + id as u64); Ok(())
+                    } else { fs_fstat(f.file, &mut st) }
+                } else { Err(-9) }
             } else {
                 let path = match resolve_at(p, a[0] as i32 as i64, &raw) { Some(x) => x, None => { ret = -2; return Some(ret); } };
                 let follow = flags & 0x100 == 0;
@@ -1821,12 +1981,97 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             let mut st = [0u8; 144];
             ret = match fs_stat(&path, &mut st) { Ok(()) => 0, Err(e) => e };
         }
+        22 | 293 => { // pipe / pipe2(fds[2], flags)
+            let ptr = a[0];
+            if ptr == 0 { ret = -22; }
+            else {
+                let (rfd, wfd) = pipe_make(p);
+                let mut b = [0u8; 8];
+                b[0..4].copy_from_slice(&rfd.to_le_bytes());
+                b[4..8].copy_from_slice(&wfd.to_le_bytes());
+                gwrite(p, ptr, &b);
+                ret = 0;
+            }
+        }
+        291 => { // epoll_create1(flags)
+            let es = epolls();
+            let id = es.len();
+            es.push(Some(Epoll { fds: Vec::new() }));
+            ret = id as i64;
+        }
+        233 => { // epoll_ctl(epfd, op, fd, event)
+            let epfd = a[0] as i64; let op = a[1] as i32; let fd = a[2] as i32; let evp = a[3];
+            let es = epolls();
+            if epfd < 0 || epfd as usize >= es.len() || es[epfd as usize].is_none() { ret = -9; }
+            else {
+                let mut ev = 0u32;
+                if evp != 0 { let mut b = [0u8; 8]; gread(p, evp, &mut b); ev = u32::from_le_bytes([b[0],b[1],b[2],b[3]]); }
+                let tbl = es[epfd as usize].as_mut().unwrap();
+                if op == 1 { // ADD
+                    if tbl.fds.iter().any(|&(f, _)| f == fd) { ret = -17; }
+                    else { tbl.fds.push((fd, ev)); ret = 0; }
+                } else if op == 2 { // DEL
+                    let before = tbl.fds.len();
+                    tbl.fds.retain(|&(f, _)| f != fd);
+                    ret = if tbl.fds.len() == before { -2 } else { 0 };
+                } else if op == 3 { // MOD
+                    for e in tbl.fds.iter_mut() { if e.0 == fd { e.1 = ev; } }
+                    ret = 0;
+                } else { ret = -22; }
+            }
+        }
+        232 | 281 => { // epoll_wait / epoll_pwait(epfd, events, maxevents, timeout)
+            let epfd = a[0] as i64; let evp = a[1]; let maxev = a[2] as usize; let timeout = a[3] as i32;
+            let es = epolls();
+            if epfd < 0 || epfd as usize >= es.len() || es[epfd as usize].is_none() { ret = -9; }
+            else if maxev == 0 { ret = -22; }
+            else {
+                let mut ready = 0i64;
+                let mut out: Vec<u8> = Vec::new();
+                let snapshot: Vec<(i32, u32)> = es[epfd as usize].as_ref().unwrap().fds.clone();
+                for &(fd, ev) in snapshot.iter() {
+                    if ready as usize >= maxev { break; }
+                    let rev = fd_ready(p, fd, ev);
+                    if rev != 0 {
+                        out.extend_from_slice(&(rev).to_le_bytes());
+                        out.extend_from_slice(&0u64.to_le_bytes()); // data
+                        ready += 1;
+                    }
+                }
+                if ready == 0 && timeout != 0 {
+                    // Blocking-ish wait: sleep in short slices, rescanning until
+                    // an fd is ready or the timeout (ms; -1 = infinite up to 5 s
+                    // slices) elapses.
+                    let mut waited = 0i32;
+                    loop {
+                        e::sleep(1);
+                        waited += 10;
+                        out.clear(); ready = 0;
+                        for &(fd, ev) in snapshot.iter() {
+                            if ready as usize >= maxev { break; }
+                            let rev = fd_ready(p, fd, ev);
+                            if rev != 0 {
+                                out.extend_from_slice(&(rev).to_le_bytes());
+                                out.extend_from_slice(&0u64.to_le_bytes());
+                                ready += 1;
+                            }
+                        }
+                        if ready > 0 { break; }
+                        if timeout > 0 && waited >= timeout { break; }
+                        if timeout < 0 && waited >= 5000 { break; }
+                    }
+                }
+                if ready > 0 && evp != 0 { gwrite(p, evp, &out); }
+                ret = ready;
+            }
+        }
         24 => { ret = 0; } // sched_yield
         28 => { ret = 0; } // madvise
         32 => { // dup
             let old = a[0] as i32;
             if let Some(f) = p.fds.get(&old).copied() {
                 let mut fd = 3i32; while p.fds.contains_key(&fd) { fd += 1; }
+                inc_pipe_end(&f);
                 p.fds.insert(fd, f); ret = fd as i64;
             } else { ret = -9; }
         }
@@ -1835,6 +2080,8 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             if new < 0 { ret = -9; }
             else if old == new { ret = if old <= 2 || p.fds.contains_key(&old) { new as i64 } else { -9 }; }
             else if let Some(f) = p.fds.get(&old).copied() {
+                if let Some(oldf) = p.fds.remove(&new) { close_fd_entry(&oldf); }
+                inc_pipe_end(&f);
                 p.fds.insert(new, f); ret = new as i64;
             } else if old <= 2 {
                 // Restore a console fd over a previously redirected target (e.g.
@@ -2081,11 +2328,38 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             }
         }
         131 => { ret = 0; } // sigaltstack
-        14 => { ret = 0; } // rt_sigprocmask
-        13 => { ret = 0; } // rt_sigaction
-        200 => { ret = 0; } // tkill
+        14 => { ret = 0; } // rt_sigprocmask (mask ignored: no blocking)
+        13 => { // rt_sigaction(sig, act, oldact, sigsetsize)
+            let sig = a[0] as u32; let act = a[1]; let old = a[2];
+            if old != 0 {
+                let mut b = [0u8; 32];
+                let h = *p.sig_handler.get(&sig).unwrap_or(&0);
+                b[0..8].copy_from_slice(&h.to_le_bytes());
+                b[16..24].copy_from_slice(&p.sig_restorer.to_le_bytes());
+                gwrite(p, old, &b);
+            }
+            if act != 0 {
+                let mut b = [0u8; 32];
+                gread(p, act, &mut b);
+                let h = rd64(&b, 0);
+                p.sig_handler.insert(sig, h);
+                let rest = rd64(&b, 16);
+                if rest != 0 { p.sig_restorer = rest; }
+            }
+            ret = 0;
+        }
+        200 | 234 => { // tkill / tgkill(tgid, tid, sig) -> queue
+            let sig = if nr == 234 { a[2] as u32 } else { a[1] as u32 };
+            if sig != 0 { p.sig_pending.push(sig); }
+            ret = 0;
+        }
         130 => { e::sleep(5); ret = -4; } // rt_sigsuspend
         34 => { ret = 0; } // pause
+        62 => { // kill(pid, sig): self or own pid; threads of same process get it
+            let sig = a[1] as u32;
+            let target = a[0] as i64;
+            if target == p.pid as i64 { if sig != 0 { p.sig_pending.push(sig); } ret = 0; } else { ret = -3; }
+        }
         334 => { ret = -38; } // rseq ENOSYS
         204 => { // sched_getaffinity
             let ptr = a[2]; let len = a[1] as usize;
@@ -2172,15 +2446,10 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                 if cur != a[2] as u32 { ret = -11; } else { ret = 0; }
             } else { ret = 0; }
         }
-        56 => { // clone(flags, stack, ptid, ctid, tls)
-            // Only fork-like clone (no CLONE_VM) is supported for now: create a
-            // child process by copying pages. Threads (CLONE_VM) return ENOSYS.
-            let flags = a[0];
-            if flags & 0x100 != 0 { ret = -38; }
-            else {
-                // handled below in do_fork path: set up via helper after match
-                ret = -38;
-            }
+        56 => { // clone(flags, stack, ptid, ctid, tls) — fork-like handled in the
+            // outer loop; this arm is only reached for the non-fork path.
+            let _ = a;
+            ret = -38;
         }
         57 | 58 => { // fork / vfork
             ret = -38; // handled by outer loop (needs mutable procs)
@@ -2513,6 +2782,8 @@ fn main() -> ! {
                 procs[pi].exited = true;
                 procs[pi].exit_code = -11; // SIGSEGV-like
                 destroy_proc_space(&mut procs[pi]);
+                close_all_fds(&mut procs[pi]);
+                wake_pipe_waiters(&mut procs);
                 reap_waiters(&mut procs);
                 continue;
             }
@@ -2534,10 +2805,31 @@ fn main() -> ! {
         let a = [wregs[R_RDI], wregs[R_RSI], wregs[R_RDX], wregs[R_R10], wregs[R_R8], wregs[R_R9]];
 
         if nr == 60 || nr == 231 { // exit / exit_group
+            if procs[pi].is_thread {
+                // A thread shares VSpace/fds with its leader: just retire this TCB.
+                procs[pi].exited = true;
+                procs[pi].exit_code = a[0] as i32;
+                let _ = e::task_kill(procs[pi].tid);
+                if procs.iter().any(|p| !p.exited) {
+                    let k = e::reply_recv_regs(ep_id, 0, &mut w, &[]);
+                    if k != usize::MAX { n = k; have_msg = true; }
+                } else { let _ = e::reply(0); }
+                continue;
+            }
             procs[pi].exited = true;
             procs[pi].exit_code = a[0] as i32;
             let _ = e::task_kill(procs[pi].tid);
+            // exit_group: stop sibling threads sharing the VSpace.
+            let tids: Vec<usize> = procs[pi].threads.clone();
+            for t in tids {
+                if let Some(i) = procs.iter().position(|p| p.tid == t && !p.exited) {
+                    procs[i].exited = true; procs[i].exit_code = a[0] as i32;
+                    let _ = e::task_kill(t);
+                }
+            }
             destroy_proc_space(&mut procs[pi]);
+            close_all_fds(&mut procs[pi]);
+            wake_pipe_waiters(&mut procs);
             reap_waiters(&mut procs);
             if procs.iter().any(|p| !p.exited) {
                 let k = e::reply_recv_regs(ep_id, 0, &mut w, &[]);
@@ -2601,10 +2893,38 @@ fn main() -> ! {
         }
         if nr == 57 || nr == 58 || nr == 56 {
             let flags = if nr == 56 { a[0] } else { 0x11 };
-            if nr == 56 && flags & 0x100 != 0 {
-                wregs[R_RAX] = (-38i64) as u64;
-                tf_store(&procs[pi], &wregs);
-                let _ = e::reply(0);
+            let is_thread = nr == 56 && flags & 0x100 != 0;
+            if is_thread {
+                // CLONE_VM: a thread sharing the parent's VSpace, pages, VMAs and
+                // fds. New TCB in the same VSpace; entry = parent RIP after the
+                // syscall, stack = child_stack (or parent RSP), arg = 0. The
+                // thread shares the trap frame by mapping the same frames into
+                // the same VSpace; it gets its own TCB and returns 0 from clone.
+                let child_stack = a[1];
+                let child_tid_ptr = a[3];
+                let tls = a[4];
+                let mut tw = wregs;
+                tw[R_RAX] = 0; // thread sees clone() == 0
+                if child_stack != 0 { tw[R_RSP] = child_stack; }
+                let interp_entry = wregs[R_RIP];
+                let ctid = do_clone_thread(&mut procs[pi], &tw, interp_entry);
+                match ctid {
+                    Some(t) => {
+                        let ctid_pid = t.pid;
+                        procs.push(t);
+                        // write tid to ctid pointer in the child's (shared) memory
+                        if child_tid_ptr != 0 { gwrite(&mut procs[pi], child_tid_ptr, &(ctid_pid as u32).to_le_bytes()); }
+                        if tls != 0 { procs[pi].fs_base = tls; }
+                        wregs[R_RAX] = ctid_pid;
+                        tf_store(&procs[pi], &wregs);
+                        let _ = e::reply(0);
+                    }
+                    None => {
+                        wregs[R_RAX] = (-11i64) as u64;
+                        tf_store(&procs[pi], &wregs);
+                        let _ = e::reply(0);
+                    }
+                }
                 continue;
             }
             let child_opt = do_fork(&mut procs[pi], &wregs);
@@ -2626,7 +2946,58 @@ fn main() -> ! {
         }
 
         let ret = do_syscall(&mut procs, pi, nr, a, &mut wregs);
-        if let Some(v) = ret { wregs[R_RAX] = v as u64; }
+        // Deliver a pending signal: if a handler is installed, push the return
+        // state (rip/rsp) on the guest stack and jump to the handler. The
+        // restorer is not executed (handler usually calls _exit or returns once);
+        // default action for unhandled signals is ignored except SIGKILL.
+        if !procs[pi].sig_pending.is_empty() {
+            let sig = procs[pi].sig_pending.remove(0);
+            if sig == 9 { procs[pi].exited = true; procs[pi].exit_code = -9; }
+            else if let Some(&h) = procs[pi].sig_handler.get(&sig) {
+                if h > 1 {
+                    let mut sp = wregs[R_RSP];
+                    sp -= 8;
+                    let rip = wregs[R_RIP];
+                    gwrite(&mut procs[pi], sp, &rip.to_le_bytes());
+                    wregs[R_RSP] = sp;
+                    wregs[R_RDI] = sig as u64;
+                    wregs[R_RIP] = h;
+                }
+            }
+        }
+        if let Some(v) = ret {
+            if v == i64::MIN {
+                // Blocking pipe read/write: park the task (save its one-shot
+                // Reply cap; the waiter wakes it when the pipe has data/room).
+                let ptr = if nr == 0 { a[1] } else { a[1] };
+                let len = if nr == 0 { a[2] as usize } else { a[2] as usize };
+                match e::save_caller() {
+                    Some(rc) => {
+                        procs[pi].pending_pipe = Some((a[0] as i32, ptr, len));
+                        procs[pi].pending_pipe_reply = Some(rc);
+                    }
+                    None => {
+                        wregs[R_RAX] = (-11i64) as u64;
+                        tf_store(&procs[pi], &wregs);
+                        let _ = e::reply(0);
+                    }
+                }
+                if procs.iter().any(|p| !p.exited) && procs[pi].pending_pipe.is_none() {
+                    let nrx = e::reply_recv_regs(ep_id, 0, &mut w, &wregs[..TF_WORDS]);
+                    if nrx == usize::MAX { continue; }
+                    n = nrx; have_msg = true;
+                } else if procs[pi].pending_pipe.is_none() {
+                    let _ = e::reply(0);
+                    continue;
+                }
+                continue;
+            }
+            wregs[R_RAX] = v as u64;
+        }
+        // A pipe write or close may have unblocked readers/writers.
+        if nr == 0 || nr == 1 || nr == 3 || nr == 33 || nr == 19 || nr == 20 {
+            let _ = wake_pipe_waiters(&mut procs);
+        }
         // One syscall: write the edited register context into the TCB, reply to
         // the guest, and block for the next fault-endpoint message (L4
         // reply_and_wait + seL4 ReplyRecv).
@@ -2712,6 +3083,54 @@ fn reap_waiters(procs: &mut Vec<Proc>) {
             destroy_proc_space(&mut dead);
         }
     }
+}
+
+/// Wake processes parked on a pipe read/write that can now proceed. Returns
+/// true if any waiter was resumed.
+fn wake_pipe_waiters(procs: &mut Vec<Proc>) -> bool {
+    let mut woke = false;
+    for i in 0..procs.len() {
+        if procs[i].exited { continue; }
+        let (fd, ptr, len) = match procs[i].pending_pipe { Some(v) => v, None => continue };
+        let f = match procs[i].fds.get(&fd).copied() { Some(f) => f, None => {
+            procs[i].pending_pipe = None;
+            let cap = procs[i].pending_pipe_reply.take();
+            let mut w = tf_load(&procs[i]);
+            w[R_RAX] = (-9i64) as u64;
+            tf_store(&procs[i], &w);
+            if let Some(c) = cap { let _ = e::reply_cap(c, 0); woke = true; }
+            continue;
+        } };
+        let (id, is_read) = match fd_pipe_end(&f) { Some(x) => x, None => {
+            procs[i].pending_pipe = None;
+            let cap = procs[i].pending_pipe_reply.take();
+            let mut w = tf_load(&procs[i]);
+            w[R_RAX] = (-9i64) as u64;
+            tf_store(&procs[i], &w);
+            if let Some(c) = cap { let _ = e::reply_cap(c, 0); woke = true; }
+            continue;
+        } };
+        let res = if is_read { pipe_read(id, ptr, len, &mut procs[i]) } else { pipe_write(id, ptr, len, &mut procs[i]) };
+        if res == i64::MIN { continue; }
+        procs[i].pending_pipe = None;
+        let cap = procs[i].pending_pipe_reply.take();
+        let mut w = tf_load(&procs[i]);
+        w[R_RAX] = res as u64;
+        tf_store(&procs[i], &w);
+        if let Some(c) = cap { let _ = e::reply_cap(c, 0); woke = true; }
+    }
+    woke
+}
+
+/// Close pipe end references of a process that is exiting/exec'ing (so peers
+/// see EOF / EPIPE) and wake any blocked peer.
+fn release_proc_pipes(p: &mut Proc, procs: &mut Vec<Proc>) {
+    // Collect only pipe fds so regular fds stay (exec keeps them; exit clears).
+    let ids: Vec<i32> = p.fds.iter().filter(|(_, f)| fd_pipe_end(f).is_some()).map(|(&fd, _)| fd).collect();
+    for fd in ids {
+        if let Some(f) = p.fds.remove(&fd) { close_fd_entry(&f); }
+    }
+    wake_pipe_waiters(procs);
 }
 
 /// Resolve a guest page fault: lazily materialise a VMA page, or copy a
@@ -2854,6 +3273,40 @@ fn populate_window(p: &mut Proc, page: u64, win_pages: u64, vma: &Vma) -> bool {
 }
 
 /// Fork a process: new VSpace, share every materialised Frame copy-on-write,
+/// Create a thread in the parent's VSpace (CLONE_VM): a new Proc entry that
+/// shares the parent's pages/huge/vmas/fds/vspace (COW-free: direct sharing),
+/// with a fresh TCB at the same RIP and the given stack/registers. Returns the
+/// new tid.
+fn do_clone_thread(parent: &mut Proc, tw: &[u64; 52], entry: u64) -> Option<Proc> {
+    let pid = unsafe { let p = NEXT_PID; NEXT_PID += 1; p };
+    let tid = e::create_task_in_vspace(parent.vspace, entry, tw[R_RSP], 0)?;
+    let mut t = Proc {
+        pid, tid, vspace: parent.vspace, pages: BTreeMap::new(), huge: BTreeMap::new(),
+        vmas: parent.vmas.clone(), brk_base: parent.brk_base, brk_cur: parent.brk_cur,
+        mmap_next: parent.mmap_next, fs_base: parent.fs_base, fds: parent.fds.clone(),
+        exited: false, exit_code: 0, parent_pid: parent.pid, argv0: parent.argv0.clone(),
+        wait_for: None, wait_reply: None, vdso_base: parent.vdso_base, cwd: parent.cwd.clone(),
+        pending_pipe: None, pending_pipe_reply: None,
+        sig_pending: Vec::new(), sig_handler: parent.sig_handler.clone(), sig_restorer: parent.sig_restorer,
+        threads: Vec::new(), is_thread: true,
+    };
+    for f in t.fds.values() { inc_pipe_end(f); }
+    // Share all currently materialised pages (same Frame slots; no COW so both
+    // threads see each other's writes, like real Linux threads).
+    for (&va, &pg) in parent.pages.iter() { t.pages.insert(va, pg); }
+    for (&va, &hp) in parent.huge.iter() { t.huge.insert(va, hp); }
+    // Wire the thread's TCB exactly like a process task: fault endpoint,
+    // syscall delegation, TLS, then start it at the clone return point.
+    let ep = unsafe { HANDLER_EP };
+    if !e::set_fault_endpoint(tid, Some(ep)) { let _ = e::task_kill(tid); return None; }
+    if !e::set_delegate(tid, true) { let _ = e::task_kill(tid); return None; }
+    if t.fs_base != 0 { let _ = e::set_tls(tid, t.fs_base); }
+    if e::write_regs(tid, &tw[..TF_WORDS]).is_none() { let _ = e::task_kill(tid); return None; }
+    if !e::start_task(tid) { let _ = e::task_kill(tid); return None; }
+    parent.threads.push(tid);
+    Some(t)
+}
+
 /// copy VMAs, create a TCB with the parent's full register state.
 fn do_fork(parent: &mut Proc, parent_w: &[u64; 52]) -> Option<Proc> {
     let vspace = e::vspace_create()?;
@@ -2863,7 +3316,11 @@ fn do_fork(parent: &mut Proc, parent_w: &[u64; 52]) -> Option<Proc> {
         brk_base: parent.brk_base, brk_cur: parent.brk_cur, mmap_next: parent.mmap_next,
         fs_base: parent.fs_base, fds: parent.fds.clone(), exited: false, exit_code: 0,
         parent_pid: parent.pid, argv0: parent.argv0.clone(), wait_for: None, wait_reply: None, vdso_base: 0, cwd: parent.cwd.clone(),
+        pending_pipe: None, pending_pipe_reply: None,
+        sig_pending: Vec::new(), sig_handler: parent.sig_handler.clone(), sig_restorer: parent.sig_restorer,
+        threads: Vec::new(), is_thread: false,
     };
+    for f in child.fds.values() { inc_pipe_end(f); }
     // COW fork: share the parent's materialised Frames read-only with the child
     // and protect the parent's PTEs read-only. The first write in either process
     // faults and handle_fault copies the page. Kernel c035a4f fixed the #PF
