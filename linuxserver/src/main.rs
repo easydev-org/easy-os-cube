@@ -1339,7 +1339,10 @@ fn default_env(elf: &[u8]) -> Vec<Vec<u8>> {
 /// dynamic ELF (loads the PT_INTERP ld.so as the initial image and passes the
 /// program as its argv[1]). Returns the new Proc (started).
 fn spawn_exec(path: &[u8], argv: &[Vec<u8>]) -> Option<Proc> {
-    let which = find_executable(path)?;
+    let which = match find_executable(path) {
+        Some(w) => w,
+        None => { console(b"[lsrv] find_exec FAIL "); console(path); console(b"\n"); return None; }
+    };
     let mut elf: &[u8] = executable_slice(which);
     let mut args: Vec<Vec<u8>> = argv.to_vec();
     let mut used_ldso = false;
@@ -2634,6 +2637,18 @@ fn main() -> ! {
         have_msg = true;
     }
     console(b"[lsrv] all guests exited\n");
+    // easy-cube builder hook: if a SharedRegion named `cube-upper` was granted,
+    // serialize the writable overlay (files created/modified/deleted by the
+    // container's commands) so the builder can commit it as a new image layer.
+    #[cfg(not(target_os = "linux"))]
+    if let Some(slot) = e::cap_slot_named(e::CAP_REGION, b"cube-upper").or_else(|| e::cap_slot_named(e::CAP_SHAREDPAGE, b"cube-upper")) {
+        let pages = e::region_pages(slot);
+        if let Some(va) = e::region_map(slot) {
+            let out = e::slice_at_mut(va, (pages as usize) * 4096);
+            let n = vfs().dump_upper(out);
+            e::console_write(b"[lsrv] upper dumped "); putn(n as u64); e::console_write(b"\n");
+        }
+    }
     e::exit(0)
 }
 

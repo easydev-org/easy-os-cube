@@ -408,6 +408,33 @@ impl Vfs {
         // Any newly created upper directory whose parents weren't explicit.
         Ok(out.into_iter().map(|(n, k)| (k, n)).collect())
     }
+    /// Serialize the upper-layer nodes into `out` as `CUBELAYER1`:
+    /// [u8 magic[10]="CUBELAYER1"][u32 count] then per node
+    /// [u16 path_len][path][u8 kind][u32 mode][u32 data_len][data].
+    /// Used by easy-cube builder RUN to commit container filesystem changes.
+    fn dump_upper(&self, out: &mut [u8]) -> usize {
+        let mut need = 10 + 4;
+        let ups: Vec<usize> = (0..self.nodes.len()).filter(|&i| self.nodes[i].upper && self.nodes[i].path != b"/").collect();
+        for &i in ups.iter() {
+            let n = &self.nodes[i];
+            need += 2 + n.path.len() + 1 + 4 + 4 + n.data.len();
+        }
+        if need > out.len() { return 0; }
+        out[0..10].copy_from_slice(b"CUBELAYER1");
+        out[10..14].copy_from_slice(&(ups.len() as u32).to_le_bytes());
+        let mut o = 14usize;
+        for &i in ups.iter() {
+            let n = &self.nodes[i];
+            let pl = n.path.len() as u16;
+            out[o..o+2].copy_from_slice(&pl.to_le_bytes()); o += 2;
+            out[o..o+n.path.len()].copy_from_slice(&n.path); o += n.path.len();
+            out[o] = n.kind; o += 1;
+            out[o..o+4].copy_from_slice(&n.mode.to_le_bytes()); o += 4;
+            out[o..o+4].copy_from_slice(&(n.data.len() as u32).to_le_bytes()); o += 4;
+            out[o..o+n.data.len()].copy_from_slice(&n.data); o += n.data.len();
+        }
+        o
+    }
     fn data_of(&self, idx: usize) -> &[u8] { &self.nodes[idx].data }
     fn size_of(&self, idx: usize) -> u64 { self.nodes[idx].data.len() as u64 }
     fn kind_of(&self, idx: usize) -> u8 { self.nodes[idx].kind }

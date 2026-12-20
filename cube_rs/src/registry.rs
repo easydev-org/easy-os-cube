@@ -10,6 +10,7 @@
 // 10.0.2.2:PORT). In-guest TLS (2b) plugs under the same `http_get` hook.
 
 use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::rc::Rc;
 use alloc::vec::Vec;
 use easyrt as e;
 
@@ -283,16 +284,16 @@ fn gunzip(d: &[u8]) -> Option<Vec<u8>> {
 }
 
 // ---------------------------------------------------------------- overlay ---
-const K_FILE: u8 = 0;
-const K_DIR: u8 = 1;
-const K_SYM: u8 = 2;
+pub const K_FILE: u8 = 0;
+pub const K_DIR: u8 = 1;
+pub const K_SYM: u8 = 2;
 
-struct Node { path: Vec<u8>, kind: u8, mode: u32, data: Vec<u8> }
+pub struct Node { pub path: Vec<u8>, pub kind: u8, pub mode: u32, pub data: Rc<Vec<u8>> }
 
-struct Tree {
-    idx: BTreeMap<Vec<u8>, usize>,
-    nodes: Vec<Node>,
-    white: BTreeSet<Vec<u8>>,
+pub struct Tree {
+    pub idx: BTreeMap<Vec<u8>, usize>,
+    pub nodes: Vec<Node>,
+    pub white: BTreeSet<Vec<u8>>,
 }
 
 fn parent_of(p: &[u8]) -> Vec<u8> {
@@ -303,7 +304,7 @@ fn parent_of(p: &[u8]) -> Vec<u8> {
     }
 }
 
-fn norm(p: &[u8]) -> Vec<u8> {
+pub fn norm(p: &[u8]) -> Vec<u8> {
     let mut comps: Vec<&[u8]> = Vec::new();
     for c in p.split(|&c| c == b'/') {
         if c.is_empty() || c == b"." { continue; }
@@ -317,12 +318,15 @@ fn norm(p: &[u8]) -> Vec<u8> {
 }
 
 impl Tree {
-    fn new() -> Tree {
+    pub fn new() -> Tree {
         let mut t = Tree { idx: BTreeMap::new(), nodes: Vec::new(), white: BTreeSet::new() };
-        t.put(b"/", K_DIR, 0o040755, Vec::new());
+        t.put(b"/", K_DIR, 0o040755, Rc::new(Vec::new()));
         t
     }
-    fn put(&mut self, path: &[u8], kind: u8, mode: u32, data: Vec<u8>) -> usize {
+    pub fn put(&mut self, path: &[u8], kind: u8, mode: u32, data: Rc<Vec<u8>>) -> usize {
+        self.put_rc(path, kind, mode, data)
+    }
+    pub fn put_rc(&mut self, path: &[u8], kind: u8, mode: u32, data: Rc<Vec<u8>>) -> usize {
         self.white.remove(path);
         let p = path.to_vec();
         if let Some(&i) = self.idx.get(&p) { self.nodes[i].kind = kind; self.nodes[i].mode = mode; self.nodes[i].data = data; return i; }
@@ -333,7 +337,7 @@ impl Tree {
             if par == cur { break; }
             if !self.idx.contains_key(&par) {
                 let pi = self.nodes.len();
-                self.nodes.push(Node { path: par.clone(), kind: K_DIR, mode: 0o040755, data: Vec::new() });
+                self.nodes.push(Node { path: par.clone(), kind: K_DIR, mode: 0o040755, data: Rc::new(Vec::new()) });
                 self.idx.insert(par.clone(), pi);
             }
             cur = par;
@@ -425,15 +429,15 @@ fn apply_tar(tree: &mut Tree, tar: &[u8]) {
         let data = if data_st + size <= tar.len() { &tar[data_st..data_st + size] } else { &[][..] };
         if !(base.starts_with(b".wh.")) {
             match typeflag {
-                b'5' | b'1' if typeflag == b'5' => { tree.put(&path, K_DIR, mode | 0o040000, Vec::new()); }
-                b'0' | 0 => { tree.put(&path, K_FILE, mode | 0o100000, data.to_vec()); }
+                b'5' | b'1' if typeflag == b'5' => { tree.put(&path, K_DIR, mode | 0o040000, Rc::new(Vec::new())); }
+                b'0' | 0 => { tree.put(&path, K_FILE, mode | 0o100000, Rc::new(data.to_vec())); }
                 b'2' => {
                     let link = cstr(&h[157..257]);
-                    tree.put(&path, K_SYM, mode | 0o120000, link);
+                    tree.put(&path, K_SYM, mode | 0o120000, Rc::new(link));
                 }
                 b'1' => {
                     let link = norm(&cstr(&h[157..257]));
-                    let src = tree.idx.get(&link).map(|&i| tree.nodes[i].data.clone()).unwrap_or_default();
+                    let src: Rc<Vec<u8>> = tree.idx.get(&link).map(|&i| tree.nodes[i].data.clone()).unwrap_or_else(|| Rc::new(Vec::new()));
                     tree.put(&path, K_FILE, mode | 0o100000, src);
                 }
                 _ => {}
@@ -444,71 +448,124 @@ fn apply_tar(tree: &mut Tree, tar: &[u8]) {
 }
 
 /// Pack the tree as CUBEIMG1 into `out`; returns the byte length or 0.
-fn pack_tree(tree: &Tree, out: &mut [u8]) -> usize {
-    let n = tree.idx.len() + 1;
+pub fn pack_tree(tree: &Tree, out: &mut [u8]) -> usize {
+    // Entries in path order ("/" included from the tree).
+    let items: Vec<(&Vec<u8>, usize)> = tree.idx.iter().map(|(p, &i)| (p, i)).collect();
+    let n = items.len();
     let table_off = 32usize;
     let path_off = (table_off + n * 24 + 7) & !7;
     let mut paths: Vec<u8> = Vec::new();
     let mut poffs: Vec<(u32, u32)> = Vec::new();
-    let mut items: Vec<(&Vec<u8>, usize)> = Vec::new();
-    for (p, &i) in tree.idx.iter() { items.push((p, i)); }
     for (p, _) in items.iter() {
         poffs.push(((path_off + paths.len()) as u32, p.len() as u32));
         paths.extend_from_slice(p);
     }
     let data_off = (path_off + paths.len() + 7) & !7;
-    let total_data: usize = items.iter().map(|&(_, i)| tree.nodes[i].data.len()).sum();
-    let total = data_off + total_data;
+    // Deduplicate hardlinked data: nodes sharing the same Rc buffer (same
+    // pointer) reuse one data_off, so the image stores each inode once.
+    let mut seen: BTreeMap<usize, (u32, u32)> = BTreeMap::new(); // rc ptr -> (off, len)
+    let mut doffs: Vec<u32> = Vec::with_capacity(n);
+    let mut lens: Vec<u32> = Vec::with_capacity(n);
+    let mut write_blob: Vec<bool> = Vec::with_capacity(n);
+    let mut doff = data_off as u32;
+    for &(_, i) in items.iter() {
+        let nd = &tree.nodes[i];
+        let sz = nd.data.len() as u32;
+        if sz > 0 {
+            let key = Rc::as_ptr(&nd.data) as usize;
+            if let Some(&(off, l)) = seen.get(&key) {
+                doffs.push(off); lens.push(l); write_blob.push(false);
+                continue;
+            }
+            seen.insert(key, (doff, sz));
+            doffs.push(doff); lens.push(sz); write_blob.push(true);
+            doff = doff.checked_add(sz).unwrap_or(doff);
+        } else {
+            doffs.push(doff); lens.push(0); write_blob.push(false);
+        }
+    }
+    let total = doff as usize;
     if total > out.len() { return 0; }
-    // Header.
     out[0..8].copy_from_slice(b"CUBEIMG1");
     out[8..12].copy_from_slice(&(n as u32).to_le_bytes());
     out[12..16].copy_from_slice(&(table_off as u32).to_le_bytes());
     out[16..20].copy_from_slice(&(data_off as u32).to_le_bytes());
     out[20..24].copy_from_slice(&0u32.to_le_bytes());
     out[24..32].copy_from_slice(&0u64.to_le_bytes());
-    let mut o = 32usize;
-    let mut doff = data_off as u32;
-    // Root entry first.
-    {
-        let root = tree.idx.get(b"/".as_slice()).copied().unwrap_or(0);
-        let nd = &tree.nodes[root];
-        let po = path_off as u32;
-        out[o..o+4].copy_from_slice(&po.to_le_bytes());
-        out[o+4..o+8].copy_from_slice(&1u32.to_le_bytes());
-        out[o+8] = K_DIR; out[o+9] = 0; out[o+10] = 0; out[o+11] = 0;
-        out[o+12..o+16].copy_from_slice(&nd.mode.to_le_bytes());
-        out[o+16..o+20].copy_from_slice(&0u32.to_le_bytes());
-        out[o+20..o+24].copy_from_slice(&doff.to_le_bytes());
-        o += 24;
-    }
-    for (k, &(p, idx)) in items.iter().enumerate() {
+    for (k, &(_, idx)) in items.iter().enumerate() {
         let nd = &tree.nodes[idx];
+        let o = table_off + k * 24;
         let (po, pl) = poffs[k];
         out[o..o+4].copy_from_slice(&po.to_le_bytes());
         out[o+4..o+8].copy_from_slice(&pl.to_le_bytes());
         out[o+8] = nd.kind; out[o+9] = 0; out[o+10] = 0; out[o+11] = 0;
         out[o+12..o+16].copy_from_slice(&nd.mode.to_le_bytes());
-        out[o+16..o+20].copy_from_slice(&(nd.data.len() as u32).to_le_bytes());
-        out[o+20..o+24].copy_from_slice(&doff.to_le_bytes());
-        o += 24;
-        doff += nd.data.len() as u32;
-        let _ = p;
+        out[o+16..o+20].copy_from_slice(&lens[k].to_le_bytes());
+        out[o+20..o+24].copy_from_slice(&doffs[k].to_le_bytes());
     }
-    // paths
-    if path_off + paths.len() <= out.len() {
-        out[path_off..path_off + paths.len()].copy_from_slice(&paths);
-    }
-    // root path "/"
-    if path_off < out.len() { out[path_off] = b'/'; }
-    // data
-    let mut dp = data_off;
-    for &(_, idx) in items.iter() {
-        let d = &tree.nodes[idx].data;
-        if dp + d.len() <= out.len() { out[dp..dp + d.len()].copy_from_slice(d); }
-        dp += d.len();
+    if path_off + paths.len() <= out.len() { out[path_off..path_off + paths.len()].copy_from_slice(&paths); }
+    let mut written: BTreeSet<usize> = BTreeSet::new();
+    for (k, &(_, idx)) in items.iter().enumerate() {
+        if !write_blob[k] { continue; }
+        let key = Rc::as_ptr(&tree.nodes[idx].data) as usize;
+        if !written.insert(key) { continue; }
+        let d: &Vec<u8> = &tree.nodes[idx].data;
+        let dp = doffs[k] as usize;
+        if dp + d.len() <= out.len() { out[dp..dp + d.len()].copy_from_slice(&d[..]); }
     }
     total
+}
+
+/// Parse a CUBEIMG1 image back into a Tree (for the builder). Returns None on
+/// malformed input.
+pub fn parse_cubeimg(b: &[u8]) -> Option<Tree> {
+    if b.len() < 32 || &b[0..8] != b"CUBEIMG1" { return None; }
+    let n = u32::from_le_bytes([b[8], b[9], b[10], b[11]]) as usize;
+    let tbl = u32::from_le_bytes([b[12], b[13], b[14], b[15]]) as usize;
+    if tbl + n * 24 > b.len() || n > 200_000 { return None; }
+    let mut t = Tree::new();
+    // Hardlinked entries share (data_off, size): share one Rc allocation.
+    let mut shared: BTreeMap<(usize, usize), Rc<Vec<u8>>> = BTreeMap::new();
+    for i in 0..n {
+        let o = tbl + i * 24;
+        let po = u32::from_le_bytes([b[o],b[o+1],b[o+2],b[o+3]]) as usize;
+        let pl = u32::from_le_bytes([b[o+4],b[o+5],b[o+6],b[o+7]]) as usize;
+        let kind = b[o + 8];
+        let mode = u32::from_le_bytes([b[o+12],b[o+13],b[o+14],b[o+15]]);
+        let sz = u32::from_le_bytes([b[o+16],b[o+17],b[o+18],b[o+19]]) as usize;
+        let dof = u32::from_le_bytes([b[o+20],b[o+21],b[o+22],b[o+23]]) as usize;
+        if po + pl > b.len() || dof + sz > b.len() { return None; }
+        let path = norm(&b[po..po + pl]);
+        let key = (dof, sz);
+        let data: Rc<Vec<u8>> = if let Some(rc) = shared.get(&key) {
+            rc.clone()
+        } else {
+            let rc = Rc::new(b[dof..dof + sz].to_vec());
+            if sz > 0 { shared.insert(key, rc.clone()); }
+            rc
+        };
+        t.put(&path, kind, mode, data);
+    }
+    Some(t)
+}
+
+/// Pack a Tree into a fresh Vec<u8>.
+pub fn pack_tree_vec(tree: &Tree) -> Option<Vec<u8>> {
+    let paths: usize = tree.idx.keys().map(|p| p.len()).sum();
+    // Unique data bytes only (hardlinked nodes share one Rc buffer).
+    let mut uniq: BTreeSet<usize> = BTreeSet::new();
+    let mut data = 0usize;
+    for &i in tree.idx.values() {
+        let nd = &tree.nodes[i];
+        if nd.data.is_empty() { continue; }
+        if uniq.insert(Rc::as_ptr(&nd.data) as usize) { data += nd.data.len(); }
+    }
+    let cap = 32 + (tree.idx.len() + 1) * 24 + paths + 64 + data + 4096;
+    let mut v = alloc::vec![0u8; cap];
+    let n = pack_tree(tree, &mut v);
+    if n == 0 { e::console_write(b"[pk] zero\n"); return None; }
+    v.truncate(n);
+    Some(v)
 }
 
 // ---------------------------------------------------------------- pull ------
@@ -573,13 +630,13 @@ fn pull_image(ip: u32, port: u16, repo: &[u8], reference: &[u8]) -> PullResult {
     // 4) run config files
     let mut cmd = Vec::new();
     for a in r.argv.iter() { cmd.extend_from_slice(a); cmd.push(0); }
-    tree.put(b"/etc/cube/cmd", K_FILE, 0o100644, cmd);
+    tree.put(b"/etc/cube/cmd", K_FILE, 0o100644, Rc::new(cmd));
     let mut env = Vec::new();
     for ev in r.env.iter() { env.extend_from_slice(ev); env.push(0); }
-    tree.put(b"/etc/cube/env", K_FILE, 0o100644, env);
+    tree.put(b"/etc/cube/env", K_FILE, 0o100644, Rc::new(env));
     let mut wd = r.workdir.clone(); wd.push(0);
-    tree.put(b"/etc/cube/workdir", K_FILE, 0o100644, wd);
-    tree.put(b"/tmp", K_DIR, 0o041777, Vec::new());
+    tree.put(b"/etc/cube/workdir", K_FILE, 0o100644, Rc::new(wd));
+    tree.put(b"/tmp", K_DIR, 0o041777, Rc::new(Vec::new()));
     // 5) pack
     let mut size_buf = Vec::new();
     size_buf.resize(16, 0);

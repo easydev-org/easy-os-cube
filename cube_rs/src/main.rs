@@ -30,10 +30,12 @@ use alloc::vec::Vec;
 
 #[path = "registry.rs"]
 mod registry;
+#[path = "builder.rs"]
+mod builder;
 
 // Bump allocator for alloc::vec in no_std.
 struct Bump;
-static mut HEAP: [u8; 16 << 20] = [0; 16 << 20];
+static mut HEAP: [u8; 32 << 20] = [0; 32 << 20];
 static NEXT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 unsafe impl core::alloc::GlobalAlloc for Bump {
     unsafe fn alloc(&self, layout: core::alloc::Layout) -> *mut u8 {
@@ -41,7 +43,7 @@ unsafe impl core::alloc::GlobalAlloc for Bump {
         let cur = NEXT.load(core::sync::atomic::Ordering::Relaxed);
         let aligned = (cur + layout.align() - 1) & !(layout.align() - 1);
         let end = aligned + layout.size();
-        if end > (16 << 20) { return core::ptr::null_mut(); }
+        if end > (32 << 20) { return core::ptr::null_mut(); }
         NEXT.store(end, core::sync::atomic::Ordering::Relaxed);
         base.add(aligned)
     }
@@ -51,6 +53,7 @@ unsafe impl core::alloc::GlobalAlloc for Bump {
 static ALLOC: Bump = Bump;
 
 include!(concat!(env!("OUT_DIR"), "/cube_embed.rs"));
+// (IMAGEFS_ELF / LINUXSERVER_ELF are read by builder::run_step via crate::)
 
 const UP: u64 = 0xC0_C0_01;
 const BAD: u64 = 0xC0_C0_FF;
@@ -117,6 +120,14 @@ impl e::Server for CubeServer {
     fn handle(&mut self, req: e::Request) -> e::Action {
         let r: Result<u64, u32> = match req.op {
             SVC if SVC == SOP_VER => Ok(1),
+            SVC if SVC == 0x120 => {
+                // Dockerfile builder session: build an image from base + Dockerfile.
+                let out_slot = e::cap_slot_named(e::CAP_REGION, b"cube-out")
+                    .or_else(|| e::cap_slot_named(e::CAP_SHAREDPAGE, b"cube-out"));
+                let up_slot = e::cap_slot_named(e::CAP_REGION, b"cube-upper")
+                    .or_else(|| e::cap_slot_named(e::CAP_SHAREDPAGE, b"cube-upper"));
+                builder::build_handle(req.data.as_ref().map(|b| b.as_slice()), out_slot, up_slot)
+            }
             SVC if SVC == 0x111 || SVC == 0x110 => {
                 // registry session: pull an image into the caller's cube-out region
                 let out_slot = e::cap_slot_named(e::CAP_REGION, b"cube-out")
