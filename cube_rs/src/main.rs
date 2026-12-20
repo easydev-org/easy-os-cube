@@ -783,6 +783,10 @@ fn main() -> ! {
         FREE_LIST = blk;
     }
     e::log(UP);
+    // Snapshot the startup-page env NOW: the first SharedRegion mapped into this
+    // task lands at REGION_VA_BASE + 1*256MiB == STARTUP_VA and would clobber
+    // the startup page mapping later (e.g. when TLS creates its SharedBuffer).
+    crate::tls::capture_startup_env();
     // Image shared region handed to the runtime (by init / the zone manager).
     // A container-runtime instance gets `cube-image`; a registry-only instance
     // gets `cube-out` instead (and pulls images into it).

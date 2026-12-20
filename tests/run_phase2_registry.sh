@@ -7,6 +7,12 @@
 #   /v2/<repo>/blobs/<digest>                  (config + gzipped layer)
 # from a previously imported OCI image (e.g. /tmp/oci_busybox).
 #
+# TLS / real registry: set REG_REPO=library/busybox and CUBE_PULL_REQ to lines
+# "endpoint / optional proxy=ip:port / repo:tag". A China mirror such as
+# https://docker.m.daocloud.io:443 (or https://docker.1ms.run:443) works
+# without a proxy and is much faster than Docker Hub from here:
+#   CUBE_PULL_REQ=$'https://docker.m.daocloud.io:443\n@REPO@:latest\n'
+#
 # Guest (easyos KVM): launcher spawns netstack_rs (virtio-net), wires the TCP
 # terminal endpoints to cube_rs, grants it a `cube-out` SharedRegion and opens
 # a registry session: SOP_PULL_SIZE then SOP_PULL. cube_rs fetches the
@@ -265,6 +271,60 @@ CEOF
 ( cd "$OUT/w/rngd" && cargo build --release --offline 2>&1 | grep -E "^error" -A6 | head -20 || true )
 [ -x "$OUT/w/rngd/target/$TGT/release/rngd" ] || { echo "rngd build failed"; exit 1; }
 
+# Build faultmon (fault supervisor: logs fault kind/addr/rip/err and replies).
+mkdir -p "$OUT/w/faultmon/src" "$OUT/w/faultmon/.cargo"
+cat > "$OUT/w/faultmon/src/main.rs" <<'EOF'
+#![no_std]
+#![no_main]
+#![allow(unsafe_code)]
+use easyrt as e;
+fn putn(mut v: u64) { let mut b = [0u8; 20]; let mut n = 0usize; if v == 0 { b[0] = b'0'; n = 1; } while v > 0 { b[n] = b'0' + (v % 10) as u8; n += 1; v /= 10; } for i in 0..n { e::console_put(b[n - 1 - i]); } }
+fn putx(v: u64) { e::console_write(b"0x"); let mut started = false; for i in (0..16).rev() { let d = ((v >> (i * 4)) & 0xf) as u8; if d != 0 || started || i == 0 { started = true; e::console_put(if d < 10 { b'0' + d } else { b'a' + d - 10 }); } } }
+#[no_mangle]
+pub extern "C" fn main() -> ! {
+    let ep = match e::endpoint_named(b"cube-fault") { Some(x) => x, None => e::exit(1) };
+    e::console_write(b"[faultmon] up\n");
+    let mut seen = 0u64;
+    loop {
+        let mut w = [0u64; 4];
+        let n = e::recvv(ep, &mut w);
+        if n == 0 { continue; }
+        seen += 1;
+        if seen <= 8 {
+            e::console_write(b"[faultmon] kind="); putn(w[0]);
+            e::console_write(b" addr="); putx(w[1]);
+            e::console_write(b" rip="); putx(w[2]);
+            e::console_write(b" err="); putx(w[3]);
+            e::console_write(b" badge="); putn(e::msg_badge());
+            e::console_write(b"\n");
+        }
+        let _ = e::reply(0);
+    }
+}
+e::easy_entry!(main);
+EOF
+cat > "$OUT/w/faultmon/Cargo.toml" <<CEOF
+[package]
+name = "faultmon"
+version = "0.1.0"
+edition = "2021"
+[[bin]]
+name = "faultmon"
+path = "src/main.rs"
+[dependencies]
+easyrt = { path = "$EASYRT" }
+[profile.release]
+opt-level = 2
+CEOF
+cat > "$OUT/w/faultmon/.cargo/config.toml" <<'CEOF'
+[build]
+target = "x86_64-unknown-none"
+[target.x86_64-unknown-none]
+rustflags = ["-C","panic=abort","-C","relocation-model=pic","-C","opt-level=2","-C","debuginfo=0","-C","link-arg=-nostdlib","-C","link-arg=-static","-C","link-arg=-no-pie","-C","link-arg=--image-base=0x8000000000","-C","link-arg=--build-id=none"]
+CEOF
+( cd "$OUT/w/faultmon" && cargo build --release --offline 2>&1 | grep -E "^error" -A6 | head -20 || true )
+[ -x "$OUT/w/faultmon/target/$TGT/release/faultmon" ] || { echo "faultmon build failed"; exit 1; }
+
 if [ "$TINY_IMG" = "1" ]; then
   # Synthetic tiny image: a static /hello ELF + dirs, packaged as a gzipped tar layer.
   TI="$OUT/tinyimg"; mkdir -p "$TI/root"
@@ -427,6 +487,7 @@ def arr(b): return ",".join(str(x) for x in b)
 cube = open(os.path.join(out, "w/cube/target/x86_64-unknown-none/release/cube"), "rb").read()
 netstack = open(os.path.join(out, "w/netstack/target/x86_64-unknown-none/release/netstack"), "rb").read()
 rngd = open(os.path.join(out, "w/rngd/target/x86_64-unknown-none/release/rngd"), "rb").read()
+faultmon = open(os.path.join(out, "w/faultmon/target/x86_64-unknown-none/release/faultmon"), "rb").read()
 boot_unix = os.environ.get("CUBE_BOOT_UNIX") or str(int(__import__("time").time()))
 src = r'''#![no_std]
 #![no_main]
@@ -435,6 +496,7 @@ use easyrt as e;
 const CUBE_ELF: &[u8] = &[CUBE];
 const NETSTACK_ELF: &[u8] = &[NETSTACK];
 const RNGD_ELF: &[u8] = &[RNGD];
+const FAULTMON_ELF: &[u8] = &[FAULTMON];
 const BOOT_UNIX: &[u8] = b"CUBE_BOOT_UNIX=@BOOTUNIX@";
 const PORT: u64 = @PORT@;
 const REPO: &[u8] = b"@REPO@";
@@ -535,6 +597,13 @@ fn main() -> ! {
     let _ = e::cap_copy_named(out_rgn, cpid as usize, e::CAP_READ | e::CAP_WRITE, b"cube-out");
     let _ = e::cap_copy_named(ctl2, cpid as usize, e::CAP_SEND | e::CAP_RECV | e::CAP_GRANT, b"cube-ctl");
     if let Some(sp) = e::build_startup_page(&[b"cube"], &[BOOT_UNIX], &[]) { let _ = e::map_into(cpid as usize, sp, e::STARTUP_VA); }
+    // fault supervisor for cube
+    let fep = match e::create_endpoint(e::CAP_SEND | e::CAP_RECV | e::CAP_GRANT) { Some(x) => x, None => e::exit(1) };
+    let fpid = match e::spawn_suspended(FAULTMON_ELF) { Some(p) => p, None => e::exit(1) };
+    let _ = e::cap_copy_named(fep, fpid as usize, e::CAP_RECV, b"cube-fault");
+    if let Some(sp) = e::build_startup_page(&[b"faultmon"], &[], &[]) { let _ = e::map_into(fpid as usize, sp, e::STARTUP_VA); }
+    let _ = e::start_task(fpid);
+    if !e::set_fault_endpoint(cpid, Some(fep)) { e::console_write(b"[p2] fault ep fail\n"); }
     let _ = e::start_task(cpid);
     e::console_write(b"[p2] cube started\n");
     e::sleep(250);
@@ -609,7 +678,7 @@ bundle = struct.pack("<I", len(run_args))
 for a in run_args:
     ab = a.encode(); bundle += struct.pack("<I", len(ab)) + ab
 src = src.replace("@RUNBUNDLE@", ",".join(str(x) for x in bundle))
-src = src.replace("[RNGD]", "[" + arr(rngd) + "]").replace("@BOOTUNIX@", boot_unix)
+src = src.replace("[RNGD]", "[" + arr(rngd) + "]").replace("[FAULTMON]", "[" + arr(faultmon) + "]").replace("@BOOTUNIX@", boot_unix)
 open(os.path.join(out, "launch.rs"), "w").write(src)
 PY
 rustc --edition 2021 --target $TGT $CFLAGS --extern easyrt="$LIB" -o "$OUT/launch" "$OUT/launch.rs" 2>&1 | grep -E "^error" -A8 | head -30 || true

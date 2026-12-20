@@ -35,6 +35,11 @@ terminal endpoints granted by its launcher/zone manager.
 * Certificate validation: `cube_rs/src/roots.rs` embeds the Mozilla CA bundle
   (121 roots from the build host's `/etc/ssl/certs/ca-certificates.crt`, gzip +
   base64), validated with webpki (chain, signature, hostname, validity).
+* Startup-page hazard: `STARTUP_VA` (0x86_0000_0000) numerically coincides with
+  the first SharedRegion mapping (`REGION_VA_BASE + 1 * 256 MiB`), so the first
+  TLS `SharedBuffer` would overwrite the startup page in cube's address space.
+  `cube_rs` therefore snapshots the startup env (`CUBE_BOOT_UNIX`) into a static
+  at the very start of `main()` (`tls::capture_startup_env`).
 * Randomness: `getrandom` custom provider (`tls::fill_random`). It first asks
   the ring-3 **virtio-rng service** (`rngd/`, virtio-mmio device id 4) over the
   named endpoints `rng-req-send` / `rng-rep-recv` (client sends `len` with a
@@ -94,11 +99,22 @@ CUBE_PULL_RUN_OK
 PHASE2_REGISTRY_TLS_PASS
 ```
 
+China mirrors: `docker.m.daocloud.io` (realm `m.daocloud.io/auth/token`) and
+`docker.1ms.run` (realm `docker.1ms.run/openapi/v1/auth/token`, layer CDN on
+`*.mrs.1ms.run`) both work through the in-guest TLS client. `m.daocloud.io` is
+the faster/stabler choice here (no proxy needed, layer ~2s):
+
+```
+CUBE_PULL_REQ=$'https://docker.m.daocloud.io:443\n@REPO@:latest\n'
+# verified: [reg] layer 2225642 digest ok, hi, CUBE_PULL_RUN_OK,
+# PHASE2_REGISTRY_TLS_PASS
+```
+
 Run:
 
 ```
 EASYRT=... EASY_KERNEL=... QEMU_HOST=<pod> REG_REPO=library/busybox \
-CUBE_PULL_REQ=$'https://registry-1.docker.io:443\nproxy=<ip>:7890\n@REPO@:latest\n' \
+CUBE_PULL_REQ=$'https://docker.m.daocloud.io:443\n@REPO@:latest\n' \
 bash tests/run_phase2_registry.sh
 ```
 

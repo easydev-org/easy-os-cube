@@ -23,12 +23,14 @@ pub struct Resp {
 
 /// Base Unix time compiled into the image (the guest has no RTC; see module doc).
 const DEFAULT_UNIX: u64 = 1797744472;
-fn unix_now() -> u64 {
-    // Prefer the boot-time wall clock injected by the launcher via the startup
-    // page env (CUBE_BOOT_UNIX); fall back to the build epoch.
-    let mut base = option_env!("CUBE_BUILD_UNIX")
-        .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(DEFAULT_UNIX);
+/// Boot wall clock captured from the startup page at process start (before any
+/// SharedRegion mapping can overwrite STARTUP_VA; see `capture_startup_env`).
+static mut BOOT_UNIX: u64 = 0;
+
+/// Copy the launcher-injected `CUBE_BOOT_UNIX` env value out of the startup
+/// page into a static. Must be called at the very start of `main()`.
+pub fn capture_startup_env() {
+    let mut val = 0u64;
     for i in 0..e::startup_env_count() {
         let mut tmp = [0u8; 64];
         let n = e::startup_env(i, &mut tmp);
@@ -37,9 +39,20 @@ fn unix_now() -> u64 {
             let mut b = 0u64;
             let mut ok = false;
             for &c in rest { if c.is_ascii_digit() { b = b.saturating_mul(10).saturating_add((c - b'0') as u64); ok = true; } }
-            if ok && b > 1_500_000_000 { base = b; }
+            if ok && b > 1_500_000_000 { val = b; }
         }
     }
+    unsafe { BOOT_UNIX = val; }
+}
+
+fn unix_now() -> u64 {
+    // Prefer the boot-time wall clock injected by the launcher via the startup
+    // page env (CUBE_BOOT_UNIX, captured at startup); fall back to the build epoch.
+    let mut base = option_env!("CUBE_BUILD_UNIX")
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(DEFAULT_UNIX);
+    let booted = unsafe { BOOT_UNIX };
+    if booted > 1_500_000_000 { base = booted; }
     base.saturating_add(e::clock_ns() / 1_000_000_000)
 }
 
