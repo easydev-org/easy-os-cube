@@ -207,8 +207,26 @@ image via `builder::parse_zone_info`:
 - `linux`: runs as before; if the zonefile has `INIT`, that path becomes the
   container's PID 1 (replaces the default image command when the caller greps
   with the generic `linuxserver` stub).
-- `native`: logs `runtime=native` and replies ENOTSUP (backend not yet built).
+- `native`: the native backend (`cube_rs/src/main.rs::run_native`) loads each
+  SERVICE EXEC ELF from the image tree, spawns it as an easyos task with a
+  startup page (argv) and waits for it — no linuxserver/imagefs involved.
 - `vm`: logs `runtime=vm` and replies ENOTSUP (vmm_rs not embedded yet).
+
+Verified by `tests/run_native_backend.sh` on easyos KVM: `OS easyos /
+RUNTIME native` with `COPY ... /bin/svc1 /bin/svc2` and two SERVICE blocks
+(`EXEC /bin/svc1`, `EXEC /bin/svc2`) builds an image of ~1.4 MB and the
+native backend spawns both easyos ELFs directly:
+
+```
+[builder] COPY -> 1 entries
+[cube-run] native service svc1 tid=4
+[cube-run] native service svc2 tid=5
+NATIVE_SVC1_OK
+NATIVE_SVC2_OK
+[native] run word=0
+NATIVE_OK
+NATIVE_BACKEND_PASS
+```
 
 Verified by `tests/run_zonefile_build.sh` on easyos KVM: a zonefile with
 `OS linux / ENV / WORKDIR / COPY / INIT /bin/unit-init / SERVICE sshd (PROVIDES
@@ -216,7 +234,7 @@ ssh WANTS log PUBLISH 2222:22) / SERVICE logd (PROVIDES log)` builds a
 4.4 MB image and the container runs `INIT`:
 `[builder] COPY -> 1 entries`, `INIT_PID1_OK`, `ZONEFILE_OK`.
 
-Remaining: native and vm runtime backends, multi-stage `STAGE`/`COPY --from`,
+Remaining: vm runtime backend (vmm_rs), multi-stage `STAGE`/`COPY --from`,
 pulling `FROM` directly from the registry session, and orchestrator/cubectl.
 
 1. parse the new keywords (`ZONEFILE/OS/RUNTIME/ARCH/QUOTA/INIT/SERVICE` block,

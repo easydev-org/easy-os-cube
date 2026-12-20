@@ -125,6 +125,12 @@ fn json_array_words(a: &[u8]) -> Vec<Vec<u8>> {
     out
 }
 
+fn find_sub(h: &[u8], n: &[u8]) -> Option<usize> {
+    if n.is_empty() || h.len() < n.len() { return None; }
+    for i in 0..=(h.len()-n.len()) { if &h[i..i+n.len()] == n { return Some(i); } }
+    None
+}
+
 /// JSON-string-escape a byte string (for writing OCI config.json).
 fn jstr(s: &[u8]) -> Vec<u8> {
     let mut o = alloc::vec![b'"'];
@@ -639,7 +645,8 @@ pub struct ZoneInfo {
     pub os: Vec<u8>,
     pub runtime: Vec<u8>,
     pub init: Vec<u8>,
-    pub services: alloc::vec::Vec<(Vec<u8>, Vec<u8>, bool)>,
+    /// services: (name, exec argv, persist)
+    pub services: alloc::vec::Vec<(Vec<u8>, alloc::vec::Vec<Vec<u8>>, bool)>,
 }
 pub fn parse_zone_info(img: &[u8]) -> Option<ZoneInfo> {
     let tree = registry::parse_cubeimg(img)?;
@@ -665,7 +672,8 @@ pub fn parse_zone_info(img: &[u8]) -> Option<ZoneInfo> {
     if let Some(o) = str_after(&txt, b"\"os\"") { z.os = o; }
     if let Some(r) = str_after(&txt, b"\"runtime\"") { z.runtime = r; }
     if let Some(it) = str_after(&txt, b"\"init\"") { z.init = it; }
-    // services array: scan for occurrences of {"name":" ... "exec":["<first>" and "persist":true/false
+    // services array: scan each object starting at {"name":"..."} and decode
+    // its name, exec argv and persist flag (balanced-brace object span).
     let mut i = 0usize;
     while i + 8 < txt.len() {
         if &txt[i..i+8] == b"{\"name\":" {
@@ -675,15 +683,43 @@ pub fn parse_zone_info(img: &[u8]) -> Option<ZoneInfo> {
             let ns = j;
             while j < txt.len() && txt[j] != b'"' { j += 1; }
             let name = txt[ns..j].to_vec();
-            let rest = &txt[j..txt.len().min(j + 512)];
-            let exec0 = str_after(rest, b"\"exec\"").map(|e| {
-                // exec is an array: second string after the key
-                let k = e.len();
-                let _ = k; e
-            }).unwrap_or_default();
-            let persist = str_after(rest, b"\"persist\"").map(|v| v == b"true").unwrap_or(false);
-            if !name.is_empty() { z.services.push((name, exec0, persist)); }
-            i = j;
+            // object span
+            let mut depth = 0i32; let mut k = i; let mut end = txt.len();
+            while k < txt.len() {
+                if txt[k] == b'{' { depth += 1; }
+                else if txt[k] == b'}' { depth -= 1; if depth == 0 { end = k + 1; break; } }
+                k += 1;
+            }
+            let obj = &txt[i..end];
+            // exec array: "exec":[ "a", "b" ]
+            let mut exec: alloc::vec::Vec<Vec<u8>> = alloc::vec::Vec::new();
+            if let Some(p) = find_sub(obj, b"\"exec\":") {
+                let mut q = p + 7;
+                while q < obj.len() && obj[q] != b'[' { q += 1; }
+                q += 1;
+                let mut expect_str = true;
+                while q < obj.len() && obj[q] != b']' {
+                    if expect_str {
+                        while q < obj.len() && obj[q] != b'"' && obj[q] != b']' { q += 1; }
+                        if q >= obj.len() || obj[q] == b']' { break; }
+                        q += 1;
+                        let st = q;
+                        while q < obj.len() && obj[q] != b'"' {
+                            if obj[q] == b'\\' { q += 1; }
+                            q += 1;
+                        }
+                        exec.push(obj[st..q].to_vec());
+                        q += 1;
+                        expect_str = false;
+                    } else {
+                        if obj[q] == b',' { expect_str = true; }
+                        q += 1;
+                    }
+                }
+            }
+            let persist = str_after(obj, b"\"persist\"").map(|v| v == b"true").unwrap_or(false);
+            if !name.is_empty() { z.services.push((name, exec, persist)); }
+            i = end;
         } else { i += 1; }
     }
     Some(z)

@@ -105,6 +105,36 @@ fn run_container(argv: &[Vec<u8>]) -> u64 {
     if code < 0 { u64::MAX } else { code as u64 }
 }
 
+/// Native runtime backend (Phase Z): execute easyos ELF services from the image
+/// directly, with no ABI translation layer (no linuxserver / imagefs).
+///
+/// The zone descriptor's SERVICES are loaded from the image tree by path and
+/// spawned as easyos tasks (each gets a startup page with its argv). Services
+/// are started in declaration order; cube_rs waits for them (persistent ones
+/// are kept alive until exit). Returns the exit code of the last non-persistent
+/// service (0 if none).
+fn run_native(services: &[(Vec<u8>, Vec<Vec<u8>>, bool)]) -> u64 {
+    let img = image_bytes().unwrap_or(&[]);
+    let tree = match crate::registry::parse_cubeimg(img) { Some(t) => t, None => return u64::MAX };
+    if services.is_empty() { e::console_write(b"[cube-run] runtime=native: no services in zonefile\n"); return 0; }
+    let mut tids: Vec<usize> = alloc::vec::Vec::new();
+    for (name, exec, _persist) in services.iter() {
+        if exec.is_empty() { e::console_write(b"[cube-run] native service without EXEC\n"); continue; }
+        let path = crate::registry::norm(&exec[0]);
+        let &idx = match tree.idx.get(&path) { Some(i) => i, None => { e::console_write(b"[cube-run] native: missing "); e::console_write(&path); e::console_write(b"\n"); continue; } };
+        let elf = tree.nodes[idx].data.clone();
+        let pid = match e::spawn_suspended(&elf) { Some(p) => p, None => { e::console_write(b"[cube-run] native: spawn failed\n"); continue; } };
+        let args: Vec<&[u8]> = exec.iter().map(|v| v.as_slice()).collect();
+        if let Some(sp) = e::build_startup_page(&args, &[], &[]) { let _ = e::map_into(pid as usize, sp, e::STARTUP_VA); }
+        if !e::start_task(pid) { e::console_write(b"[cube-run] native: start failed\n"); continue; }
+        e::console_write(b"[cube-run] native service "); e::console_write(name); e::console_write(b" tid="); { let mut b=[0u8;20]; let mut n=0; let mut v=pid as u64; if v==0 {b[0]=b'0';n=1;} while v>0 {b[n]=b'0'+(v%10) as u8;n+=1;v/=10;} for i in 0..n { e::console_put(b[n-1-i]); } } e::console_write(b"\n");
+        tids.push(pid);
+    }
+    let mut last: i64 = 0;
+    for pid in tids { let c = e::wait(pid); if c < 0 { last = -1; } else { last = if last == 0 { c } else { last }; } }
+    if last < 0 { u64::MAX } else { last as u64 }
+}
+
 fn parse_argv(buf: &[u8]) -> Option<alloc::vec::Vec<alloc::vec::Vec<u8>>> {
     // Layout: [u32 argc] then per arg [u32 len][bytes].
     if buf.len() < 4 { return None; }
@@ -168,7 +198,10 @@ impl e::Server for CubeServer {
                         }
                         let code = match backend {
                             2 => { e::console_write(b"[cube-run] runtime=vm: vmm backend not embedded\n"); u64::MAX - 1 }
-                            1 => { e::console_write(b"[cube-run] runtime=native: native backend not implemented\n"); u64::MAX - 2 }
+                            1 => {
+                                let svcs = crate::builder::parse_zone_info(img).map(|z| z.services).unwrap_or_default();
+                                run_native(&svcs)
+                            }
                             _ => run_container(&run_argv),
                         };
                         if code == u64::MAX { Err(5) } else if code > u64::MAX - 3 { Err(95) } else { Ok(code) }
