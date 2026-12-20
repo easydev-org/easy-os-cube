@@ -316,6 +316,37 @@ class H(http.server.BaseHTTPRequestHandler):
         self.send_header("Docker-Distribution-Api-Version", "registry/2.0")
         self.end_headers()
         self.wfile.write(body)
+class D(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def handle(self):
+        try:
+            hdr = self.rfile.read(2)
+            if len(hdr) < 2: return
+            ln = int.from_bytes(hdr, "big")
+            q = self.rfile.read(ln)
+            # answer: echo header with 1 answer, copy question, A 10.0.2.2
+            tid = q[0:2]; flags = b"\x81\x80"
+            qd = q[4:6]
+            # find end of question name
+            i = 12
+            while i < len(q) and q[i] != 0:
+                i += 1 + q[i]
+            i += 1 + 4
+            question = q[12:i]
+            ans = b"\xc0\x0c" + b"\x00\x01\x00\x01" + b"\x00\x00\x00\x3c" + b"\x00\x04" + bytes([10,0,2,2])
+            resp = tid + flags + qd + b"\x00\x01\x00\x00\x00\x00" + question + ans
+            self.wfile.write(len(resp).to_bytes(2, "big") + resp)
+        except Exception:
+            pass
+class T(socketserver.TCPServer):
+    allow_reuse_address = True
+    def get_request(self):
+        sock, addr = super().get_request()
+        return sock, addr
+import threading
+dsrv = socketserver.TCPServer(("127.0.0.1", M["port"] + 1000), D)
+dsrv.allow_reuse_address = True
+threading.Thread(target=dsrv.serve_forever, daemon=True).start()
 socketserver.TCPServer.allow_reuse_address = True
 srv = socketserver.TCPServer(("127.0.0.1", M["port"]), H)
 srv.serve_forever()
@@ -330,6 +361,22 @@ json.dump(m, open(os.path.join(out, "reg_map.json"), "w"))
 PY
 python3 "$OUT/registry_host.py" "$OUT" "$REPO" > "$OUT/host.log" 2>&1 &
 HP=$!
+RHP=""
+if [ -n "${QEMU_HOST:-}" ]; then
+  # QEMU runs in another container/pod: its slirp 10.0.2.2 is that pod's loopback,
+  # so run the registry mirror there too.
+  export KUBECONFIG="${KUBECONFIG:-/root/.kube/config}"
+  timeout 30 kubectl -n sandbox exec "$QEMU_HOST" -- mkdir -p /tmp/q_reg >/dev/null 2>&1
+  timeout 30 kubectl -n sandbox cp "$OUT/registry_host.py" "$QEMU_HOST:/tmp/q_reg/registry_host.py" >/dev/null 2>&1
+  timeout 30 kubectl -n sandbox cp "$OUT/reg_map.json" "$QEMU_HOST:/tmp/q_reg/reg_map.json" >/dev/null 2>&1
+  rm -rf "$OUT/qsrc"; mkdir -p "$OUT/qsrc/root"
+  cp "$SRC_IMG/config.json" "$SRC_IMG"/layer*.tar "$OUT/qsrc/root/" 2>/dev/null || true
+  timeout 60 kubectl -n sandbox cp "$OUT/qsrc/root" "$QEMU_HOST:/tmp/q_reg/root" >/dev/null 2>&1
+  timeout 30 kubectl -n sandbox exec "$QEMU_HOST" -- python3 -c "import json; m=json.load(open('/tmp/q_reg/reg_map.json')); m['src']='/tmp/q_reg/root'; json.dump(m, open('/tmp/q_reg/reg_map.json','w'))" >/dev/null 2>&1
+  timeout 60 kubectl -n sandbox exec "$QEMU_HOST" -- bash -c 'cd /tmp/q_reg && nohup python3 registry_host.py /tmp/q_reg library/testimg > /tmp/q_reg/host.log 2>&1 & echo started' 2>&1 | tail -1
+  RHP=1
+  sleep 1
+fi
 sleep 1
 
 if [ "${TINY_IMG:-0}" = "1" ]; then
@@ -411,7 +458,7 @@ fn main() -> ! {
     let rep_ep = match e::create_endpoint(e::CAP_SEND | e::CAP_RECV | e::CAP_GRANT) { Some(s) => s, None => e::exit(1) };
     let rep_id = e::cap_objid(rep_ep).unwrap_or(0);
     let sess = match e::ClientSession::open(ctl_id, rep_id) { Some(s) => s, None => { e::console_write(b"[p2] open fail\n"); e::exit(1) } };
-    let buf = match e::SharedBuffer::create(256) { Some(mut b) => { let req: &[u8] = b"10.0.2.2:@PORT@\n@REPO@:latest\n"; b.as_mut_slice()[..req.len()].copy_from_slice(req); b }, None => e::exit(1) };
+    let buf = match e::SharedBuffer::create(256) { Some(mut b) => { let req: &[u8] = b"ip:port\ndns=ip:port\nhost=registry.test\n@REPO@:latest\n"; b.as_mut_slice()[..req.len()].copy_from_slice(req); b }, None => e::exit(1) };
     let sz = sess.call_buffer(0x111, &[], &buf);
     e::console_write(b"[p2] pull size="); putn(sz); e::console_write(b"\n");
     if sz == 0 || sz & (1u64 << 63) != 0 || sz > out_pages * 4096 { e::console_write(b"[p2] PULL_SIZE_FAIL\n"); e::exit(1); }
@@ -465,6 +512,7 @@ static ALLOC: Bump = Bump;
 e::easy_entry!(main);
 '''
 src = src.replace("[CUBE]", "[" + arr(cube) + "]").replace("[NETSTACK]", "[" + arr(netstack) + "]").replace("@PORT@", str(port)).replace("@REPO@", repo)
+src = src.replace("ip:port\\ndns=ip:port", "10.0.2.2:" + str(port) + "\\ndns=10.0.2.2:" + str(port + 1000))
 bundle = struct.pack("<I", len(run_args))
 for a in run_args:
     ab = a.encode(); bundle += struct.pack("<I", len(ab)) + ab
@@ -493,6 +541,9 @@ kill $QP 2>/dev/null || true
 pkill -P $QP 2>/dev/null || true
 wait $QP 2>/dev/null || true
 kill -9 $HP 2>/dev/null || true
+if [ -n "${QEMU_HOST:-}" ]; then
+  timeout 20 kubectl -n sandbox exec "$QEMU_HOST" -- bash -c 'pkill -f "python3 registry_host.py" 2>/dev/null; true' >/dev/null 2>&1 || true
+fi
 tr -d '\000\r' < "$LOG" | grep -vE "^\[mk\]" | tail -20
 if [ "$FOUND" = "1" ]; then
   echo "PHASE2_REGISTRY_PASS"

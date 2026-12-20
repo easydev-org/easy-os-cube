@@ -497,18 +497,42 @@ fn fs_open(path: &[u8], flags: i32) -> Result<usize, i64> {
     }
 }
 
+// ---- per-process context for /proc synthesis (set before fs_open by the syscall layer) ----
+static mut PROC_PID: u64 = 1;
+static mut PROC_PPID: u64 = 0;
+static mut PROC_TID: u64 = 1;
+static mut PROC_CWD: Option<Vec<u8>> = None;
+static mut PROC_ARGV0: Option<Vec<u8>> = None;
+pub fn set_proc_ctx(pid: u64, ppid: u64, tid: u64, cwd: &[u8], argv0: &[u8]) {
+    unsafe {
+        PROC_PID = pid; PROC_PPID = ppid; PROC_TID = tid;
+        PROC_CWD = Some(cwd.to_vec()); PROC_ARGV0 = Some(argv0.to_vec());
+    }
+}
+fn num_bytes(mut v: u64, out: &mut Vec<u8>) {
+    let mut b = [0u8; 20]; let mut n = 0usize;
+    if v == 0 { b[0] = b'0'; n = 1; }
+    while v > 0 { b[n] = b'0' + (v % 10) as u8; n += 1; v /= 10; }
+    for i in (0..n).rev() { out.push(b[i]); }
+}
+
 // ---- /proc synthesis (Phase 4) ----
 // Minimal procfs: /proc/self/{status,stat,cmdline,cwd,exe}, /proc/{pid}/... and
 // /proc/self/maps, /proc/self/fd, /proc/mounts, /proc/cpuinfo, /proc/meminfo.
 // Content is generated on open (static snapshot in the upper layer).
 fn proc_read_file(path: &[u8]) -> Option<Vec<u8>> {
-    // Resolve /proc/self or /proc/<pid> to "self".
+    let (pid, ppid, tid, cwd, argv0) = unsafe {
+        (PROC_PID, PROC_PPID, PROC_TID,
+         PROC_CWD.clone().unwrap_or_else(|| b"/".to_vec()),
+         PROC_ARGV0.clone().unwrap_or_else(|| b"proc".to_vec()))
+    };
     let rest = path.strip_prefix(b"/proc/")?;
     let (who, tail) = match rest.iter().position(|&c| c == b'/') {
         Some(i) => (&rest[..i], &rest[i+1..]),
         None => (rest, b"".as_slice()),
     };
-    let is_pid = who == b"self" || who.iter().all(|c| c.is_ascii_digit());
+    let is_self = who == b"self";
+    let is_pid = is_self || (who.iter().all(|c| c.is_ascii_digit()) && who.len() > 0);
     if !is_pid {
         return match rest {
             b"mounts" => Some(b"proc on /proc type proc (rw,nosuid,nodev,noexec,relatime)\n".to_vec()),
@@ -518,14 +542,38 @@ fn proc_read_file(path: &[u8]) -> Option<Vec<u8>> {
             _ => None,
         };
     }
+    // Only the reading process's own pid is known in detail; other numeric pids
+    // are synthesized with the current values as a placeholder.
+    let mut s: Vec<u8> = Vec::new();
     match tail {
-        b"status" => Some(b"Name:\tproc\nState:\tR (running)\nPid:\t1\nPPid:\t0\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nThreads:\t1\nVmSize:\t  4096 kB\nVmRSS:\t  1024 kB\n".to_vec()),
-        b"stat" => Some(b"1 (proc) R 0 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 1 0 0 0\n".to_vec()),
-        b"cmdline" => Some(Vec::new()),
-        b"cwd" | b"exe" | b"root" => Some(b"/\0".to_vec()),
+        b"status" => {
+            s.extend_from_slice(b"Name:\t"); s.extend_from_slice(&argv0); s.push(b'\n');
+            s.extend_from_slice(b"State:\tR (running)\nPid:\t"); num_bytes(pid, &mut s);
+            s.extend_from_slice(b"\nPPid:\t"); num_bytes(ppid, &mut s);
+            s.extend_from_slice(b"\nTgid:\t"); num_bytes(pid, &mut s);
+            s.extend_from_slice(b"\nThreads:\t1\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nVmSize:\t  4096 kB\nVmRSS:\t  1024 kB\n");
+            Some(s)
+        }
+        b"stat" => {
+            s.extend_from_slice(&argv0); s.extend_from_slice(b" (proc) R 0 ");
+            num_bytes(pid, &mut s); s.push(b' ');
+            num_bytes(pid, &mut s);
+            s.extend_from_slice(b" 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 1 0 0 0\n");
+            Some(s)
+        }
+        b"cmdline" => {
+            // argv0 NUL-terminated (only argv[0] is tracked).
+            s.extend_from_slice(&argv0); s.push(0);
+            Some(s)
+        }
+        b"comm" => { s.extend_from_slice(&argv0); s.push(b'\n'); Some(s) }
+        b"cwd" => { let mut v = cwd; v.push(0); Some(v) }
+        b"exe" | b"root" => { let mut v = argv0; v.push(0); Some(v) }
         b"maps" => Some(Vec::new()),
-        b"comm" => Some(b"proc\n".to_vec()),
-        _ => None,
+        b"fd" => None,
+        _ => {
+            if tail == b"fd" || tail.starts_with(b"task") { None } else { None }
+        }
     }
 }
 

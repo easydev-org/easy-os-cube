@@ -125,7 +125,62 @@ static long sc(long n,long a,long b,long c,long d,long e,long f){long r;register
 static long sl(const char*s){long n=0;while(s[n])n++;return n;}
 static void wr(const char*s){sc(1,1,(long)s,sl(s),0,0,0);}
 __asm__(".globl _start\n_start:\n xor %rbp,%rbp\n call main\n mov %eax,%edi\n mov $60,%eax\n syscall\n");
-#ifdef THREADPROBE
+#ifdef FUTEXPROBE
+static volatile int futex_word = 0;
+static volatile int woke = 0;
+static long worker(void* arg){
+  (void)arg;
+  /* wait until word == 0 (it is), then park in futex wait; main wakes us */
+  sc(202, (long)&futex_word, 0, 0, 0, 0, 0);
+  woke = 1;
+  sc(60, 0, 0, 0, 0, 0, 0);
+  for(;;){}
+}
+static volatile int done_flag = 0;
+int main(void){
+  static char stk[16384];
+  long r = sc(56, 0x100 | 0x200 | 0x400 | 0x800, (long)(stk + sizeof(stk) - 16), 0, 0, 0, 0);
+  if (r < 0) { wr("CLONE_FAIL\n"); return 1; }
+  if (r == 0) {
+    wr("T\n");
+    /* thread: park on the futex, then set done_flag and exit */
+    long q = sc(202, (long)&futex_word, 0, 0, 0, 0, 0);
+    wr("T2\n");
+    (void)q;
+    done_flag = 1;
+    sc(60, 0, 0, 0, 0, 0, 0);
+    for(;;){}
+  }
+  for (volatile long i = 0; i < 20000; i++) { sc(24,0,0,0,0,0,0); }
+  wr("M\n");
+  long w = sc(202, (long)&futex_word, 1, 1, 0, 0, 0); /* FUTEX_WAKE 1 */
+  wr("M2\n");
+  for (volatile long i = 0; i < 50000 && !done_flag; i++) { sc(24,0,0,0,0,0,0); }
+  if (done_flag && w == 1) { wr("FUTEX_OK\n"); return 0; }
+  wr("FUTEX_FAIL\n"); return 1;
+}
+#elif defined(SIGRETPROBE)
+static volatile int after = 0;
+static volatile int in_handler = 0;
+static void restorer(void){
+  sc(15, 0, 0, 0, 0, 0, 0); /* rt_sigreturn */
+}
+static void handler2(void){
+  in_handler = 1;
+  /* return normally: the return address pushed by delivery is the restorer */
+}
+int main(void){
+  char act[32]; for(int i=0;i<32;i++) act[i]=0;
+  *(unsigned long*)(act+0) = (unsigned long)&handler2;
+  *(unsigned long*)(act+16) = (unsigned long)&restorer;
+  if (sc(13, 10, (long)act, 0, 8, 0, 0) != 0) { wr("SIGACTION_FAIL\n"); return 1; }
+  sc(62, sc(39,0,0,0,0,0,0), 10, 0, 0, 0, 0);
+  /* if rt_sigreturn works, we return here after the handler */
+  after = 1;
+  wr("SIGRET_OK\n");
+  return 0;
+}
+#elif defined(THREADPROBE)
 static volatile int g_done = 0;
 static long child_fn(void* arg){ (void)arg; g_done = 1; wr("THREAD_OK\n"); sc(60,0,0,0,0,0,0); for(;;){} }
 int main(void){
@@ -172,12 +227,17 @@ gcc -static -nostdlib -no-pie -O2 -fno-builtin -fno-stack-protector -Wl,-Ttext-s
 gcc -static -nostdlib -no-pie -O2 -fno-builtin -fno-stack-protector -DSIGPROBE -Wl,-Ttext-segment=0x8000000000 -o "$PROBE_DIR/sigprobe" "$PROBE_DIR/probes.c" 2>&1 | head -5
 gcc -static -nostdlib -no-pie -O2 -fno-builtin -fno-stack-protector -DTHREADPROBE -Wl,-Ttext-segment=0x8000000000 -o "$PROBE_DIR/threadprobe" "$PROBE_DIR/probes.c" 2>&1 | head -5
 chmod +x "$PROBE_DIR/probe" "$PROBE_DIR/sigprobe" "$PROBE_DIR/threadprobe"
+gcc -static -nostdlib -no-pie -O2 -fno-builtin -fno-stack-protector -DSIGRETPROBE -Wl,-Ttext-segment=0x8000000000 -o "$PROBE_DIR/sigretprobe" "$PROBE_DIR/probes.c" 2>&1 | head -5
+gcc -static -nostdlib -no-pie -O2 -fno-builtin -fno-stack-protector -DFUTEXPROBE -Wl,-Ttext-segment=0x8000000000 -o "$PROBE_DIR/futexprobe" "$PROBE_DIR/probes.c" 2>&1 | head -5
+chmod +x "$PROBE_DIR/sigretprobe" "$PROBE_DIR/futexprobe"
 if [ -d "$ROOTFS_DIR" ]; then
   rm -rf "$OUT/rootfs"; cp -a "$ROOTFS_DIR" "$OUT/rootfs"
   mkdir -p "$OUT/rootfs/bin"
   cp "$PROBE_DIR/probe" "$OUT/rootfs/bin/probe"
   cp "$PROBE_DIR/sigprobe" "$OUT/rootfs/bin/sigprobe"
   cp "$PROBE_DIR/threadprobe" "$OUT/rootfs/bin/threadprobe"
+  cp "$PROBE_DIR/sigretprobe" "$OUT/rootfs/bin/sigretprobe"
+  cp "$PROBE_DIR/futexprobe" "$OUT/rootfs/bin/futexprobe"
   python3 "$S/tools/oci_import.py" pack --rootfs "$OUT/rootfs" --out "$OUT/test.img" >/dev/null
   IMG="$OUT/test.img"
 fi
@@ -198,6 +258,9 @@ echo "--- proc"; cat /proc/self/status | head -2; cat /proc/cpuinfo | head -1
 echo "--- epoll"; /bin/probe
 echo "--- sig"; /bin/sigprobe
 echo "--- thread"; /bin/threadprobe
+echo "--- sigret"; /bin/sigretprobe
+echo "--- futex"; /bin/futexprobe
+echo "--- proc2"; cat /proc/self/status | grep -E "^(Pid|PPid|Name):"
 echo "--- done"; echo PHASE4_OK'''
 b = bundle(["/bin/sh", "-c", SCRIPT])
 src = r'''#![no_std]

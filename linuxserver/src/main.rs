@@ -411,6 +411,10 @@ struct Proc {
     /// blocked syscall on a pipe: (fd, guest buf/ptr, len) + saved Reply cap
     pending_pipe: Option<(i32, u64, usize)>,
     pending_pipe_reply: Option<usize>,
+    /// blocked in futex(FUTEX_WAIT): (uaddr, expected, saved Reply cap)
+    futex_wait: Option<(u64, u32, usize)>,
+    /// saved user context while a signal handler runs: (rip, rsp, rflags, rdi..)
+    sig_saved: Option<[u64; 10]>,
     /// pending signal numbers to deliver (delivered at syscall return)
     sig_pending: Vec<u32>,
     /// handler addresses per signal (0 = default, 1 = ignore)
@@ -1399,7 +1403,8 @@ fn spawn_exec(path: &[u8], argv: &[Vec<u8>]) -> Option<Proc> {
         argv0: if argv.is_empty() { path.to_vec() } else { argv[0].clone() },
         wait_for: None, wait_reply: None, vdso_base: 0, cwd: b"/".to_vec(),
         pending_pipe: None, pending_pipe_reply: None,
-        sig_pending: Vec::new(), sig_handler: BTreeMap::new(), sig_restorer: b"/bin/sh".len() as u64 * 0 + 0,
+        futex_wait: None, sig_saved: None,
+        sig_pending: Vec::new(), sig_handler: BTreeMap::new(), sig_restorer: 0,
         threads: Vec::new(), is_thread: false,
     };
     if used_ldso { elf_idx = ld_idx; }
@@ -1669,6 +1674,7 @@ fn resolve_at(p: &Proc, dirfd: i64, raw: &[u8]) -> Option<Vec<u8>> {
 
 fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u64; 52]) -> Option<i64> {
     let p = &mut procs[pi];
+    set_proc_ctx(p.pid, p.parent_pid, p.tid as u64, &p.cwd, &p.argv0);
     let mut ret: i64 = -38; // -ENOSYS
     match nr {
         0 => { // read(fd, buf, len)
@@ -2454,14 +2460,436 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                 _ => { ret = 0; }
             }
         }
-        202 => { // futex
+        202 => { // futex(uaddr, op, val, ...)
             let op = a[1] & 0x7f;
             if op == 0 {
                 let mut b = [0u8; 4];
                 gread(p, a[0], &mut b);
                 let cur = u32::from_le_bytes(b);
-                if cur != a[2] as u32 { ret = -11; } else { ret = 0; }
+                if cur != a[2] as u32 { ret = -11; } else { ret = i64::MIN; } // -EAGAIN or park
+            } else if op == 1 {
+                // FUTEX_WAKE: wake up to val waiters on uaddr (handled in outer loop).
+                ret = -38;
             } else { ret = 0; }
+        }
+        15 => { // rt_sigreturn: restore the trap frame saved on handler entry
+            // Frame at rsp: 12 u64 words
+            // [rax,rdi,rsi,rdx,rcx,r8,r9,r10,r11,rflags,rsp,rip]
+            let mut b = [0u8; 96];
+            if gread(p, w[R_RSP], &mut b) >= 96 {
+                w[R_RAX] = rd64(&b, 0);
+                w[R_RDI] = rd64(&b, 8);
+                w[R_RSI] = rd64(&b, 16);
+                w[R_RDX] = rd64(&b, 24);
+                w[R_RCX] = rd64(&b, 32);
+                w[R_R8] = rd64(&b, 40);
+                w[R_R9] = rd64(&b, 48);
+                w[R_R10] = rd64(&b, 56);
+                w[R_R11] = rd64(&b, 64);
+                w[R_RFLAGS] = rd64(&b, 72);
+                w[R_RSP] = rd64(&b, 80);
+                w[R_RIP] = rd64(&b, 88);
+                p.sig_saved = None;
+            }
+            ret = 0;
+        }
+        24 => { ret = 0; } // sched_yield
+        28 => { ret = 0; } // madvise
+        32 => { // dup
+            let old = a[0] as i32;
+            if let Some(f) = p.fds.get(&old).copied() {
+                let mut fd = 3i32; while p.fds.contains_key(&fd) { fd += 1; }
+                inc_pipe_end(&f);
+                p.fds.insert(fd, f); ret = fd as i64;
+            } else { ret = -9; }
+        }
+        33 => { // dup2 / dup3
+            let old = a[0] as i32; let new = a[1] as i32;
+            if new < 0 { ret = -9; }
+            else if old == new { ret = if old <= 2 || p.fds.contains_key(&old) { new as i64 } else { -9 }; }
+            else if let Some(f) = p.fds.get(&old).copied() {
+                if let Some(oldf) = p.fds.remove(&new) { close_fd_entry(&oldf); }
+                inc_pipe_end(&f);
+                p.fds.insert(new, f); ret = new as i64;
+            } else if old <= 2 {
+                // Restore a console fd over a previously redirected target (e.g.
+                // the shell saving stdout in `echo x > file` and putting it back):
+                // console fds are "absent" from the fd map, so drop the entry.
+                p.fds.remove(&new);
+                ret = new as i64;
+            } else { ret = -9; }
+        }
+        39 => { ret = p.pid as i64; } // getpid
+        102 => { ret = 0; } // getuid
+        104 => { ret = 0; } // getgid
+        107 => { ret = 0; } // geteuid
+        108 => { ret = 0; } // getegid
+        105 | 106 | 116 | 117 => { ret = 0; } // setuid/setgid/setgroups/getgroups
+        110 => { ret = p.parent_pid as i64; } // getppid
+        186 => { ret = p.tid as i64; } // gettid
+        218 => { ret = p.tid as i64; } // set_tid_address
+        273 => { ret = 0; } // set_robust_list
+        63 => { // uname
+            let ptr = a[0];
+            if ptr != 0 {
+                let mut b = [0u8; 390];
+                let put = |b: &mut [u8; 390], off: usize, s: &[u8]| {
+                    let n = s.len().min(64); b[off..off+n].copy_from_slice(&s[..n]);
+                };
+                put(&mut b, 0, b"Linux"); put(&mut b, 65, b"easyos"); put(&mut b, 130, b"6.1.0");
+                put(&mut b, 195, b"#1 SMP"); put(&mut b, 260, b"x86_64"); put(&mut b, 325, b"(none)");
+                gwrite(p, ptr, &b);
+            }
+            ret = 0;
+        }
+        79 => { // getcwd
+            let ptr = a[0]; let size = a[1] as usize;
+            if ptr == 0 || size == 0 { ret = -22; }
+            else if p.cwd.len() + 1 > size { ret = -34; }
+            else { let mut b = p.cwd.clone(); b.push(0); gwrite(p, ptr, &b); ret = b.len() as i64; }
+        }
+        80 => { // chdir
+            let raw = gread_cstr(p, a[0], 256);
+            let path = match resolve_at(p, 0xffff_ffff, &raw) { Some(x) => x, None => { ret = -2; return Some(ret); } };
+            let v = vfs();
+            match v.resolve(&path, true) {
+                Ok((rp, KIND_DIR, _, _)) => { p.cwd = rp; ret = 0; }
+                Ok(_) => ret = -20,
+                Err(e) => ret = e,
+            }
+        }
+        81 => { // fchdir
+            let fd = a[0] as i32;
+            if let Some(f) = p.fds.get(&fd).copied() {
+                let v = vfs();
+                if f.file < v.nodes.len() && v.kind_of(f.file) == KIND_DIR {
+                    p.cwd = v.nodes[f.file].path.clone(); ret = 0;
+                } else { ret = -20; }
+            } else { ret = -9; }
+        }
+        83 | 258 => { // mkdir / mkdirat
+            let (dirfd, ptr) = if nr == 258 { (a[0] as i32 as i64, a[1]) } else { (0xffff_ffffi64, a[0]) };
+            let raw = gread_cstr(p, ptr, 256);
+            let path = match resolve_at(p, dirfd, &raw) { Some(x) => x, None => { ret = -2; return Some(ret); } };
+            let v = vfs();
+            match v.lstat(&path) {
+                Ok(_) => ret = -17,
+                Err(_) => {
+                    if v.is_lower_dir(&path_parent(&path)) || matches!(v.resolve(&path_parent(&path), true), Ok((_, KIND_DIR, _, _))) {
+                        v.create_upper(&path, KIND_DIR, Vec::new(), 0o040755);
+                        ret = 0;
+                    } else { ret = -2; }
+                }
+            }
+        }
+        84 => { // rmdir
+            let raw = gread_cstr(p, a[0], 256);
+            let path = match resolve_at(p, 0xffff_ffff, &raw) { Some(x) => x, None => { ret = -2; return Some(ret); } };
+            let v = vfs();
+            match v.resolve(&path, false) {
+                Ok((rp, KIND_DIR, _, _)) => {
+                    if rp == b"/" { ret = -16; }
+                    else if v.readdir(&rp).map(|e| !e.is_empty()).unwrap_or(true) { ret = -39; }
+                    else { v.remove_tree(&rp); ret = 0; }
+                }
+                Ok(_) => ret = -20,
+                Err(e) => ret = e,
+            }
+        }
+        87 | 263 => { // unlink / unlinkat
+            let (dirfd, ptr, flags) = if nr == 263 { (a[0] as i32 as i64, a[1], a[2] as i32) } else { (0xffff_ffffi64, a[0], 0) };
+            let raw = gread_cstr(p, ptr, 256);
+            let path = match resolve_at(p, dirfd, &raw) { Some(x) => x, None => { ret = -2; return Some(ret); } };
+            let v = vfs();
+            let r = v.resolve(&path, false);
+            match r {
+                Ok((rp, kind, _, _)) => {
+                    if flags & 0x200 != 0 { // AT_REMOVEDIR
+                        if kind != KIND_DIR { ret = -20; }
+                        else { v.remove_tree(&rp); ret = 0; }
+                    } else if kind == KIND_DIR { ret = -21; }
+                    else { v.remove_tree(&rp); ret = 0; }
+                }
+                Err(e) => ret = e,
+            }
+        }
+        82 => { // rename
+            let a_raw = gread_cstr(p, a[0], 256);
+            let b_raw = gread_cstr(p, a[1], 256);
+            let ap = match resolve_at(p, 0xffff_ffff, &a_raw) { Some(x) => x, None => { ret = -2; return Some(ret); } };
+            let bp = match resolve_at(p, 0xffff_ffff, &b_raw) { Some(x) => x, None => { ret = -2; return Some(ret); } };
+            let v = vfs();
+            match v.resolve(&ap, false) {
+                Ok((arp, kind, sz, mode)) => {
+                    let i = if let Some(&i) = v.idx.get(&arp) { i } else { match v.node_for_lower(&arp, kind, sz) { Ok(i) => i, Err(e) => { ret = e; return Some(ret); } } };
+                    v.ensure_upper(i);
+                    let data = v.nodes[i].data.clone();
+                    let oldpath = v.nodes[i].path.clone();
+                    v.remove_tree(&arp);
+                    // Reuse the node at its new path.
+                    let ni = v.create_upper(&bp, kind, data, mode);
+                    v.nodes[ni].path = bp.clone();
+                    // re-key idx (create_upper inserted bp -> ni; arp index stale if same node)
+                    v.idx.insert(bp.clone(), ni);
+                    let _ = oldpath;
+                    ret = 0;
+                }
+                Err(e) => ret = e,
+            }
+        }
+        88 => { // symlink(target, linkpath)
+            let target = gread_cstr(p, a[0], 512);
+            let raw = gread_cstr(p, a[1], 256);
+            let path = match resolve_at(p, 0xffff_ffff, &raw) { Some(x) => x, None => { ret = -2; return Some(ret); } };
+            let v = vfs();
+            if v.lstat(&path).is_ok() { ret = -17; }
+            else { v.create_upper(&path, KIND_SYMLINK, target, 0o120777); ret = 0; }
+        }
+        76 => { // truncate(path, len)
+            let raw = gread_cstr(p, a[0], 256);
+            let path = match resolve_at(p, 0xffff_ffff, &raw) { Some(x) => x, None => { ret = -2; return Some(ret); } };
+            let v = vfs();
+            match v.resolve(&path, true) {
+                Ok((rp, KIND_FILE, sz, _)) => {
+                    let i = match v.node_for_lower(&rp, KIND_FILE, sz) { Ok(i) => i, Err(e) => { ret = e; return Some(ret); } };
+                    let i = v.ensure_upper(i);
+                    let n = a[1] as usize;
+                    v.nodes[i].data.resize(n, 0);
+                    ret = 0;
+                }
+                Ok(_) => ret = -22,
+                Err(e) => ret = e,
+            }
+        }
+        77 => { // ftruncate(fd, len)
+            let fd = a[0] as i32;
+            if let Some(f) = p.fds.get(&fd).copied() {
+                let v = vfs();
+                let i = v.ensure_upper(f.file);
+                let n = a[1] as usize;
+                if n > (8 << 20) { ret = -27; }
+                else { v.nodes[i].data.resize(n, 0); ret = 0; }
+            } else { ret = -9; }
+        }
+        217 => { // getdents64(fd, dirp, count)
+            let fd = a[0] as i32; let dirp = a[1]; let count = (a[2] as usize).min(1 << 20);
+            if let Some(f) = p.fds.get(&fd).copied() {
+                let v = vfs();
+                if !f.is_dir { ret = -20; }
+                else {
+                    let mut ents = v.readdir(&v.nodes[f.file].path.clone()).unwrap_or_default();
+                    let mut buf = alloc::vec![0u8; count];
+                    let mut off = f.pos;
+                    let mut o = 0usize;
+                    while off <= ents.len() {
+                        let (kind, name): (u8, Vec<u8>) = if off == 0 { (KIND_DIR, b".".to_vec()) }
+                            else if off == 1 { (KIND_DIR, b"..".to_vec()) }
+                            else if off - 2 < ents.len() { ents[off - 2].clone() }
+                            else { break; };
+                        let d_type = match kind { KIND_DIR => 4u8, KIND_SYMLINK => 10u8, _ => 8u8 };
+                        let reclen = (19 + name.len() + 1 + 7) & !7;
+                        if o + reclen > count { break; }
+                        let e = &mut buf[o..o + reclen];
+                        e[0..8].copy_from_slice(&((off + 1) as u64).to_le_bytes()); // d_ino
+                        e[8..16].copy_from_slice(&((off + 1) as i64).to_le_bytes()); // d_off
+                        e[16..18].copy_from_slice(&(reclen as u16).to_le_bytes());
+                        e[18] = d_type;
+                        e[19..19 + name.len()].copy_from_slice(&name);
+                        e[19 + name.len()] = 0;
+                        o += reclen;
+                        off += 1;
+                    }
+                    if o > 0 { gwrite(p, dirp, &buf[..o]); }
+                    if let Some(ff) = p.fds.get_mut(&fd) { ff.pos = off; }
+                    ret = o as i64;
+                }
+            } else { ret = -9; }
+        }
+        96 => { // gettimeofday
+            let tv = a[0];
+            if tv != 0 {
+                let ns = mono_ns();
+                let sec = 1704067200u64 + ns / 1_000_000_000;
+                let usec = (ns % 1_000_000_000) / 1000;
+                let mut b = [0u8; 16];
+                b[0..8].copy_from_slice(&sec.to_le_bytes());
+                b[8..16].copy_from_slice(&usec.to_le_bytes());
+                gwrite(p, tv, &b);
+            }
+            ret = 0;
+        }
+        97 => { // getrlimit
+            if a[1] != 0 { let v = 64u64 * 1024 * 1024; gwrite(p, a[1], &v.to_le_bytes()); gwrite(p, a[1] + 8, &v.to_le_bytes()); }
+            ret = 0;
+        }
+        201 => { // time
+            let sec = 1704067200u64 + mono_ns() / 1_000_000_000;
+            if a[0] != 0 { gwrite(p, a[0], &sec.to_le_bytes()); }
+            ret = sec as i64;
+        }
+        228 => { // clock_gettime
+            let ts = a[1];
+            if ts != 0 {
+                let ns = mono_ns();
+                let sec = 1704067200u64 + ns / 1_000_000_000;
+                let nsec = ns % 1_000_000_000;
+                let mut b = [0u8; 16];
+                b[0..8].copy_from_slice(&sec.to_le_bytes());
+                b[8..16].copy_from_slice(&nsec.to_le_bytes());
+                gwrite(p, ts, &b);
+            }
+            ret = 0;
+        }
+        158 => { // arch_prctl
+            match a[0] {
+                0x1002 => { // SET_FS
+                    p.fs_base = a[1];
+                    let _ = e::set_tls(p.tid, a[1]);
+                    ret = 0;
+                }
+                0x1003 => { // GET_FS: read the live TLS base from the kernel
+                    let base = e::get_tls(p.tid).unwrap_or(p.fs_base);
+                    if a[1] != 0 { gwrite(p, a[1], &base.to_le_bytes()); }
+                    ret = 0;
+                }
+                _ => { ret = -22; }
+            }
+        }
+        131 => { ret = 0; } // sigaltstack
+        14 => { ret = 0; } // rt_sigprocmask (mask ignored: no blocking)
+        13 => { // rt_sigaction(sig, act, oldact, sigsetsize)
+            let sig = a[0] as u32; let act = a[1]; let old = a[2];
+            if old != 0 {
+                let mut b = [0u8; 32];
+                let h = *p.sig_handler.get(&sig).unwrap_or(&0);
+                b[0..8].copy_from_slice(&h.to_le_bytes());
+                b[16..24].copy_from_slice(&p.sig_restorer.to_le_bytes());
+                gwrite(p, old, &b);
+            }
+            if act != 0 {
+                let mut b = [0u8; 32];
+                gread(p, act, &mut b);
+                let h = rd64(&b, 0);
+                p.sig_handler.insert(sig, h);
+                let rest = rd64(&b, 16);
+                if rest != 0 { p.sig_restorer = rest; }
+            }
+            ret = 0;
+        }
+        200 | 234 => { // tkill / tgkill(tgid, tid, sig) -> queue
+            let sig = if nr == 234 { a[2] as u32 } else { a[1] as u32 };
+            if sig != 0 { p.sig_pending.push(sig); }
+            ret = 0;
+        }
+        130 => { e::sleep(5); ret = -4; } // rt_sigsuspend
+        34 => { ret = 0; } // pause
+        62 => { // kill(pid, sig): self or own pid; threads of same process get it
+            let sig = a[1] as u32;
+            let target = a[0] as i64;
+            if target == p.pid as i64 { if sig != 0 { p.sig_pending.push(sig); } ret = 0; } else { ret = -3; }
+        }
+        334 => { ret = -38; } // rseq ENOSYS
+        204 => { // sched_getaffinity
+            let ptr = a[2]; let len = a[1] as usize;
+            if ptr != 0 && len > 0 {
+                let mut m = [0u8; 16]; m[0] = 1;
+                gwrite(p, ptr, &m[..len.min(16)]);
+            }
+            ret = 8;
+        }
+        302 => { // prlimit64
+            let oldp = a[3];
+            if oldp != 0 {
+                let res = a[1];
+                let v: u64 = if res == 3 { 64 * 1024 * 1024 } else { 0x7fff_ffff_ffff_ffff };
+                let mut b = [0u8; 16];
+                b[0..8].copy_from_slice(&v.to_le_bytes());
+                b[8..16].copy_from_slice(&v.to_le_bytes());
+                gwrite(p, oldp, &b);
+            }
+            ret = 0;
+        }
+        318 => { // getrandom
+            let ptr = a[0]; let len = (a[1] as usize).min(256);
+            let mut b = [0u8; 256];
+            let mut x: u64 = 0x9e3779b97f4a7c15u64 ^ p.tid as u64 ^ e::clock_millis();
+            for i in 0..len { x ^= x << 13; x ^= x >> 7; x ^= x << 17; b[i] = x as u8; }
+            if len > 0 { gwrite(p, ptr, &b[..len]); }
+            ret = len as i64;
+        }
+        7 | 271 => { // poll / ppoll
+            let fds_ptr = a[0]; let nfds = (a[1] as usize).min(256);
+            let mut out = alloc::vec![0u8; nfds * 8];
+            gread(p, fds_ptr, &mut out);
+            let mut ready = 0i64;
+            for i in 0..nfds {
+                let o = i * 8;
+                let fd = i32::from_le_bytes([out[o],out[o+1],out[o+2],out[o+3]]);
+                if fd < 0 { continue; }
+                let events = u16::from_le_bytes([out[o+4],out[o+5]]);
+                let mut rev = 0u16;
+                if fd == 0 {
+                    if !stdin_buf().is_empty() && events & 1 != 0 { rev = 1; }
+                } else if events & 0x005 != 0 {
+                    rev = events & 0x005;
+                }
+                out[o+6..o+8].copy_from_slice(&rev.to_le_bytes());
+                if rev != 0 { ready += 1; }
+            }
+            if ready == 0 && a[2] != 0 { e::sleep(2); }
+            gwrite(p, fds_ptr, &out);
+            ret = ready;
+        }
+        16 => { // ioctl: stdout/stderr/stdin are NOT ttys here -> ENOTTY for
+            // terminal queries (TCGETS 0x5401, TCSETS 0x5402, TIOCGWINSZ 0x5413,
+            // TIOCSPGRP 0x5410, FIONREAD 0x541B, etc). Returning success with an
+            // uninitialised buffer makes programs (jq, glibc isatty) think they
+            // are on a tty and block or misbehave.
+            let req = a[1];
+            // fd 0/1/2 are a serial/pipe console, never a tty: answer ENOTTY for
+            // the whole tty/termios ioctl family (TCGETS 0x5401, TCSETS, TCGETS2
+            // 0x802c542a, TIOCGWINSZ 0x5413, FIONREAD, TIOCGPGRP, ...). glibc's
+            // isatty() uses TCGETS2 on modern systems; missing it makes programs
+            // (jq) think stdout is a tty and then block reading stdin.
+            let is_tty_req = (req >= 0x5400 && req <= 0x54ff) || (req & 0xffff_f000) == 0x802c_5000;
+            if a[0] <= 2 && is_tty_req {
+                ret = -25; // ENOTTY
+            } else {
+                ret = 0;
+            }
+        }
+        72 => { // fcntl
+            match a[1] {
+                1 | 2 => { ret = 0; }
+                3 | 4 => { ret = 0x800; }
+                _ => { ret = 0; }
+            }
+        }
+        202 => { // futex(uaddr, op, val, ...)
+            let op = a[1] & 0x7f;
+            if op == 0 {
+                let mut b = [0u8; 4];
+                gread(p, a[0], &mut b);
+                let cur = u32::from_le_bytes(b);
+                if cur != a[2] as u32 { ret = -11; } else { ret = i64::MIN; } // -EAGAIN or park
+            } else if op == 1 {
+                // FUTEX_WAKE: wake up to val waiters on uaddr (handled in outer loop).
+                ret = -38;
+            } else { ret = 0; }
+        }
+        15 => { // rt_sigreturn: restore the context saved on handler entry
+            let mut r = [0u64; 10];
+            let sp = w[R_RSP];
+            let mut b = [0u8; 80];
+            if sp != 0 && gread(p, sp, &mut b) >= 80 {
+                for i in 0..10 { r[i] = rd64(&b, i * 8); }
+                // layout: [rax, rdi, rsi, rdx, rcx, r8, r9, r10, r11, rip] ... rsp stored separately
+                w[R_RIP] = r[9];
+                w[R_RSP] = r[10.min(9)];
+                ret = 0;
+            }
+            // if no frame: just return 0
+            ret = 0;
         }
         56 => { // clone(flags, stack, ptid, ctid, tls) — fork-like handled in the
             // outer loop; this arm is only reached for the non-fork path.
@@ -2962,6 +3390,51 @@ fn main() -> ! {
             continue;
         }
 
+        // futex operations need cross-process state (waiters/wakers), so they are
+        // handled here in the outer loop rather than in do_syscall.
+        if nr == 202 {
+            let op = a[1] & 0x7f;
+            let uaddr = a[0];
+            if op == 0 {
+                let mut b = [0u8; 4];
+                gread(&mut procs[pi], uaddr, &mut b);
+                let cur = u32::from_le_bytes(b);
+                if cur != a[2] as u32 {
+                    wregs[R_RAX] = (-11i64) as u64;
+                } else {
+                    match e::save_caller() {
+                        Some(rc) => { procs[pi].futex_wait = Some((uaddr, a[2] as u32, rc)); }
+                        None => { wregs[R_RAX] = (-11i64) as u64; tf_store(&procs[pi], &wregs); let _ = e::reply(0); }
+                    }
+                    if procs[pi].futex_wait.is_some() { continue; }
+                }
+                tf_store(&procs[pi], &wregs);
+                let _ = e::reply(0);
+                continue;
+            } else if op == 1 {
+                // FUTEX_WAKE(uaddr, val)
+                let max = a[2] as u32;
+                let mut woke = 0u32;
+                for j in 0..procs.len() {
+                    if j == pi || procs[j].exited { continue; }
+                    let fw = procs[j].futex_wait;
+                    if let Some((wa, _exp, rc)) = fw {
+                        if wa == uaddr && woke < max {
+                            procs[j].futex_wait = None;
+                            let mut tw = tf_load(&procs[j]);
+                            tw[R_RAX] = 0;
+                            tf_store(&procs[j], &tw);
+                            let _ = e::reply_cap(rc, 0);
+                            woke += 1;
+                        }
+                    }
+                }
+                wregs[R_RAX] = woke as u64;
+                tf_store(&procs[pi], &wregs);
+                let _ = e::reply(0);
+                continue;
+            }
+        }
         let ret = do_syscall(&mut procs, pi, nr, a, &mut wregs);
         // Deliver a pending signal: if a handler is installed, push the return
         // state (rip/rsp) on the guest stack and jump to the handler. The
@@ -2972,11 +3445,20 @@ fn main() -> ! {
             if sig == 9 { procs[pi].exited = true; procs[pi].exit_code = -9; }
             else if let Some(&h) = procs[pi].sig_handler.get(&sig) {
                 if h > 1 {
-                    let mut sp = wregs[R_RSP];
-                    sp -= 8;
-                    let rip = wregs[R_RIP];
-                    gwrite(&mut procs[pi], sp, &rip.to_le_bytes());
-                    wregs[R_RSP] = sp;
+                    // Full sigframe: [rax,rdi,rsi,rdx,rcx,r8,r9,r10,r11,rflags,rsp,rip]
+                    let mut frame = [0u8; 96];
+                    let vals = [wregs[R_RAX], wregs[R_RDI], wregs[R_RSI], wregs[R_RDX],
+                                wregs[R_RCX], wregs[R_R8], wregs[R_R9], wregs[R_R10],
+                                wregs[R_R11], wregs[R_RFLAGS], wregs[R_RSP], wregs[R_RIP]];
+                    for (i, v) in vals.iter().enumerate() { frame[i*8..i*8+8].copy_from_slice(&v.to_le_bytes()); }
+                    let sp = (wregs[R_RSP] - 128) & !0xf;
+                    gwrite(&mut procs[pi], sp, &frame);
+                    // Return address at the top of the handler stack is the restorer
+                    // (if set) so a plain `ret` from the handler runs rt_sigreturn.
+                    let sp2 = sp - 8;
+                    let rest = procs[pi].sig_restorer;
+                    gwrite(&mut procs[pi], sp2, &rest.to_le_bytes());
+                    wregs[R_RSP] = sp2;
                     wregs[R_RDI] = sig as u64;
                     wregs[R_RIP] = h;
                 }
@@ -3304,6 +3786,7 @@ fn do_clone_thread(parent: &mut Proc, tw: &[u64; 52], entry: u64) -> Option<Proc
         exited: false, exit_code: 0, parent_pid: parent.pid, argv0: parent.argv0.clone(),
         wait_for: None, wait_reply: None, vdso_base: parent.vdso_base, cwd: parent.cwd.clone(),
         pending_pipe: None, pending_pipe_reply: None,
+        futex_wait: None, sig_saved: None,
         sig_pending: Vec::new(), sig_handler: parent.sig_handler.clone(), sig_restorer: parent.sig_restorer,
         threads: Vec::new(), is_thread: true,
     };
@@ -3334,6 +3817,7 @@ fn do_fork(parent: &mut Proc, parent_w: &[u64; 52]) -> Option<Proc> {
         fs_base: parent.fs_base, fds: parent.fds.clone(), exited: false, exit_code: 0,
         parent_pid: parent.pid, argv0: parent.argv0.clone(), wait_for: None, wait_reply: None, vdso_base: 0, cwd: parent.cwd.clone(),
         pending_pipe: None, pending_pipe_reply: None,
+        futex_wait: None, sig_saved: None,
         sig_pending: Vec::new(), sig_handler: parent.sig_handler.clone(), sig_restorer: parent.sig_restorer,
         threads: Vec::new(), is_thread: false,
     };

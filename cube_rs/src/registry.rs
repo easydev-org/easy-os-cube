@@ -283,6 +283,87 @@ fn gunzip(d: &[u8]) -> Option<Vec<u8>> {
     miniz_oxide::inflate::decompress_to_vec_with_limit(body, limit).ok()
 }
 
+// ---------------------------------------------------------------- sha256 ----
+// Pure-Rust SHA-256 (no_std) used to verify manifest/config/layer digests against
+// the OCI `sha256:<hex>` strings from the manifest.
+fn sha256(data: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+        0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+        0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+        0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+        0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+        0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+        0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+        0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2];
+    let mut h: [u32; 8] = [0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19];
+    let bit_len = (data.len() as u64) * 8;
+    // process full 64-byte blocks
+    let mut pos = 0usize;
+    let mut block = [0u8; 64];
+    let mut w = [0u32; 64];
+    while pos + 64 <= data.len() {
+        block.copy_from_slice(&data[pos..pos + 64]);
+        compress(&mut h, &block, &mut w);
+        pos += 64;
+    }
+    // one or two padding blocks
+    let rem = data.len() - pos;
+    let mut pad = [0u8; 128];
+    pad[..rem].copy_from_slice(&data[pos..]);
+    pad[rem] = 0x80;
+    let padlen = if rem < 56 { 64 } else { 128 };
+    let bl = bit_len.to_be_bytes();
+    pad[padlen - 8..padlen].copy_from_slice(&bl);
+    for b in (0..padlen).step_by(64) {
+        block.copy_from_slice(&pad[b..b + 64]);
+        compress(&mut h, &block, &mut w);
+    }
+    let mut out = [0u8; 32];
+    for i in 0..8 { out[i*4..i*4+4].copy_from_slice(&h[i].to_be_bytes()); }
+    out
+}
+fn compress(h: &mut [u32; 8], block: &[u8; 64], w: &mut [u32; 64]) {
+    for i in 0..16 {
+        w[i] = u32::from_be_bytes([block[i*4], block[i*4+1], block[i*4+2], block[i*4+3]]);
+    }
+    for i in 16..64 {
+        let s0 = w[i-15].rotate_right(7) ^ w[i-15].rotate_right(18) ^ (w[i-15] >> 3);
+        let s1 = w[i-2].rotate_right(17) ^ w[i-2].rotate_right(19) ^ (w[i-2] >> 10);
+        w[i] = w[i-16].wrapping_add(s0).wrapping_add(w[i-7]).wrapping_add(s1);
+    }
+    let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh) = (h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
+    const K: [u32; 64] = [
+        0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+        0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+        0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+        0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+        0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+        0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+        0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+        0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2];
+    for i in 0..64 {
+        let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+        let ch = (e & f) ^ ((!e) & g);
+        let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+        let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+        let maj = (a & b) ^ (a & c) ^ (b & c);
+        let t2 = s0.wrapping_add(maj);
+        hh = g; g = f; f = e; e = d.wrapping_add(t1); d = c; c = b; b = a; a = t1.wrapping_add(t2);
+    }
+    h[0] = h[0].wrapping_add(a); h[1] = h[1].wrapping_add(b); h[2] = h[2].wrapping_add(c); h[3] = h[3].wrapping_add(d);
+    h[4] = h[4].wrapping_add(e); h[5] = h[5].wrapping_add(f); h[6] = h[6].wrapping_add(g); h[7] = h[7].wrapping_add(hh);
+}
+/// Verify `data` against an OCI digest string `sha256:<64 hex>`.
+fn verify_digest(data: &[u8], digest: &[u8]) -> bool {
+    if !digest.starts_with(b"sha256:") || digest.len() < 71 { return false; }
+    let got = sha256(data);
+    let hex = b"0123456789abcdef";
+    let mut want = [0u8; 64];
+    for i in 0..32 { want[i*2] = hex[(got[i] >> 4) as usize]; want[i*2+1] = hex[(got[i] & 15) as usize]; }
+    &digest[7..71] == &want[..]
+}
+
 // ---------------------------------------------------------------- overlay ---
 pub const K_FILE: u8 = 0;
 pub const K_DIR: u8 = 1;
@@ -605,6 +686,7 @@ fn pull_image(ip: u32, port: u16, repo: &[u8], reference: &[u8]) -> PullResult {
         let mut p3 = Vec::new();
         p3.extend_from_slice(b"/v2/"); p3.extend_from_slice(repo); p3.extend_from_slice(b"/blobs/"); p3.extend_from_slice(&cfg_digest);
         if let Some(cb) = http.get(ip, port, &p3) {
+            if !verify_digest(&cb, &cfg_digest) { e::console_write(b"[reg] config digest mismatch\n"); return r; }
             if let Some(cj) = parse_json(&cb) {
                 if let Some(c) = cj.get(b"config") {
                     if let Some(ep) = c.get(b"Entrypoint") { for v in ep.arr() { r.argv.push(v.s().to_vec()); } }
@@ -622,7 +704,8 @@ fn pull_image(ip: u32, port: u16, repo: &[u8], reference: &[u8]) -> PullResult {
         let mut p4 = Vec::new();
         p4.extend_from_slice(b"/v2/"); p4.extend_from_slice(repo); p4.extend_from_slice(b"/blobs/"); p4.extend_from_slice(dg);
         let blob = match http.get(ip, port, &p4) { Some(b) => b, None => { e::console_write(b"[reg] layer fetch fail\n"); return r; } };
-        e::console_write(b"[reg] layer "); putn(blob.len() as u64); e::console_write(b"\n");
+        if !verify_digest(&blob, dg) { e::console_write(b"[reg] digest mismatch\n"); return r; }
+        e::console_write(b"[reg] layer "); putn(blob.len() as u64); e::console_write(b" digest ok\n");
         let tar = if blob.len() > 2 && blob[0] == 0x1f && blob[1] == 0x8b { match gunzip(&blob) { Some(t) => t, None => { e::console_write(b"[reg] gunzip fail\n"); return r; } } } else { blob };
         apply_tar(&mut tree, &tar);
     }
@@ -655,14 +738,16 @@ fn r_image_fill(mj: &JVal, layers: &mut Vec<Vec<u8>>, cfg: &mut Vec<u8>) {
     }
 }
 
-fn parse_pull_req(b: &[u8]) -> Option<(u32, u16, Vec<u8>, Vec<u8>)> {
-    // Request buffer: NUL/whitespace separated lines: "ip:port", "repo:tag"
-    let mut it = b.split(|&c| c == 0 || c == b'\n' || c == b' ');
-    let ep = it.find(|s| !s.is_empty())?;
-    let rp = it.find(|s| !s.is_empty())?;
+fn parse_hostport(ep: &[u8]) -> Option<(Vec<u8>, u16)> {
     let colon = ep.iter().position(|&c| c == b':')?;
+    let host = ep[..colon].to_vec();
+    let mut port = 0u16;
+    for &c in &ep[colon+1..] { if c.is_ascii_digit() { port = port * 10 + (c - b'0') as u16; } }
+    if port == 0 { return None; }
+    Some((host, port))
+}
+fn parse_ip(host: &[u8]) -> Option<u32> {
     let mut ip = 0u32;
-    let host = &ep[..colon];
     let mut oi = 0; let mut cur = 0u32;
     for &c in host {
         if c == b'.' { ip |= (cur & 0xff) << (8 * oi); oi += 1; cur = 0; }
@@ -670,9 +755,140 @@ fn parse_pull_req(b: &[u8]) -> Option<(u32, u16, Vec<u8>, Vec<u8>)> {
     }
     if oi < 3 { return None; }
     ip |= (cur & 0xff) << (8 * oi);
-    let mut port = 0u16;
-    for &c in &ep[colon+1..] { if c.is_ascii_digit() { port = port * 10 + (c - b'0') as u16; } }
-    if port == 0 { return None; }
+    Some(ip)
+}
+
+// ---- DNS (RFC 1035) over TCP ----
+// A minimal A-record resolver: builds a standard query, sends it as a 2-byte
+// length-prefixed message over a TCP connection to the resolver, parses the
+// answer section (with name compression) for the first A record.
+fn dns_query(server: u32, port: u16, name: &[u8]) -> Option<u32> {
+    let mut http = Http::new()?;
+    let mut spec = [0u8; 40];
+    let pre = b"connect:";
+    spec[..pre.len()].copy_from_slice(pre);
+    let mut sl = pre.len();
+    let oct = server.to_le_bytes();
+    for i in 0..4 {
+        if i > 0 { spec[sl] = b'.'; sl += 1; }
+        let mut v = oct[i];
+        let mut d = [0u8; 3]; let mut n = 0usize;
+        if v == 0 { d[0] = b'0'; n = 1; }
+        while v > 0 { d[n] = b'0' + v % 10; n += 1; v /= 10; }
+        for k in (0..n).rev() { spec[sl] = d[k]; sl += 1; }
+    }
+    spec[sl] = b':'; sl += 1;
+    let mut pd = [0u8; 6]; let mut pn = 0usize; let mut pv = port;
+    while pv > 0 { pd[pn] = b'0' + (pv % 10) as u8; pn += 1; pv /= 10; }
+    for k in (0..pn).rev() { spec[sl] = pd[k]; sl += 1; }
+    if !e::tcp_open(http.req, http.rep, &spec[..sl]) { return None; }
+    let mut tries = 0u64;
+    while !e::tcp_connected(http.req, http.rep) { e::sleep(2); tries += 1; if tries > 1500 { e::tcp_close(http.req, http.rep); return None; } }
+    // Build query.
+    let mut q: Vec<u8> = Vec::new();
+    q.extend_from_slice(&[0x12, 0x34, 0x01, 0x00]); // id, RD
+    q.extend_from_slice(&[0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+    for label in name.split(|&c| c == b'.') {
+        if label.is_empty() { continue; }
+        q.push(label.len() as u8);
+        q.extend_from_slice(label);
+    }
+    q.push(0);
+    q.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]); // QTYPE A, QCLASS IN
+    let mut msg: Vec<u8> = Vec::new();
+    msg.extend_from_slice(&(q.len() as u16).to_be_bytes());
+    msg.extend_from_slice(&q);
+    let mut off = 0usize;
+    while off < msg.len() {
+        let n = core::cmp::min(msg.len() - off, http.buf.len());
+        http.buf.as_mut_slice()[..n].copy_from_slice(&msg[off..off + n]);
+        let w = e::tcp_write(http.req, http.rep, &http.buf, n);
+        if w == 0 { e::sleep(1); } else { off += w as usize; }
+    }
+    // Read 2-byte length + reply.
+    let mut resp: Vec<u8> = Vec::new();
+    let mut idle = 0u64;
+    loop {
+        let r = e::tcp_read(http.req, http.rep, &http.buf, http.buf.len()) as usize;
+        if r == 0 {
+            idle += 1;
+            if resp.len() >= 2 {
+                let want = 2 + u16::from_be_bytes([resp[0], resp[1]]) as usize;
+                if resp.len() >= want { break; }
+            }
+            if idle > 2000 { break; }
+            e::yield_now();
+            continue;
+        }
+        idle = 0;
+        resp.extend_from_slice(&http.buf.as_slice()[..r]);
+    }
+    e::tcp_close(http.req, http.rep);
+    if resp.len() < 14 { return None; }
+    let total = u16::from_be_bytes([resp[0], resp[1]]) as usize;
+    let d = &resp[2..2 + core::cmp::min(total, resp.len() - 2)];
+    if d.len() < 12 { return None; }
+    let ancount = u16::from_be_bytes([d[6], d[7]]) as usize;
+    // Skip question section.
+    let mut i = 12usize;
+    let skip_name = |d: &[u8], mut i: usize| -> Option<usize> {
+        loop {
+            if i >= d.len() { return None; }
+            let l = d[i];
+            if l == 0 { return Some(i + 1); }
+            if l & 0xc0 == 0xc0 { return Some(i + 2); }
+            i += 1 + l as usize;
+        }
+    };
+    let qd = u16::from_be_bytes([d[4], d[5]]) as usize;
+    for _ in 0..qd {
+        i = skip_name(d, i)?;
+        if i + 4 > d.len() { return None; }
+        i += 4;
+    }
+    for _ in 0..ancount {
+        i = skip_name(d, i)?;
+        if i + 10 > d.len() { return None; }
+        let rtype = u16::from_be_bytes([d[i], d[i+1]]);
+        let rdlen = u16::from_be_bytes([d[i+8], d[i+9]]) as usize;
+        i += 10;
+        if i + rdlen > d.len() { return None; }
+        if rtype == 1 && rdlen == 4 {
+            return Some(u32::from_le_bytes([d[i], d[i+1], d[i+2], d[i+3]]));
+        }
+        i += rdlen;
+    }
+    None
+}
+
+/// Resolve a pull request: lines "host:port", "repo:tag", optional "dns=ip:port"
+/// (when the host is a DNS name rather than an IPv4 literal).
+fn parse_pull_req(b: &[u8]) -> Option<(u32, u16, Vec<u8>, Vec<u8>)> {
+    let mut lines = b.split(|&c| c == 0 || c == b'\n');
+    let ep = lines.clone().find(|s| !s.is_empty() && !s.starts_with(b"dns=") && !s.starts_with(b"host="))?;
+    // optional overrides
+    let mut dns: Option<(Vec<u8>, u16)> = None;
+    let mut host_override: Option<Vec<u8>> = None;
+    for l in b.split(|&c| c == 0 || c == b'\n' || c == b' ') {
+        if let Some(rest) = l.strip_prefix(b"dns=") { dns = parse_hostport(rest); }
+        else if let Some(rest) = l.strip_prefix(b"host=") { host_override = Some(rest.to_vec()); }
+    }
+    let (host, port) = match host_override {
+        Some(h) => { let p = ep.iter().rposition(|&c| c == b':')?; let mut pv = 0u16; for &c in &ep[p+1..] { if c.is_ascii_digit() { pv = pv * 10 + (c - b'0') as u16; } } (h, if pv != 0 { pv } else { 80 }) }
+        None => parse_hostport(ep)?,
+    };
+    let ip = match parse_ip(&host) {
+        Some(x) => x,
+        None => {
+            // DNS name: resolve via the dns= resolver (or the registry host itself).
+            let (ds, dp): (Vec<u8>, u16) = dns.clone().or_else(|| parse_hostport(ep)).unwrap_or_else(|| (Vec::new(), 0));
+            if ds.is_empty() || dp == 0 { return None; }
+            let d_ip = match parse_ip(&ds) { Some(x) => x, None => return None };
+            let resolved = dns_query(d_ip, dp, &host)?;
+            resolved
+        }
+    };
+    let rp = lines.find(|s| !s.is_empty() && *s != ep && !s.starts_with(b"dns=") && !s.starts_with(b"host="))?;
     let (repo, reference) = match rp.iter().rposition(|&c| c == b':') {
         Some(i) => (rp[..i].to_vec(), rp[i+1..].to_vec()),
         None => (rp.to_vec(), b"latest".to_vec()),
