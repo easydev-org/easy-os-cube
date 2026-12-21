@@ -95,8 +95,18 @@
 
 ## 3. 其他窗口管理器 / 桌面环境
 
-- [ ] `i3`：自包含 rootfs（i3 + 依赖 + 配置），验证 `WM_MANAGED` 与输入；
+- [x] `i3`：自包含 rootfs（`tests/run_x11_i3.sh` 从 Ubuntu archive 获取 i3 4.25.1
+  + libxcb-xkb/xinerama/cursor/xrm/render-util + libxkbcommon-x11 + libyajl +
+  libev + 全部依赖库 + 精简 `/etc/i3/config`），验证 i3 平铺管理两个 X 客户端、
+  Mod1+Left/Right 焦点切换、Mod1+f 全屏切换、Mod1+Shift+q 关闭窗口
+  → `X11_I3_PASS`（连续 2 次通过）。
 - [ ] `xfce`（xfwm4 + 轻量会话）：评估体积与启动时间，验证核心窗口管理；
+  - 调研结论（宿主机 Xvfb 验证）：xfwm4 4.20 强依赖 xfconf（启动即
+    `Xfconf could not be initialized` 退出），xfconf 需要 D-Bus session bus
+    （dbus-daemon 使用抽象 AF_UNIX socket + SO_PASSCRED + 凭据传递）。在
+    guest 内运行需先在 linuxserver 补齐 D-Bus session 所需的抽象 socket /
+    SO_PASSCRED / SCM_CREDENTIALS 等 ABI，再打包 xfconfd + xfwm4 + 依赖。
+    暂列后续工作。
 - [ ] `cinnamon`：评估（依赖 GNOME 栈，可能过重，先做可行性调研）；
 - [ ] 每个 WM 一个 E2E 脚本（`run_x11_<wm>.sh`），沿用现有约定：
   自包含 rootfs、外部 evdev 输入、`/dev/fb0` 读回 + SharedPages 校验。

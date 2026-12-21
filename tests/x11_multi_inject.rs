@@ -35,6 +35,7 @@ const KEY_TAB: u16 = 15;
 const KEY_F4: u16 = 62;
 const KEY_F10: u16 = 68;
 const KEY_LEFTCTRL: u16 = 29;
+const KEY_LEFTSHIFT: u16 = 42;
 
 struct Ring { va: usize, cap: usize, base: usize, head_off: usize, tail_off: usize }
 
@@ -88,6 +89,7 @@ fn parse_xy(s: &[u8]) -> Option<(i32, i32)> {
 fn key_code(name: &[u8]) -> Option<u16> {
     if name == b"alt" { Some(KEY_LEFTALT) }
     else if name == b"ctrl" { Some(KEY_LEFTCTRL) }
+    else if name == b"shift" { Some(KEY_LEFTSHIFT) }
     else if name == b"tab" { Some(KEY_TAB) }
     else if name == b"F4" { Some(KEY_F4) }
     else if name == b"F10" { Some(KEY_F10) }

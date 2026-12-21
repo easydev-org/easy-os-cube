@@ -221,6 +221,16 @@ int main(int argc, char **argv) {
     int multi_ok = WIFEXITED(st) && WEXITSTATUS(st) == 0
       && v_frame >= 2 && v_focus1 > 0 && v_focus2 > 0
       && v_closed1 > 0 && v_closed2 > 0 && v_moved && v_max;
+    if (getenv("X11_I3")) {
+      /* i3 tiling WM: windows are tiled (not draggable), focus cycles with
+       * Mod1+Left/Right, fullscreen toggles with Mod1+f, close with
+       * Mod1+Shift+q. No titlebar drag/maximize-button semantics. */
+      multi_ok = WIFEXITED(st) && WEXITSTATUS(st) == 0
+        && v_frame >= 2 && v_focus1 >= 2 && v_focus2 >= 2
+        && v_closed1 > 0 && v_closed2 > 0 && v_max;
+      printf("XLAUNCH_I3_CHECK f1=%d f2=%d c1=%d c2=%d mx=%d ok=%d\n",
+             v_focus1, v_focus2, v_closed1, v_closed2, v_max, multi_ok);
+    }
     if (getenv("X11_PANEL")) {
       /* Panel E2E: clicking the tint2 taskbar items must switch the active
        * window back and forth, so focus must change at least twice after the
