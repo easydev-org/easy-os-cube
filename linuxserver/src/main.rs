@@ -21,8 +21,32 @@
 extern crate alloc;
 
 use alloc::collections::BTreeMap;
+use alloc::rc::Rc;
 use alloc::vec::Vec;
+use core::cell::UnsafeCell;
 use easyrt as e;
+
+/// Reference-counted mutable state shared between the threads of a process
+/// (CLONE_VM/CLONE_FILES): every thread of a thread group points at the same
+/// `Shared` instance, so mmap/fault/fd-table updates by one thread are
+/// immediately visible to all of them. The Linux ABI server is single-threaded
+/// and never holds two overlapping mutable borrows, so interior mutability
+/// through UnsafeCell is safe here.
+struct Shared<T>(Rc<UnsafeCell<T>>);
+impl<T> Shared<T> {
+    fn new(v: T) -> Self { Shared(Rc::new(UnsafeCell::new(v))) }
+    fn clone_shallow(&self) -> Self { Shared(self.0.clone()) }
+}
+impl<T> core::ops::Deref for Shared<T> {
+    type Target = T;
+    fn deref(&self) -> &T { unsafe { &*self.0.get() } }
+}
+impl<T> core::ops::DerefMut for Shared<T> {
+    fn deref_mut(&mut self) -> &mut T { unsafe { &mut *self.0.get() } }
+}
+impl<T: Clone> Clone for Shared<T> {
+    fn clone(&self) -> Self { Shared::new((**self).clone()) }
+}
 
 // --- free-list allocator over a static heap ---
 // linuxserver is long-lived: guest processes (Xorg, X clients) make many
@@ -440,6 +464,20 @@ enum Backing {
     Rootfs { idx: Option<usize>, vaddr: u64, off: u64, filesz: u64 },
 }
 
+/// Clip a VMA to [new_start, new_end) (which must be inside the old range),
+/// adjusting file-backed offsets so a split piece still maps the right bytes.
+fn clip_vma(v: &Vma, new_start: u64, new_end: u64) -> Vma {
+    let delta = new_start - v.start;
+    let mut out = Vma { start: new_start, end: new_end, rights: v.rights, backing: v.backing };
+    if delta != 0 {
+        if let Backing::Rootfs { idx, vaddr, off, filesz } = out.backing {
+            let fsz = filesz.saturating_sub(delta);
+            out.backing = Backing::Rootfs { idx, vaddr: vaddr + delta, off: off + delta, filesz: fsz };
+        }
+    }
+    out
+}
+
 /// A lazily-populated virtual memory region. Pages are materialised on first
 /// access (fault or server gread/gwrite), so mmap/brk/stack/exec cost is O(1)
 /// in the kernel instead of 2 microkernel syscalls per page.
@@ -476,17 +514,17 @@ struct Proc {
     tid: usize,
     vspace: usize,
     /// guest VA -> Page (page granularity)
-    pages: BTreeMap<u64, Page>,
+    pages: Shared<BTreeMap<u64, Page>>,
     /// 2 MiB huge pages: 2 MiB-aligned VA -> HugePage (anonymous mmap/brk only;
     /// split back into 4 KiB Pages on partial munmap/mprotect or fork)
-    huge: BTreeMap<u64, HugePage>,
+    huge: Shared<BTreeMap<u64, HugePage>>,
     /// lazy memory regions
-    vmas: Vec<Vma>,
+    vmas: Shared<Vec<Vma>>,
     brk_base: u64,
     brk_cur: u64,
     mmap_next: u64,
     fs_base: u64,
-    fds: BTreeMap<i32, Fd>,
+    fds: Shared<BTreeMap<i32, Fd>>,
     exited: bool,
     exit_code: i32,
     parent_pid: u64,
@@ -521,6 +559,8 @@ struct Proc {
     /// thread group: threads sharing a VSpace with the leader (CLONE_VM)
     threads: Vec<usize>, // tids of other threads in the same process
     is_thread: bool,
+    /// for threads: the leader's pid (shared address space owner); 0 otherwise
+    group_id: u64,
     /// ITIMER_REAL (setitimer): next expiry and interval in clock_millis() ms
     itimer_next: u64,
     itimer_interval: u64,
@@ -1464,13 +1504,13 @@ fn push_vma(p: &mut Proc, v: Vma) {
     for old in p.vmas.iter() {
         let (os, oe) = (old.start, old.end);
         if oe <= v.start || os >= v.end { out.push(*old); continue; }
-        if os < v.start { out.push(Vma { start: os, end: v.start, ..*old }); }
-        if oe > v.end { out.push(Vma { start: v.end, end: oe, ..*old }); }
+        if os < v.start { out.push(clip_vma(old, os, v.start)); }
+        if oe > v.end { out.push(clip_vma(old, v.end, oe)); }
     }
     out.push(v);
     // Keep the list sorted by start for vma_for's binary search.
     out.sort_by_key(|v| v.start);
-    p.vmas = out;
+    *p.vmas = out;
 }
 
 /// Remove VMAs overlapping [start, end), trimming partial ones.
@@ -1479,11 +1519,11 @@ fn remove_vmas(p: &mut Proc, start: u64, end: u64) {
     for old in p.vmas.iter() {
         let (os, oe) = (old.start, old.end);
         if oe <= start || os >= end { out.push(*old); continue; }
-        if os < start { out.push(Vma { start: os, end: start, ..*old }); }
-        if oe > end { out.push(Vma { start: end, end: oe, ..*old }); }
+        if os < start { out.push(clip_vma(old, os, start)); }
+        if oe > end { out.push(clip_vma(old, end, oe)); }
     }
     out.sort_by_key(|v| v.start);
-    p.vmas = out;
+    *p.vmas = out;
 }
 
 /// Set protection on an existing VMA range (split at boundaries).
@@ -1492,14 +1532,14 @@ fn set_vma_prot(p: &mut Proc, start: u64, end: u64, rights: u8) {
     for old in p.vmas.iter() {
         let (os, oe) = (old.start, old.end);
         if oe <= start || os >= end { out.push(*old); continue; }
-        if os < start { out.push(Vma { start: os, end: start, ..*old }); }
+        if os < start { out.push(clip_vma(old, os, start)); }
         let ls = core::cmp::max(os, start);
         let le = core::cmp::min(oe, end);
-        out.push(Vma { start: ls, end: le, rights, ..*old });
-        if oe > end { out.push(Vma { start: end, end: oe, ..*old }); }
+        out.push(Vma { rights, ..clip_vma(old, ls, le) });
+        if oe > end { out.push(clip_vma(old, end, oe)); }
     }
     out.sort_by_key(|v| v.start);
-    p.vmas = out;
+    *p.vmas = out;
 }
 
 /// Drop a materialised page: unmap from VSpace, release its Frame reference.
@@ -1734,9 +1774,9 @@ fn spawn_exec(path: &[u8], argv: &[Vec<u8>]) -> Option<Proc> {
     let vspace = e::vspace_create()?;
     let pid = unsafe { let p = NEXT_PID; NEXT_PID += 1; p };
     let mut p = Proc {
-        pid, tid: 0, vspace, pages: BTreeMap::new(), huge: BTreeMap::new(), vmas: Vec::new(),
+        pid, tid: 0, vspace, pages: Shared::new(BTreeMap::new()), huge: Shared::new(BTreeMap::new()), vmas: Shared::new(Vec::new()),
         brk_base: 0, brk_cur: 0, mmap_next: 0x7000_0000_0000, fs_base: 0,
-        fds: BTreeMap::new(), exited: false, exit_code: 0, parent_pid: 0,
+        fds: Shared::new(BTreeMap::new()), exited: false, exit_code: 0, parent_pid: 0,
         argv0: if argv.is_empty() { path.to_vec() } else { argv[0].clone() },
         wait_for: None, wait_reply: None, vdso_base: 0, cwd: b"/".to_vec(),
         pending_pipe: None, pending_pipe_reply: None,
@@ -1744,7 +1784,7 @@ fn spawn_exec(path: &[u8], argv: &[Vec<u8>]) -> Option<Proc> {
         pending_sleep: None,
         futex_wait: None, sig_saved: None,
         sig_pending: Vec::new(), sig_handler: BTreeMap::new(), sig_restorer: 0,
-        threads: Vec::new(), is_thread: false,
+        threads: Vec::new(), is_thread: false, group_id: 0,
         itimer_next: 0, itimer_interval: 0,
     };
     if used_ldso { elf_idx = ld_idx; }
@@ -2452,12 +2492,34 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             let addr = a[0]; let len = (a[1] + 0xfff) & !0xfff;
             let prot = a[2]; let flags = a[3]; let fd = a[4] as i32; let off = a[5];
             let fixed = flags & 0x10 != 0;
+            let fixed_noreplace = flags & 0x100000 != 0;
             let anon = (flags & 0x20 != 0) || fd < 0 || (fd as u32) == 0xffff_ffff;
-            let base = if fixed && addr != 0 { addr & !0xfff } else {
-                let b = p.mmap_next;
-                p.mmap_next = (b + len + 0x1000) & !0xfff;
+            // Does [s, e) overlap any existing VMA or materialised page?
+            let overlaps = |p: &Proc, s: u64, e: u64| -> bool {
+                if p.vmas.iter().any(|v| v.start < e && v.end > s) { return true; }
+                p.pages.range(s..e).next().is_some() ||
+                    p.huge.iter().any(|(&hb, _)| hb < e && hb + 0x20_0000 > s)
+            };
+            if fixed_noreplace && addr != 0 && overlaps(p, addr & !0xfff, (addr & !0xfff) + len) {
+                ret = -17; // EEXIST
+                return Some(ret);
+            }
+            let base = if (fixed || fixed_noreplace) && addr != 0 { addr & !0xfff } else {
+                // Non-fixed: honour a free page-aligned hint, else allocate
+                // from mmap_next, skipping over any existing mapping.
+                let mut b = if addr != 0 && addr & 0xfff == 0 && !overlaps(p, addr, addr + len) { addr } else { p.mmap_next };
+                while overlaps(p, b, b + len) { b = (b + len + 0x1000) & !0xfff; }
                 b
             };
+            // MAP_FIXED mappings must also advance the bump pointer so later
+            // non-fixed mmaps never overlap them.
+            let end = base + len + 0x1000;
+            if end > p.mmap_next { p.mmap_next = end; }
+            // A fixed mapping replaces whatever was there: drop stale
+            // materialised pages in the range (push_vma clips the VMAs).
+            if fixed || fixed_noreplace {
+                unmap_range_pages(p, base, len);
+            }
             let mut rights = P_READ | P_USER;
             if prot & 2 != 0 { rights |= P_WRITE; }
             if prot & 4 != 0 { rights |= P_EXEC; }
@@ -4211,12 +4273,35 @@ fn main() -> ! {
                 let mut rw = tf_load(&procs[pi]);
                 let fpc = rw[R_RIP];
                 let frsp = rw[R_RSP];
-                console(b"[lsrv] segv pid="); putn(procs[pi].pid); console(b" addr="); hex(faddr); console(b" pc="); hex(fpc); console(b" rsp="); hex(frsp); console(b"\n");
-                let _ = e::task_kill(procs[pi].tid);
-                procs[pi].exited = true;
-                procs[pi].exit_code = -11; // SIGSEGV-like
-                destroy_proc_space(&mut procs[pi]);
-                close_all_fds(&mut procs[pi]);
+                console(b"[lsrv] segv pid="); putn(procs[pi].pid); console(b" prog="); console(&procs[pi].argv0); console(b" addr="); hex(faddr); console(b" pc="); hex(fpc); console(b" rsp="); hex(frsp); console(b"\n");
+                if procs[pi].is_thread {
+                    // A fatal fault in a thread kills the whole thread group.
+                    let gpid = procs[pi].group_id;
+                    let tids: Vec<usize> = procs.iter().filter(|p| p.pid == gpid || (p.is_thread && p.group_id == gpid)).map(|p| p.tid).collect();
+                    for t in tids {
+                        if let Some(i) = procs.iter().position(|p| p.tid == t) {
+                            procs[i].exited = true; procs[i].exit_code = -11;
+                            let _ = e::task_kill(t);
+                        }
+                    }
+                    if let Some(li) = procs.iter().position(|p| p.pid == gpid) {
+                        destroy_proc_space(&mut procs[li]);
+                        close_all_fds(&mut procs[li]);
+                    }
+                } else {
+                    let _ = e::task_kill(procs[pi].tid);
+                    procs[pi].exited = true;
+                    procs[pi].exit_code = -11; // SIGSEGV-like
+                    let tids: Vec<usize> = procs[pi].threads.clone();
+                    for t in tids {
+                        if let Some(i) = procs.iter().position(|p| p.tid == t && !p.exited) {
+                            procs[i].exited = true; procs[i].exit_code = -11;
+                            let _ = e::task_kill(t);
+                        }
+                    }
+                    destroy_proc_space(&mut procs[pi]);
+                    close_all_fds(&mut procs[pi]);
+                }
                 wake_pipe_waiters(&mut procs);
                 reap_waiters(&mut procs);
                 continue;
@@ -4368,7 +4453,12 @@ fn main() -> ! {
                 match ctid {
                     Some(t) => {
                         let ctid_pid = t.pid;
+                        let gpid = t.group_id;
                         procs.push(t);
+                        let new_tid = procs[procs.len() - 1].tid;
+                        if let Some(li) = procs.iter().position(|p| p.pid == gpid) {
+                            procs[li].threads.push(new_tid);
+                        }
                         // write tid to ctid pointer in the child's (shared) memory
                         if child_tid_ptr != 0 { gwrite(&mut procs[pi], child_tid_ptr, &(ctid_pid as u32).to_le_bytes()); }
                         if cptid != 0 { gwrite(&mut procs[pi], cptid, &(ctid_pid as u32).to_le_bytes()); }
@@ -4831,8 +4921,32 @@ fn release_proc_pipes(p: &mut Proc, procs: &mut Vec<Proc>) {
 
 /// Resolve a guest page fault: lazily materialise a VMA page, or copy a
 /// copy-on-write page. Returns false to kill the task (segfault).
+/// Drop any materialised pages in [addr, addr+len) and clip VMAs (used when a
+/// new mmap replaces an existing mapping, e.g. ld.so MAP_FIXED over a page
+/// that was already faulted in as anonymous memory). Without this a stale
+/// anon page would shadow the file-backed VMA forever.
+fn unmap_range_pages(p: &mut Proc, addr: u64, len: u64) {
+    let hbases: Vec<u64> = p.huge.keys().copied()
+        .filter(|&hb| hb < addr + len && hb + 0x20_0000 > addr).collect();
+    for hb in hbases {
+        if hb >= addr && hb + 0x20_0000 <= addr + len {
+            if let Some(hp) = p.huge.remove(&hb) {
+                let _ = e::vspace_unmap_va(p.vspace, hb);
+                let rf = frame_refs();
+                let last = match rf.get(&hp.objid) { Some(&c) => c <= 1, None => true };
+                if last { rf.remove(&hp.objid); free_frame_maybe_huge(hp.slot, hp.objid); }
+                else { *rf.get_mut(&hp.objid).unwrap() -= 1; }
+            }
+        } else {
+            let _ = split_huge_page(p, hb);
+        }
+    }
+    let victims: Vec<u64> = p.pages.keys().copied()
+        .filter(|&va| va >= addr && va < addr + len).collect();
+    for va in victims { remove_page(p, va); }
+}
+
 fn handle_fault(p: &mut Proc, page: u64, is_write: bool) -> bool {
-    let _ = is_write;
     let vma = match vma_for(p, page) {
         Some(v) => v,
         None => {
@@ -4895,6 +5009,7 @@ fn handle_fault(p: &mut Proc, page: u64, is_write: bool) -> bool {
 /// new Frames in batches (VSPACE_MAP_RANGE: up to 64 pages per invoke) instead
 /// of one VSPACE_MAP per page. The faulting page is mandatory; the rest of the
 /// window is best-effort (stops at the first page that cannot be materialised).
+
 fn populate_window(p: &mut Proc, page: u64, win_pages: u64, vma: &Vma) -> bool {
     // If the page is covered by a 2 MiB huge page, split it so a 4 KiB Frame
     // slot exists (handle_fault returns early for huge pages).
@@ -4990,9 +5105,9 @@ fn do_clone_thread(parent: &mut Proc, tw: &[u64; 52], entry: u64, tls: u64) -> O
     let pid = unsafe { let p = NEXT_PID; NEXT_PID += 1; p };
     let tid = e::create_task_in_vspace(parent.vspace, entry, tw[R_RSP], 0)?;
     let mut t = Proc {
-        pid, tid, vspace: parent.vspace, pages: BTreeMap::new(), huge: BTreeMap::new(),
-        vmas: parent.vmas.clone(), brk_base: parent.brk_base, brk_cur: parent.brk_cur,
-        mmap_next: parent.mmap_next, fs_base: if tls != 0 { tls } else { parent.fs_base }, fds: parent.fds.clone(),
+        pid, tid, vspace: parent.vspace, pages: parent.pages.clone_shallow(), huge: parent.huge.clone_shallow(),
+        vmas: parent.vmas.clone_shallow(), brk_base: parent.brk_base, brk_cur: parent.brk_cur,
+        mmap_next: parent.mmap_next, fs_base: if tls != 0 { tls } else { parent.fs_base }, fds: parent.fds.clone_shallow(),
         exited: false, exit_code: 0, parent_pid: parent.pid, argv0: parent.argv0.clone(),
         wait_for: None, wait_reply: None, vdso_base: parent.vdso_base, cwd: parent.cwd.clone(),
         pending_pipe: None, pending_pipe_reply: None,
@@ -5000,14 +5115,10 @@ fn do_clone_thread(parent: &mut Proc, tw: &[u64; 52], entry: u64, tls: u64) -> O
         pending_sleep: None,
         futex_wait: None, sig_saved: None,
         sig_pending: Vec::new(), sig_handler: parent.sig_handler.clone(), sig_restorer: parent.sig_restorer,
-        threads: Vec::new(), is_thread: true,
+        threads: Vec::new(), is_thread: true, group_id: if parent.is_thread { parent.group_id } else { parent.pid },
         itimer_next: 0, itimer_interval: 0,
     };
-    for f in t.fds.values() { inc_pipe_end(f); }
-    // Share all currently materialised pages (same Frame slots; no COW so both
-    // threads see each other's writes, like real Linux threads).
-    for (&va, &pg) in parent.pages.iter() { t.pages.insert(va, pg); }
-    for (&va, &hp) in parent.huge.iter() { t.huge.insert(va, hp); }
+    // Threads share the leader's fd table (CLONE_FILES): no refcount change.
     // Wire the thread's TCB exactly like a process task: fault endpoint,
     // syscall delegation, TLS, then start it at the clone return point.
     let ep = unsafe { HANDLER_EP };
@@ -5016,7 +5127,6 @@ fn do_clone_thread(parent: &mut Proc, tw: &[u64; 52], entry: u64, tls: u64) -> O
     if t.fs_base != 0 { let _ = e::set_tls(tid, t.fs_base); }
     if e::write_regs(tid, &tw[..TF_WORDS]).is_none() { let _ = e::task_kill(tid); return None; }
     if !e::start_task(tid) { let _ = e::task_kill(tid); return None; }
-    parent.threads.push(tid);
     Some(t)
 }
 
@@ -5025,16 +5135,16 @@ fn do_fork(parent: &mut Proc, parent_w: &[u64; 52]) -> Option<Proc> {
     let vspace = e::vspace_create()?;
     let pid = unsafe { let p = NEXT_PID; NEXT_PID += 1; p };
     let mut child = Proc {
-        pid, tid: 0, vspace, pages: BTreeMap::new(), huge: BTreeMap::new(), vmas: parent.vmas.clone(),
+        pid, tid: 0, vspace, pages: Shared::new(BTreeMap::new()), huge: Shared::new(BTreeMap::new()), vmas: parent.vmas.clone(),
         brk_base: parent.brk_base, brk_cur: parent.brk_cur, mmap_next: parent.mmap_next,
         fs_base: parent.fs_base, fds: parent.fds.clone(), exited: false, exit_code: 0,
-        parent_pid: parent.pid, argv0: parent.argv0.clone(), wait_for: None, wait_reply: None, vdso_base: 0, cwd: parent.cwd.clone(),
+        parent_pid: if parent.is_thread { parent.group_id } else { parent.pid }, argv0: parent.argv0.clone(), wait_for: None, wait_reply: None, vdso_base: 0, cwd: parent.cwd.clone(),
         pending_pipe: None, pending_pipe_reply: None,
         pending_epoll: None,
         pending_sleep: None,
         futex_wait: None, sig_saved: None,
         sig_pending: Vec::new(), sig_handler: parent.sig_handler.clone(), sig_restorer: parent.sig_restorer,
-        threads: Vec::new(), is_thread: false,
+        threads: Vec::new(), is_thread: false, group_id: 0,
         itimer_next: 0, itimer_interval: 0,
     };
     for f in child.fds.values() { inc_pipe_end(f); }

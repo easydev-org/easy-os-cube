@@ -109,7 +109,23 @@ int main(int argc, char **argv) {
   pid_t wmp = -1;
   const char *wm = getenv("X11_WM");
   if (wm && wm[0]) {
-    char *wm_argv[] = { (char *)wm, "-f", "/etc/X11/twmrc", NULL };
+    /* X11_WM_ARGS: optional space-separated args for the WM (default twm -f). */
+    static char argsbuf[256];
+    char *wm_argv[8]; int n = 0;
+    wm_argv[n++] = (char *)wm;
+    const char *wa = getenv("X11_WM_ARGS");
+    if (wa && wa[0]) {
+      strncpy(argsbuf, wa, sizeof argsbuf - 1);
+      argsbuf[sizeof argsbuf - 1] = 0;
+      char *tok = strtok(argsbuf, " ");
+      while (tok && n < 7) { wm_argv[n++] = tok; tok = strtok(NULL, " "); }
+    } else if (strstr(wm, "twm")) {
+      /* twm's default config path (/etc/X11/twm/system.twmrc) is not packaged
+       * in the minimal rootfs: point it at our self-contained twmrc. */
+      wm_argv[n++] = "-f";
+      wm_argv[n++] = "/etc/X11/twmrc";
+    }
+    wm_argv[n] = NULL;
     wmp = run(wm_argv);
     printf("XLAUNCH_WM_PID=%d\n", (int)wmp);
     msleep(1200);
@@ -119,7 +135,18 @@ int main(int argc, char **argv) {
   int st = 0;
   waitpid(cp, &st, 0);
   printf("XLAUNCH_CLIENT_STATUS=%d t=%ldms\n", WIFEXITED(st) ? WEXITSTATUS(st) : -1, now_ms() - t0);
-  if (wmp > 0) { kill(wmp, SIGTERM); waitpid(wmp, NULL, 0); }
+  if (wmp > 0) {
+    int wst = 0;
+    /* WM should still be alive while the client runs; if it exited early say so. */
+    int w_alive = waitpid(wmp, &wst, WNOHANG) == 0;
+    printf("XLAUNCH_WM_ALIVE=%d\n", w_alive);
+    if (w_alive) { kill(wmp, SIGTERM); waitpid(wmp, &wst, 0); }
+    printf("XLAUNCH_WM_STATUS=%d\n", WIFEXITED(wst) ? WEXITSTATUS(wst) : -WTERMSIG(wst));
+    {
+      int wf = open("/tmp/wm.out", O_RDONLY);
+      if (wf >= 0) { char b[512]; ssize_t n; int total = 0; printf("XLAUNCH_WMLOG_BEGIN\n"); while ((n = read(wf, b, sizeof b)) > 0) { if (write(1, b, n) < 0) break; total += n; if (total > 4096) break; } close(wf); printf("\nXLAUNCH_WMLOG_END\n"); }
+    }
+  }
   /* Stop the X server; "-noreset -terminate" does not exit on its own. */
   kill(xp, SIGTERM);
   waitpid(xp, NULL, 0);

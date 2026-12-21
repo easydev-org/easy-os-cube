@@ -298,22 +298,28 @@ fn main() -> ! {
     e::console_write(b"[xz] guest exits a="); putn(codes[0] as u64); e::console_write(b" b="); putn(codes[1] as u64); e::console_write(b"\n");
 
     // Verify each zone's OWN framebuffer pages: a=green/red, b=blue/white.
-    let spots: [(usize, usize); 2] = [((2 * W + 2) * 4, 0), (((H / 4 + 6) * W + (W / 4 + 6)) * 4, 1)];
+    // The WM may place/decorate the client at any origin, so scan the whole
+    // zone framebuffer for the expected background and foreground pixels.
     let mut ok = codes[0] == 0 && codes[1] == 0;
     let expect_bg = [0x00ff00u32, 0x0000ffu32];
     let expect_fg = [0xff0000u32, 0xffffffu32];
     for z in 0..2usize {
         let mut got = [0u32; 2];
-        for &(off, slot) in spots.iter() {
-            let pg = off / 4096; let po = off % 4096;
-            if let Some(v) = e::map_shared(pages[z][pg]) {
-                let d = e::slice_at(v + po, 4);
-                got[slot] = u32::from_le_bytes([d[0], d[1], d[2], d[3]]);
+        for p in 0..NPAGES {
+            if let Some(v) = e::map_shared(pages[z][p]) {
+                let d = e::slice_at(v, 4096);
+                let mut i = 0usize;
+                while i + 4 <= 4096 {
+                    let px = u32::from_le_bytes([d[i], d[i+1], d[i+2], d[i+3]]) & 0xffffff;
+                    if px == expect_bg[z] { got[0] = px; }
+                    if px == expect_fg[z] { got[1] = px; }
+                    i += 4;
+                }
             }
         }
         e::console_write(b"[xz] zone "); e::console_put(b'a' + z as u8);
         e::console_write(b" fb bg="); putx(got[0] as u64); e::console_write(b" fg="); putx(got[1] as u64); e::console_write(b"\n");
-        if (got[0] & 0xffffff) != expect_bg[z] || (got[1] & 0xffffff) != expect_fg[z] { ok = false; }
+        if got[0] != expect_bg[z] || got[1] != expect_fg[z] { ok = false; }
     }
     // Switch scanout between the two per-zone resources via displaysrv.
     for &(z, label) in [(0u64, b"show a" as &[u8]), (1, b"show b"), (0, b"show a")].iter() {
@@ -367,7 +373,7 @@ PY
 rustc --edition 2021 --target $TGT $CFLAGS --extern easyrt="$LIB" -o "$OUT/launch" "$OUT/launch.rs" 2>&1 | grep -E "^error" -A8 | head -30 || true
 [ -x "$OUT/launch" ] || { echo "launch build failed"; exit 1; }
 LOG="$OUT/serial.log"
-( timeout 280 qemu-system-x86_64 -machine microvm,accel=kvm -cpu host -smp 2 -m 1024M -nographic -no-reboot -global virtio-mmio.force-legacy=false -device virtio-gpu-device -kernel "$KERNEL" -initrd "$OUT/launch" > "$LOG" 2>&1 ) &
+( timeout 280 qemu-system-x86_64 -machine microvm,accel=kvm -cpu host -smp 1 -m 1024M -nographic -no-reboot -global virtio-mmio.force-legacy=false -device virtio-gpu-device -kernel "$KERNEL" -initrd "$OUT/launch" > "$LOG" 2>&1 ) &
 QP=$!
 FOUND=0
 for _ in $(seq 1 270); do

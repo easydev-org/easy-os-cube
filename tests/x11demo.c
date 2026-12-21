@@ -11,6 +11,7 @@
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
 #include <X11/keysym.h>
+#include <X11/Xatom.h>
 #include <X11/extensions/XTest.h>
 #include <stdio.h>
 #include <string.h>
@@ -36,8 +37,11 @@ int main(int argc, char **argv) {
   int SW = DisplayWidth(d, scr), SH = DisplayHeight(d, scr);
   printf("XOPEN_OK %dx%d\n", SW, SH);
   int wm_mode = getenv("X11_WM_MODE") != NULL;
+  /* Keep the client full-screen: the injected pointer ends up at the
+   * bottom-right corner of the 128x96 zone screen, so a smaller window would
+   * lose focus/click events under focus-follows-mouse WMs like twm. */
   int W = SW, H = SH;
-  Window w = XCreateSimpleWindow(d, root, 0, 0, W, H, 0, 0, fg);
+  Window w = XCreateSimpleWindow(d, root, 0, 0, W, H, 0, 0, bg);
   XSelectInput(d, w, ExposureMask | KeyPressMask | ButtonPressMask | PointerMotionMask | StructureNotifyMask);
   XMapWindow(d, w);
   XStoreName(d, w, "easyx11");
@@ -47,28 +51,67 @@ int main(int argc, char **argv) {
     while (XPending(d)) { XNextEvent(d, &ev); if (ev.type == MapNotify) mapped = 1; }
     if (!mapped) usleep(10000);
   }
-  /* In WM mode wait for the window manager to reparent (manage) our window. */
+  /* In WM mode wait until the window manager has reparented (managed) our
+   * window, and note whether it also published the EWMH
+   * _NET_SUPPORTING_WM_CHECK property. This can take a while under the ring-3
+   * Linux ABI server (openbox loads dozens of shared libraries lazily). */
   int wm_managed = 0;
   int ox = 0, oy = 0;
   if (wm_mode) {
-    for (int i = 0; i < 200 && !wm_managed; i++) {
+    /* Wait for the window manager to reparent (manage) our window; also
+     * check the EWMH _NET_SUPPORTING_WM_CHECK property (openbox sets it, twm
+     * does not). This can take a while under the ring-3 Linux ABI server
+     * (openbox loads dozens of shared libraries lazily). */
+    for (int i = 0; i < 2400 && !wm_managed; i++) {
       Window rr, par, *kids = NULL; unsigned int nk = 0;
       XQueryTree(d, w, &rr, &par, &kids, &nk);
       if (kids) XFree(kids);
       if (par != root) { wm_managed = 1; break; }
-      usleep(20000);
+      usleep(100000);
     }
+    int wm_ready = 0;
+    {
+      Atom prop = XInternAtom(d, "_NET_SUPPORTING_WM_CHECK", True);
+      if (prop != None) {
+        Atom actual = None; int fmt = 0; unsigned long nitems = 0, after = 0;
+        unsigned char *data = NULL;
+        if (XGetWindowProperty(d, root, prop, 0, 1, False, XA_WINDOW, &actual, &fmt,
+                               &nitems, &after, &data) == Success
+            && data != NULL && nitems >= 1) { wm_ready = 1; }
+        if (data) XFree(data);
+      }
+    }
+    printf("WM_READY=%d\n", wm_ready);
     Window child;
-    XTranslateCoordinates(d, w, root, 0, 0, &ox, &oy, &child);
+    for (int i = 0; i < 100; i++) {
+      XTranslateCoordinates(d, w, root, 0, 0, &ox, &oy, &child);
+      if (ox > 0 || oy > 0) break;
+      usleep(50000);
+    }
     printf("WM_MANAGED=%d ORIGIN=%d,%d\n", wm_managed, ox, oy);
     if (!wm_managed) { printf("X11_DEMO_FAIL\n"); XCloseDisplay(d); return 1; }
   }
+  /* In WM mode the WM may resize the client (e.g. openbox adds a title bar
+   * and shrinks the client area), which clears the window with its background.
+   * Wait for the geometry to stabilise before painting. */
+  if (wm_mode) {
+    Window rr, ch; int gx, gy; unsigned int gw = 0, gh = 0, gb, gd;
+    unsigned int pw = 0, ph = 0;
+    for (int i = 0; i < 60; i++) {
+      XGetGeometry(d, w, &rr, &gx, &gy, &gw, &gh, &gb, &gd);
+      if (gw == pw && gh == ph && gw > 0) break;
+      pw = gw; ph = gh;
+      usleep(100000);
+    }
+  }
   GC gc = XCreateGC(d, w, 0, NULL);
-  XSetForeground(d, gc, bg);
-  XFillRectangle(d, w, gc, 0, 0, W, H);
-  XSetForeground(d, gc, fg);
-  XFillRectangle(d, w, gc, W/4, H/4, W/2, H/2);
-  XFlush(d);
+  #define DRAW_CONTENT() do { \
+    XSetForeground(d, gc, bg); \
+    XFillRectangle(d, w, gc, 0, 0, W, H); \
+    XSetForeground(d, gc, fg); \
+    XFillRectangle(d, w, gc, W/4, H/4, W/2, H/2); \
+    XFlush(d); } while (0)
+  DRAW_CONTENT();
   usleep(100000);
   /* Inject key 'a' and mouse click via XTEST. */
   int ev_base, err_base, maj, min;
@@ -100,37 +143,47 @@ int main(int argc, char **argv) {
       }
       else if (ev.type == ButtonPress) { got_btn = 1; printf("GOT_BTN btn=%u x=%d y=%d\n", ev.xbutton.button, ev.xbutton.x, ev.xbutton.y); }
       else if (ev.type == MotionNotify) { got_motion = 1; }
+      else if (ev.type == Expose) { DRAW_CONTENT(); }
     }
     if (got_key && got_btn) break;
     usleep(10000);
   }
   printf("EVENTS key=%d btn=%d motion=%d wrong_key=%d\n", got_key, got_btn, got_motion, wrong_key);
+  /* Check the painted rectangle via a small XGetImage (a full-window image can
+   * fail with BadMatch when the WM places the window partially off-screen). */
   XImage *img = XGetImage(d, w, W/4+2, H/4+2, 1, 1, AllPlanes, ZPixmap);
   unsigned long px = img ? XGetPixel(img, 0, 0) : 0;
   if (img) XDestroyImage(img);
   printf("PIXEL=%06lx\n", px & 0xffffff);
-  /* Read the same pixels back through the guest's /dev/fb0 (the zone's
-   * SharedPages, mapped zero-copy into the X server). */
+  /* Read the zone framebuffer back through the guest's /dev/fb0 (the zone's
+   * SharedPages, mapped zero-copy into the X server) and confirm both the
+   * client background and the painted rect are present. */
   for (int i = 0; i < 10; i++) { XFlush(d); usleep(30000); }
+  int has_bg = 0, has_fg = 0;
   {
     int fb = open("/dev/fb0", O_RDONLY);
     if (fb >= 0) {
-      unsigned int p0 = 0, p1 = 0;
-      off_t o0 = (off_t)((oy + 2) * SW + (ox + 2)) * 4;
-      off_t o1 = (off_t)((oy + H / 4 + 6) * SW + (ox + W / 4 + 6)) * 4;
-      ssize_t r0 = pread(fb, &p0, 4, o0);
-      ssize_t r1 = pread(fb, &p1, 4, o1);
-      printf("FB0_PIXELS r0=%zd p0=%06x r1=%zd p1=%06x\n", r0, p0 & 0xffffff, r1, p1 & 0xffffff);
+      size_t total = (size_t)SW * SH * 4;
+      unsigned char *buf = malloc(total);
+      ssize_t r = buf ? pread(fb, buf, total, 0) : -1;
+      if (r > 0) {
+        for (ssize_t i = 0; i + 4 <= r; i += 4) {
+          unsigned int v = buf[i] | (buf[i+1] << 8) | (buf[i+2] << 16);
+          if (v == (bg & 0xffffff)) has_bg = 1;
+          if (v == (fg & 0xffffff)) has_fg = 1;
+        }
+      }
+      free(buf);
       close(fb);
-      if ((p0 & 0xffffff) != (bg & 0xffffff) || (p1 & 0xffffff) != (fg & 0xffffff)) { printf("FB0_PIXELS_FAIL\n"); }
-      else printf("FB0_PIXELS_OK\n");
+      printf("FB0_PIXELS bg=%d fg=%d\n", has_bg, has_fg);
+      if (has_bg && has_fg) printf("FB0_PIXELS_OK\n"); else printf("FB0_PIXELS_FAIL\n");
     } else {
       printf("FB0_OPEN_FAIL\n");
     }
   }
   for (int i=0;i<20;i++){ XFlush(d); usleep(50000); }
   int ok = 0;
-  if (got_key && got_btn && (px & 0xffffff) == (fg & 0xffffff)) {
+  if (got_key && got_btn && has_bg && has_fg && (px & 0xffffff) == (fg & 0xffffff)) {
     printf("X11_DEMO_OK\n");
     ok = 1;
   } else {

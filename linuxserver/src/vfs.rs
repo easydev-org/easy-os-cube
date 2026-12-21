@@ -442,6 +442,7 @@ impl Vfs {
     }
     fn data_of(&self, idx: usize) -> &[u8] { &self.nodes[idx].data }
     fn size_of(&self, idx: usize) -> u64 { self.nodes[idx].data.len() as u64 }
+    fn path_of(&self, idx: usize) -> &[u8] { &self.nodes[idx].path }
     fn kind_of(&self, idx: usize) -> u8 { self.nodes[idx].kind }
 }
 

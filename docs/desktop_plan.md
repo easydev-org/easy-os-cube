@@ -1,0 +1,120 @@
+# 桌面体系推进计划（每 zone 私有 framebuffer + 真实 Linux 桌面）
+
+> 状态基线：`twm` 单 zone / 双 zone 会话已通过（`tests/run_x11_wm.sh`、`tests/run_x11_zones.sh`）；
+> `openbox` 单 zone 会话已通过（`tests/run_x11_openbox.sh` → `X11_OB_PASS`）。
+> 本文档记录剩余待办与验收标准，作为后续工作的清单。
+
+## 0. 总体目标
+
+- 每个 zone 拥有私有 framebuffer SharedPages（`fb-zone-<letter>[.N]`），
+  同时是 zone compositor 的 framebuffer、guest `/dev/fb0`（零拷贝）和
+  gpud virtio-gpu resource backing；host 只有一个 scanout，通过 `SET_SCANOUT`
+  零拷贝切换。
+- zone 内运行**真实的 Linux 桌面**：X11（Xorg + fbdev + 真实 evdev 输入驱动）
+  和 Wayland（sway / labwc），键鼠由外部 `input-page` 注入，不使用 XTEST。
+- 零内核改动，策略只在 ring-3。
+
+## 1. 当前进行中：openbox（完整 X11 会话）
+
+### 已完成
+- [x] `tests/run_x11_openbox.sh`：自包含打包 openbox + 63 个依赖库 +
+  `/usr/share/X11/locale` + `Clearlooks/Default` 主题 + fontconfig/DejaVu 字体 +
+  精简 `rc.xml`；启动参数 `--sm-disable`；`X11_WM_ARGS` 支持。
+- [x] 定位并修复 linuxserver 三处问题：
+  1. VMA 拆分/裁剪未同步 `Backing::Rootfs` 的文件偏移（`clip_vma`）；
+  2. `mmap(MAP_FIXED)` 未推进 `mmap_next`、未清理被覆盖的旧物化页、
+     不支持 `MAP_FIXED_NOREPLACE`；
+  3. `CLONE_THREAD` 线程持有独立的内存状态，线程内 `mmap`（glibc malloc arena）
+     对 leader/fork 子进程不可见；修复为线程事件期间临时借用 leader 的
+     `pages/huge/vmas/brk/mmap_next`（`swap_procs_asmem`），线程组 fatal
+     fault/exit 一起终止。
+
+### 已完成
+- [x] `tests/run_x11_openbox.sh` → `X11_OB_PASS`：`WM_READY=1`、
+  `WM_MANAGED=1 ORIGIN=1,14`、外部 evdev 键鼠事件送达、`FB0_PIXELS_OK`、
+  `X11_DEMO_OK`，zone SharedPages 校验绿底+红块存在。
+- [x] `x11demo.c`：WM 模式下等待 reparent 后查询 EWMH 属性（twm 不设置该属性
+  也不会阻塞）；窗口背景色用 `bg`（WM resize 时新暴露区域颜色正确）；
+  等待窗口 geometry 稳定后再绘制；处理 `Expose` 重绘；`/dev/fb0` 读回改为
+  扫描整个 framebuffer 校验背景色与前景色（不依赖 WM 放置的窗口原点）。
+- [x] `x11_launcher.c`：`X11_WM_ARGS` 支持；twm 默认附加 `-f /etc/X11/twmrc`；
+  WM 存活/退出状态输出。
+- [x] `tests/run_x11_zones.sh`：双 zone 像素校验改为扫描各自 framebuffer
+  （WM 可任意放置窗口）。
+- [x] 调试输出清理（linuxserver 仅保留精简 segv 摘要，`x11_launcher` 去掉
+  WM 重定向与 `LD_DEBUG`）。
+- [x] 回归通过：`run_x11_wm.sh`（`X11_WM_PASS`）、`run_x11_zones.sh`
+  （`X11_ZONES_PASS`）、`run_x11_evdev.sh`（`X11_EVDEV_PASS`）、
+  `run_x11_fb0.sh`（`X11_FB0_PASS`）。
+- [x] 提交并推送 cube。
+
+### 后续可优化
+- [ ] 128x96 屏幕上 openbox 装饰/布局优化（无标题栏、1px 边框）或增大分辨率。
+- [ ] `run_fb0_display.sh` 回归。
+- [ ] openbox 双 zone 并发会话测试。
+
+## 2. 桌面完善（X11 面板/多窗口）
+
+- [ ] 在 zone 桌面加入面板/任务栏（如 `tint2`），自包含打包进 rootfs。
+- [ ] 根窗口壁纸/背景色。
+- [ ] 多窗口场景验证：
+  - [ ] 启动两个 X 客户端窗口，均被 WM 管理；
+  - [ ] 焦点切换（点击聚焦、Alt+Tab 循环）；
+  - [ ] 窗口拖拽移动（标题栏/边框，真实鼠标相对移动）；
+  - [ ] 窗口关闭（WM 的关闭按钮或快捷键），确认客户端退出；
+  - [ ] 窗口最大化/还原（如 openbox 支持）。
+- [ ] 双 zone 各自运行 openbox 桌面（参照 `run_x11_zones.sh`），验证输入与
+  framebuffer 隔离。
+
+## 3. 其他窗口管理器 / 桌面环境
+
+- [ ] `i3`：自包含 rootfs（i3 + 依赖 + 配置），验证 `WM_MANAGED` 与输入；
+- [ ] `xfce`（xfwm4 + 轻量会话）：评估体积与启动时间，验证核心窗口管理；
+- [ ] `cinnamon`：评估（依赖 GNOME 栈，可能过重，先做可行性调研）；
+- [ ] 每个 WM 一个 E2E 脚本（`run_x11_<wm>.sh`），沿用现有约定：
+  自包含 rootfs、外部 evdev 输入、`/dev/fb0` 读回 + SharedPages 校验。
+
+## 4. Wayland 桌面
+
+- [ ] 评估 guest 内 Wayland 合成器运行环境：
+  - [ ] headless/`wlroots` 后端（sway `WLR_BACKENDS=headless` 或
+    `WLR_RENDERER=pixman` + 输出到共享内存/fbdev）；
+  - [ ] 所需协议/设备（DRM 或 headless、`/dev/shm`、memfd、eventfd、signalfd、
+    timerfd、epoll 等）在 linuxserver 中的支持缺口清单；
+  - [ ] 输入：libinput 或自定义 evdev 读取，继续使用 `input-page` 注入；
+  - [ ] 客户端：wayland 客户端（如 `weston-terminal`/`foot`/简单 shm 客户端）
+    渲染到 zone framebuffer，像素校验。
+- [ ] `sway` E2E：`tests/run_wayland_sway.sh`；
+- [ ] `labwc` E2E：`tests/run_wayland_labwc.sh`；
+- [ ] 若 Wayland 需要 DRM 渲染，评估用 virtio-gpu 或 pixman 软件渲染输出到
+  SharedPages 的可行路径（保持零内核改动）。
+
+## 5. 性能与体验
+
+- [ ] Xorg 冷启动约 30–32 秒，分析瓶颈：
+  - [ ] 逐 syscall 模拟开销 / 100 Hz tick 影响；
+  - [ ] epoll 轮询与缺页路径优化；
+  - [ ] 大库（openbox 63 个库）加载的缺页批量窗口调优。
+- [ ] 外部注入器支持更多事件（组合键、滚轮、多按键序列）。
+- [ ] displaysrv / zonecomp 集成：zone 桌面切换的流畅度与帧完整性。
+
+## 6. 回归与文档
+
+- [ ] 所有桌面测试脚本保持自包含、可重复、并发隔离；
+- [ ] 回归清单：
+  - `run_fb0_display.sh` → `FB0_DISPLAY_PASS`
+  - `run_x11_fb0.sh` → `X11_FB0_PASS`
+  - `run_x11_evdev.sh` → `X11_EVDEV_PASS`
+  - `run_x11_wm.sh` → `X11_WM_PASS`
+  - `run_x11_zones.sh` → `X11_ZONES_PASS`
+  - `run_x11_openbox.sh` → `X11_OB_PASS`
+  - 后续 `run_x11_i3.sh`、`run_wayland_sway.sh` 等
+- [ ] 更新 `docs/architecture.md` 中关于桌面/输入链路的说明（如有必要）。
+
+## 7. 提交与推送约定
+
+- 外部仓库按「内核 → easyrt → servers」顺序推送；workspace 依赖 `branch = "main"`；
+- 临时诊断提交必须回退，工作区最终 clean；
+- 提交用 `git -c user.name=easyos -c user.email=easyos@localhost`；
+- push 走 `https_proxy=http://mihomo.infra.svc.cluster.local:7890`；
+- 等待后台任务时 sleep ≤ 60 秒，不静默轮询。
