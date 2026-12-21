@@ -117,6 +117,19 @@ Section "ServerLayout"
 EndSection
 XEOF
 
+# Window manager (twm) + its X libs + config in the guest rootfs.
+mkdir -p "$OUT/rootfs/usr/bin" "$OUT/rootfs/etc/X11"
+cp /usr/bin/twm "$OUT/rootfs/usr/bin/twm"
+for l in libXmu.so.6 libXt.so.6 libICE.so.6 libSM.so.6 libuuid.so.1 libXext.so.6 libX11.so.6 libxcb.so.1 libXau.so.6 libXdmcp.so.6; do
+  [ -e "$OUT/rootfs/usr/lib/x86_64-linux-gnu/$l" ] || cp "/usr/lib/x86_64-linux-gnu/$l" "$OUT/rootfs/usr/lib/x86_64-linux-gnu/"
+done
+cat > "$OUT/rootfs/etc/X11/twmrc" <<'TWEOF'
+NoGrabServer
+NoTitle
+NoIconManagers
+BorderWidth 1
+TWEOF
+
 cp "$OUT/x11demo" "$OUT/x11_launcher" "$OUT/rootfs/tmp/"
 chmod 755 "$OUT/rootfs/tmp/x11demo" "$OUT/rootfs/tmp/x11_launcher"
 printf '/tmp/x11_launcher\0/tmp/x11demo\0' > "$OUT/rootfs/etc/cube/cmd"
@@ -269,9 +282,9 @@ fn main() -> ! {
             let _ = e::cap_copy_named(pages[z][p], lpid as usize, e::CAP_READ | e::CAP_WRITE | e::CAP_GRANT, &nm[..nl]);
         }
         let wenv = b"FB0_W=128"; let henv = b"FB0_H=96";
-        let eev = b"X11_EVDEV=1";
+        let eev = b"X11_EVDEV=1"; let wm = b"X11_WM=/usr/bin/twm";
         let zenv: &[u8] = if z == 0 { b"ZONE_ID=a" } else { b"ZONE_ID=b" };
-        if let Some(sp) = e::build_startup_page(&[b"linuxserver"], &[wenv, henv, eev, zenv], &[]) { let _ = e::map_into(lpid as usize, sp, e::STARTUP_VA); }
+        if let Some(sp) = e::build_startup_page(&[b"linuxserver"], &[wenv, henv, eev, wm, zenv], &[]) { let _ = e::map_into(lpid as usize, sp, e::STARTUP_VA); }
         let _ = e::start_task(lpid);
     }
     let mut codes = [0i64; 2];
@@ -359,7 +372,7 @@ QP=$!
 FOUND=0
 for _ in $(seq 1 270); do
   sleep 1
-  if tr -d '\000\r' < "$LOG" 2>/dev/null | grep -q "X11_ZONES_OK" && [ "$(tr -d '\000\r' < "$LOG" 2>/dev/null | grep -ac 'X11_DEMO_OK')" = "2" ]; then FOUND=1; break; fi
+  if tr -d '\000\r' < "$LOG" 2>/dev/null | grep -q "X11_ZONES_OK" && [ "$(tr -d '\000\r' < "$LOG" 2>/dev/null | grep -ac 'X11_DEMO_OK')" = "2" ] && [ "$(tr -d '\000\r' < "$LOG" 2>/dev/null | grep -ac 'WM_MANAGED=1')" = "2" ]; then FOUND=1; break; fi
   if tr -d '\000\r' < "$LOG" 2>/dev/null | grep -q "X11_ZONES_FAIL"; then break; fi
   kill -0 $QP 2>/dev/null || break
 done
