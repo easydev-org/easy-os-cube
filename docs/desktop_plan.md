@@ -186,6 +186,19 @@
   - `run_x11_i3.sh` → `X11_I3_PASS`
   - `run_wayland_sway.sh` → `WL_SWAY_PASS`
   - `run_wayland_labwc.sh` → `WL_LABWC_PASS`
+  - `run_desktop_tty.sh` → `DESKTOP_TTY_PASS`（5 zone 1024×768：i3/openbox/
+    xfwm4/sway/labwc，私有 768 页 framebuffer，host scanout 循环切换 +
+    QMP screendump 逐区颜色校验）
+- [x] `run_desktop_tty.sh` 新增的 linuxserver 修复：`has_parked()`（任务停泊在
+  nanosleep/epoll/poll 时，exit/fork/fault 后回到轮询循环而非阻塞
+  `reply_recv_regs`，否则定时器永不触发）；`SO_PEERCRED` 返回真实
+  `struct ucred`（D-Bus EXTERNAL 认证）；`fb_init` 按几何枚举最多 1024 页
+  （1024×768 = 768 页）；easyrt `named_slot` 固定区间 + `cap_revoke` 释放
+  server 端每次 RPC 收到的 buffer cap 副本（避免 cap 表耗尽）。
+- [ ] xfwm4 zone（c）在 5-zone 并发时仍会在约 100s 后台崩溃
+  （`malloc(): unaligned tcache chunk detected`，ld.so `_dl_*`）；桌面就绪
+  与截图在崩溃前已完成，但长期稳定性待查（疑似多进程共享 /dev/shm 或
+  futex 相关）。
 - [ ] 更新 `docs/architecture.md` 中关于桌面/输入链路的说明（如有必要）。
 
 ## 7. 提交与推送约定
