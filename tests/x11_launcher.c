@@ -51,6 +51,7 @@ static pid_t run(char *const argv[]) {
     setenv("HOME", "/root", 1);
     setenv("TMPDIR", "/tmp", 1);
     if (getenv("X11_EVDEV")) setenv("X11_NO_XTEST", "1", 1);
+    if (getenv("X11_WM")) setenv("X11_WM_MODE", "1", 1);
     execv(argv[0], argv);
     printf("EXEC_FAIL %s\n", argv[0]);
     _exit(127);
@@ -103,11 +104,22 @@ int main(int argc, char **argv) {
   }
   printf("XLAUNCH_READY sock=%d log=%d accepted=%d t=%ldms\n", ready, log_seen, accepted, now_ms() - t0);
   if (!ready || !log_seen || !accepted) { dump_log("FAIL"); return 2; }
+  /* Optional window manager (X11_WM=/usr/bin/twm): start it before the client
+   * so the client's window is managed (reparented) by a real WM. */
+  pid_t wmp = -1;
+  const char *wm = getenv("X11_WM");
+  if (wm && wm[0]) {
+    char *wm_argv[] = { (char *)wm, "-f", "/etc/X11/twmrc", NULL };
+    wmp = run(wm_argv);
+    printf("XLAUNCH_WM_PID=%d\n", (int)wmp);
+    msleep(1200);
+  }
   char *cli_argv[] = { (char *)client, NULL };
   pid_t cp = run(cli_argv);
   int st = 0;
   waitpid(cp, &st, 0);
   printf("XLAUNCH_CLIENT_STATUS=%d t=%ldms\n", WIFEXITED(st) ? WEXITSTATUS(st) : -1, now_ms() - t0);
+  if (wmp > 0) { kill(wmp, SIGTERM); waitpid(wmp, NULL, 0); }
   /* Stop the X server; "-noreset -terminate" does not exit on its own. */
   kill(xp, SIGTERM);
   waitpid(xp, NULL, 0);

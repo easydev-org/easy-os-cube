@@ -33,8 +33,10 @@ int main(int argc, char **argv) {
   if (!d) { printf("XOPEN_FAIL DISPLAY=%s\n", getenv("DISPLAY") ? getenv("DISPLAY") : "(null)"); return 1; }
   int scr = DefaultScreen(d);
   Window root = RootWindow(d, scr);
-  int W = DisplayWidth(d, scr), H = DisplayHeight(d, scr);
-  printf("XOPEN_OK %dx%d\n", W, H);
+  int SW = DisplayWidth(d, scr), SH = DisplayHeight(d, scr);
+  printf("XOPEN_OK %dx%d\n", SW, SH);
+  int wm_mode = getenv("X11_WM_MODE") != NULL;
+  int W = SW, H = SH;
   Window w = XCreateSimpleWindow(d, root, 0, 0, W, H, 0, 0, fg);
   XSelectInput(d, w, ExposureMask | KeyPressMask | ButtonPressMask | PointerMotionMask | StructureNotifyMask);
   XMapWindow(d, w);
@@ -44,6 +46,22 @@ int main(int argc, char **argv) {
   for (int i = 0; i < 100 && !mapped; i++) {
     while (XPending(d)) { XNextEvent(d, &ev); if (ev.type == MapNotify) mapped = 1; }
     if (!mapped) usleep(10000);
+  }
+  /* In WM mode wait for the window manager to reparent (manage) our window. */
+  int wm_managed = 0;
+  int ox = 0, oy = 0;
+  if (wm_mode) {
+    for (int i = 0; i < 200 && !wm_managed; i++) {
+      Window rr, par, *kids = NULL; unsigned int nk = 0;
+      XQueryTree(d, w, &rr, &par, &kids, &nk);
+      if (kids) XFree(kids);
+      if (par != root) { wm_managed = 1; break; }
+      usleep(20000);
+    }
+    Window child;
+    XTranslateCoordinates(d, w, root, 0, 0, &ox, &oy, &child);
+    printf("WM_MANAGED=%d ORIGIN=%d,%d\n", wm_managed, ox, oy);
+    if (!wm_managed) { printf("X11_DEMO_FAIL\n"); XCloseDisplay(d); return 1; }
   }
   GC gc = XCreateGC(d, w, 0, NULL);
   XSetForeground(d, gc, bg);
@@ -98,8 +116,8 @@ int main(int argc, char **argv) {
     int fb = open("/dev/fb0", O_RDONLY);
     if (fb >= 0) {
       unsigned int p0 = 0, p1 = 0;
-      off_t o0 = (off_t)(2 * W + 2) * 4;
-      off_t o1 = (off_t)((H / 4 + 6) * W + (W / 4 + 6)) * 4;
+      off_t o0 = (off_t)((oy + 2) * SW + (ox + 2)) * 4;
+      off_t o1 = (off_t)((oy + H / 4 + 6) * SW + (ox + W / 4 + 6)) * 4;
       ssize_t r0 = pread(fb, &p0, 4, o0);
       ssize_t r1 = pread(fb, &p1, 4, o1);
       printf("FB0_PIXELS r0=%zd p0=%06x r1=%zd p1=%06x\n", r0, p0 & 0xffffff, r1, p1 & 0xffffff);
