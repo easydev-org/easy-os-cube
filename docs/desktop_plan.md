@@ -195,11 +195,16 @@
   `struct ucred`（D-Bus EXTERNAL 认证）；`fb_init` 按几何枚举最多 1024 页
   （1024×768 = 768 页）；easyrt `named_slot` 固定区间 + `cap_revoke` 释放
   server 端每次 RPC 收到的 buffer cap 副本（避免 cap 表耗尽）。
-- [ ] 5-zone 并发运行超过约 100s 后，Wayland sway zone（d）可能崩溃
-  （`malloc(): unaligned tcache chunk detected`，ld.so `_dl_*`）；单 zone
-  sway/labwc 与 5-zone 就绪/截图（~40s）均稳定通过。长期稳定性待查
-  （疑似 guest 内 glibc 堆在 Ring-3 linuxserver 的 brk/mmap/futex 语义下
-  被破坏）。
+- [x] 5-zone 长跑稳定性：已定位并修复 Wayland zone 运行约 100s 后
+  `malloc(): unaligned tcache chunk detected`（ld.so）的根因 —— linuxserver
+  把 shm 对象（memfd / `/dev/shm`）映射的 Frame 在 `munmap`/进程退出时当作
+  私有页归还 Frame pool（`Page { objid: 0, fb: false }`），该 Frame 随后被
+  重新分配给别的进程堆页，而 shm 仍把同一物理页映射给多个进程，造成跨进程
+  内存破坏。修复：`Page.shm` 标记（归还时跳过 pooling）、fork 时 shm 映射
+  按共享（非 COW）重映射；同时修复线程 Proc 退出后被 `wait4`/`reap_waiters`
+  当作子进程 `destroy_proc_space` 的地址空间误销毁。验证：5 zone 1024×768
+  连续 40 张截图 / 5 个切换 cycle 无 segv、`DESKTOP_TTY_PASS`；双 Wayland
+  zone 60 张截图长跑无 segv；15 个回归 E2E 全部 PASS。
 - [ ] 更新 `docs/architecture.md` 中关于桌面/输入链路的说明（如有必要）。
 
 ## 7. 提交与推送约定
