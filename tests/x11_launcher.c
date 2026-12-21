@@ -135,31 +135,74 @@ int main(int argc, char **argv) {
   }
   char *cli_argv[] = { (char *)client, NULL };
   pid_t cp = run(cli_argv);
+  /* While the client still has its window mapped (it pauses briefly after
+   * printing X11_DEMO_OK), snapshot the zone framebuffer via /dev/fb0. After
+   * the client disconnects, the WM repaints the desktop and overwrites it. */
+  int fb_bg = 0, fb_fg = 0;
+  const char *zid = getenv("ZONE_ID");
+  unsigned int want_bg = (zid && zid[0] == 'b') ? 0x0000ffu : 0x00ff00u;
+  unsigned int want_fg = (zid && zid[0] == 'b') ? 0xffffffu : 0xff0000u;
+  for (int i = 0; i < 1200; i++) {
+    int demo_ok = 0;
+    {
+      int df0 = open("/tmp/demo.out", O_RDONLY);
+      if (df0 >= 0) {
+        char db[1024]; ssize_t dn = read(df0, db, sizeof db - 1);
+        close(df0);
+        if (dn > 0) { db[dn] = 0; if (strstr(db, "X11_DEMO_OK")) demo_ok = 1; }
+      }
+    }
+    if (demo_ok) {
+      /* Freeze the WM and the X server so the pixels stay in the zone fb
+       * after the client is torn down; the parent launcher verifies the
+       * framebuffer after this guest exits. */
+      if (wmp > 0) kill(wmp, SIGSTOP);
+      kill(xp, SIGSTOP);
+      int fb = open("/dev/fb0", O_RDONLY);
+      if (fb >= 0) {
+        unsigned char buf[128 * 96 * 4];
+        ssize_t r = pread(fb, buf, sizeof buf, 0);
+        for (ssize_t k = 0; k + 4 <= r; k += 4) {
+          unsigned int v = buf[k] | (buf[k+1] << 8) | (buf[k+2] << 16);
+          if (v == want_bg) fb_bg = 1;
+          if (v == want_fg) fb_fg = 1;
+        }
+        close(fb);
+      }
+      break;
+    }
+    int wst0 = 0;
+    if (waitpid(cp, &wst0, WNOHANG) == cp) { break; }
+    msleep(50);
+  }
+  /* The demo is still mapped (client pauses after X11_DEMO_OK) and the WM was
+   * frozen with SIGSTOP so it cannot repaint the desktop over it. Now reap the
+   * client, then stop the X server (SIGKILL: a graceful SIGTERM runs Xorg's
+   * CloseScreen/fbdev restore, which can clear the zone framebuffer). */
   int st = 0;
+  kill(cp, SIGKILL);
   waitpid(cp, &st, 0);
+  kill(xp, SIGKILL);
+  waitpid(xp, NULL, 0);
+  printf("XLAUNCH_FB bg=%d fg=%d\n", fb_bg, fb_fg);
   printf("XLAUNCH_CLIENT_STATUS=%d t=%ldms\n", WIFEXITED(st) ? WEXITSTATUS(st) : -1, now_ms() - t0);
   if (wmp > 0) {
     int wst = 0;
     /* WM should still be alive while the client runs; if it exited early say so. */
     int w_alive = waitpid(wmp, &wst, WNOHANG) == 0;
     printf("XLAUNCH_WM_ALIVE=%d\n", w_alive);
-    if (w_alive) { kill(wmp, SIGTERM); waitpid(wmp, &wst, 0); }
+    if (w_alive) { kill(wmp, SIGKILL); waitpid(wmp, &wst, 0); }
     printf("XLAUNCH_WM_STATUS=%d\n", WIFEXITED(wst) ? WEXITSTATUS(wst) : -WTERMSIG(wst));
     {
       int wf = open("/tmp/wm.out", O_RDONLY);
       if (wf >= 0) { char b[512]; ssize_t n; int total = 0; printf("XLAUNCH_WMLOG_BEGIN\n"); while ((n = read(wf, b, sizeof b)) > 0) { if (write(1, b, n) < 0) break; total += n; if (total > 4096) break; } close(wf); printf("\nXLAUNCH_WMLOG_END\n"); }
     }
   }
-  /* Stop the X server; "-noreset -terminate" does not exit on its own.
-   * SIGKILL: a graceful SIGTERM runs Xorg's CloseScreen/fbdev restore, which
-   * can clear the zone framebuffer before the launcher verifies its pixels. */
-  kill(xp, SIGKILL);
-  waitpid(xp, NULL, 0);
   if (!(WIFEXITED(st) && WEXITSTATUS(st) == 0)) dump_log("CLIENTFAIL");
   {
     int df = open("/tmp/demo.out", O_RDONLY);
     if (df >= 0) { char b[512]; ssize_t n; printf("XLAUNCH_DEMOOUT_BEGIN\n"); while ((n = read(df, b, sizeof b)) > 0) { if (write(1, b, n) < 0) break; } close(df); printf("\nXLAUNCH_DEMOOUT_END\n"); }
   }
   printf("XLAUNCH_DONE\n");
-  return (WIFEXITED(st) && WEXITSTATUS(st) == 0) ? 0 : 1;
+  return (WIFEXITED(st) && WEXITSTATUS(st) == 0 && fb_bg && fb_fg) ? 0 : 1;
 }

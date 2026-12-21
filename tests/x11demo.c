@@ -212,6 +212,11 @@ int main(int argc, char **argv) {
   int ok = 0;
   if (got_key && got_btn && has_bg && has_fg && (!got_img || (px & 0xffffff) == (fg & 0xffffff))) {
     printf("X11_DEMO_OK\n");
+    fflush(stdout);
+    /* Keep the window mapped briefly so the launcher can snapshot the zone
+     * framebuffer before XCloseDisplay tears the window down and the WM
+     * repaints the desktop over it. */
+    usleep(1500000);
     ok = 1;
   } else {
     printf("X11_DEMO_FAIL\n");

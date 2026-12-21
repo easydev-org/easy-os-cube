@@ -424,7 +424,7 @@ PY
 rustc --edition 2021 --target $TGT $CFLAGS --extern easyrt="$LIB" -o "$OUT/launch" "$OUT/launch.rs" 2>&1 | grep -E "^error" -A8 | head -30 || true
 [ -x "$OUT/launch" ] || { echo "launch build failed"; exit 1; }
 LOG="$OUT/serial.log"
-( QEMU_MAX_SECS=300 QEMU_INNER_SECS=280 timeout 320 qemu-system-x86_64 -machine microvm,accel=kvm -cpu host -smp 1 -m 1024M -nographic -no-reboot -global virtio-mmio.force-legacy=false -device virtio-gpu-device -kernel "$KERNEL" -initrd "$OUT/launch" > "$LOG" 2>&1 ) &
+( QEMU_MAX_SECS=300 QEMU_INNER_SECS=280 timeout 320 qemu-system-x86_64 -machine microvm,accel=kvm -cpu host -smp 2 -m 1024M -nographic -no-reboot -global virtio-mmio.force-legacy=false -device virtio-gpu-device -kernel "$KERNEL" -initrd "$OUT/launch" > "$LOG" 2>&1 ) &
 QP=$!
 FOUND=0
 for _ in $(seq 1 290); do
