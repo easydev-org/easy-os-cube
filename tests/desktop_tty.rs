@@ -246,7 +246,7 @@ fn main() -> ! {
             } else { all = false; }
         }
         if all { break; }
-        if ticks % 5 == 0 {
+        if ticks % 15 == 0 {
             e::console_write(b"[tty] wait t="); putn(ticks);
             for zi in 0..NZ {
                 e::console_write(b" "); e::console_put(ZONES[zi]); e::console_put(b'=');
@@ -256,7 +256,7 @@ fn main() -> ! {
             }
             e::console_write(b"\n");
         }
-        if ticks >= 1200 { // 120 s safety per readiness phase
+        if ticks >= 420 { // 420 s safety (5 zones share 2 vCPUs; xfwm4 cold start)
             e::console_write(b"[tty] ready_timeout\n");
             break;
         }

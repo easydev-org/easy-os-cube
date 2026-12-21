@@ -254,7 +254,7 @@ fn map_vdso(p: &mut Proc) -> u64 {
         for i in 0..VDSO_PAGES as usize { let _ = e::vspace_map_rights(p.vspace, slots[i], VDSO_BASE + i as u64 * 0x1000, rwx); }
     }
     for i in 0..VDSO_PAGES as usize {
-        p.pages.insert(VDSO_BASE + i as u64 * 0x1000, Page { slot: slots[i], objid: 0, cow: false, fb: false });
+        p.pages.insert(VDSO_BASE + i as u64 * 0x1000, Page { slot: slots[i], objid: 0, cow: false, fb: false, shm: false });
     }
     // Register a VMA so fork()/mprotect()/munmap() know the vDSO's rights
     // (without it fork would derive read-only rights from a missing VMA and
@@ -561,6 +561,13 @@ struct Page {
     /// true for a page directly mapped from the zone framebuffer SharedPages
     /// (owned by the zone fb, not pooled/freed by linuxserver)
     fb: bool,
+    /// true for a page mapped from a shared-memory object (memfd / /dev/shm).
+    /// The Frame is owned by the ShmFile page table and shared by every
+    /// mapping of that object: it must NOT be released into the frame pool
+    /// when one mapping is unmapped (doing so would recycle a live shared
+    /// Frame into an unrelated process's heap -> cross-process memory
+    /// corruption). Fork keeps these mappings shared (not COW).
+    shm: bool,
 }
 
 /// A 2 MiB huge page (Frame of FRAME_SIZE_2M) mapped at a 2 MiB-aligned VA.
@@ -666,7 +673,7 @@ fn resolve_page_objid(pg: &mut Page) -> u64 {
 /// Release one Proc's reference to `pg`; pool/destroy the Frame when it was the
 /// last reference. objid == 0 means a private (never shared) page.
 fn release_page(pg: &Page) {
-    if pg.fb { return; } // zone framebuffer SharedPages are owned by the zone fb, not pooled
+    if pg.fb || pg.shm { return; } // owned by the zone fb / a shared-memory object, not pooled
     if pg.objid == 0 { free_frame(pg.slot, 0); return; }
     let rf = frame_refs();
     let last = match rf.get(&pg.objid) { Some(&c) => c <= 1, None => true };
@@ -776,7 +783,7 @@ fn split_huge_page(p: &mut Proc, hb: u64) -> bool {
         rf.insert(hp.objid, 512);
     }
     for k in 0..512u64 {
-        p.pages.insert(hb + k * 0x1000, Page { slot: hp.slot, objid: hp.objid, cow: false, fb: false });
+        p.pages.insert(hb + k * 0x1000, Page { slot: hp.slot, objid: hp.objid, cow: false, fb: false, shm: false });
     }
     true
 }
@@ -952,7 +959,7 @@ fn ensure_pages(p: &mut Proc, va: u64, len: usize) {
                     }
                 }
             }
-            p.pages.insert(qv, Page { slot: slots[k], objid: 0, cow: false, fb: false });
+            p.pages.insert(qv, Page { slot: slots[k], objid: 0, cow: false, fb: false, shm: false });
         }
         for k in ok..n { free_frame(slots[k], 0); }
         page = q;
@@ -1239,7 +1246,7 @@ fn fb_map_proc(p: &mut Proc, va: u64, len: usize, rights: u8) -> bool {
         // map_into maps with the SharedPage cap's rights (READ|WRITE), which is
         // what we want for a writable fb mapping.
         let _ = rights;
-        p.pages.insert(gva, Page { slot, objid: 0, cow: false, fb: true });
+        p.pages.insert(gva, Page { slot, objid: 0, cow: false, fb: true, shm: false });
     }
     true
 }
@@ -1259,7 +1266,7 @@ fn map_frame_slot(p: &mut Proc, va: u64, rights: u8, slot: usize, objid: u64) ->
     }
     // objid stays 0 (unresolved) for a private page; resolve_page_objid is
     // called lazily if the page is shared by fork.
-    p.pages.insert(va & !0xfff, Page { slot, objid, cow: false, fb: false });
+    p.pages.insert(va & !0xfff, Page { slot, objid, cow: false, fb: false, shm: false });
     Some(slot)
 }
 
@@ -2809,7 +2816,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                         let pg = base_off + k as u64;
                         let slot = match shm_page_slot(id, pg) { Some(s) => s, None => break };
                         if !e::vspace_map_rights(p.vspace, slot, va, rights) { break; }
-                        p.pages.insert(va, Page { slot, objid: 0, cow: false, fb: false });
+                        p.pages.insert(va, Page { slot, objid: 0, cow: false, fb: false, shm: true });
                         if let Some(sf) = shm_files().get_mut(id).and_then(|x| x.as_mut()) { sf.refs += 1; }
                         va += 4096; k += 1;
                     }
@@ -4908,6 +4915,7 @@ fn main() -> ! {
             let mut target: Option<usize> = None;
             for (j, cp) in procs.iter().enumerate() {
                 if j == pi { continue; }
+                if cp.is_thread { continue; } // threads share the leader: not waitable children
                 if cp.parent_pid != procs[pi].pid { continue; }
                 if want > 0 && cp.pid != want as u64 { continue; }
                 if cp.exited { target = Some(j); break; }
@@ -4929,7 +4937,7 @@ fn main() -> ! {
                 // all, Linux returns -ECHILD instead of blocking (dash waits in
                 // a loop until wait4 reports ECHILD). Also honour WNOHANG.
                 let has_child = procs.iter().enumerate().any(|(j, cp)| {
-                    j != pi && cp.parent_pid == procs[pi].pid
+                    j != pi && !cp.is_thread && cp.parent_pid == procs[pi].pid
                         && (want <= 0 || cp.pid == want as u64)
                 });
                 let nohang = (a[2] as i32) & 1 != 0;
@@ -5309,9 +5317,29 @@ fn reap_waiters(procs: &mut Vec<Proc>) {
     // once, then complete every blocked waiter that has a matching exited child
     // in a single sweep instead of an O(procs^2) rescan after each reaped child.
     loop {
+        // Exited threads are not waitable children: their Proc entry shares the
+        // leader's VSpace/pages/fds and must never go through
+        // destroy_proc_space (that would tear down the live thread group's
+        // address space while the leader is still running). Reap their entries
+        // here first, without touching the shared space.
+        let mut thread_dead: Vec<usize> = procs.iter().enumerate()
+            .filter(|(_, p)| p.is_thread && p.exited).map(|(i, _)| i).collect();
+        if !thread_dead.is_empty() {
+            thread_dead.sort_unstable();
+            thread_dead.reverse();
+            for j in thread_dead {
+                let t = procs.remove(j);
+                let gpid = t.group_id;
+                for p in procs.iter_mut() {
+                    if p.pid == gpid && !p.is_thread {
+                        p.threads.retain(|&tid| tid != t.tid);
+                    }
+                }
+            }
+        }
         let mut exited: Vec<(u64, u64, usize)> = Vec::new(); // (parent_pid, pid, idx)
         for (j, cp) in procs.iter().enumerate() {
-            if cp.exited { exited.push((cp.parent_pid, cp.pid, j)); }
+            if cp.exited && !cp.is_thread { exited.push((cp.parent_pid, cp.pid, j)); }
         }
         if exited.is_empty() { break; }
         // (waiter index, reaped child index) pairs, resolved first.
@@ -5610,7 +5638,7 @@ fn handle_fault(p: &mut Proc, page: u64, is_write: bool) -> bool {
             }
             // release this Proc's reference to the shared old Frame
             release_page(&pg);
-            p.pages.insert(page, Page { slot: nslot, objid: 0, cow: false, fb: false });
+            p.pages.insert(page, Page { slot: nslot, objid: 0, cow: false, fb: false, shm: false });
             return true;
         }
         // Already mapped and writable (or a read fault): re-execute.
@@ -5625,7 +5653,7 @@ fn handle_fault(p: &mut Proc, page: u64, is_write: bool) -> bool {
             let idx = ((page - vma.start) / 0x1000) as usize;
             if idx < f.pages.len() && p.tid != 0 {
                 if e::map_into(p.tid, f.pages[idx], page).is_some() {
-                    p.pages.insert(page, Page { slot: f.pages[idx], objid: 0, cow: false, fb: true });
+                    p.pages.insert(page, Page { slot: f.pages[idx], objid: 0, cow: false, fb: true, shm: false });
                     return true;
                 }
             }
@@ -5719,7 +5747,7 @@ fn populate_window(p: &mut Proc, page: u64, win_pages: u64, vma: &Vma) -> bool {
                     }
                 }
             }
-            p.pages.insert(va, Page { slot: slots[k], objid: 0, cow: false, fb: false });
+            p.pages.insert(va, Page { slot: slots[k], objid: 0, cow: false, fb: false, shm: false });
         }
         // Release any frames that failed to map (or were never mapped).
         for k in ok..n { free_frame(slots[k], objs[k]); }
@@ -5803,7 +5831,7 @@ fn do_fork(parent: &mut Proc, parent_w: &[u64; 52]) -> Option<Proc> {
     let mut i = 0usize;
     while i < pages_sorted.len() {
         let (va0, pg0) = pages_sorted[i];
-        if pg0.fb { i += 1; continue; } // see below: re-map fb pages in the child
+        if pg0.fb || pg0.shm { i += 1; continue; } // re-mapped shared in the child below
         let vma0 = vma_for(parent, va0);
         let x0 = if vma0.map(|v| v.rights & P_EXEC != 0).unwrap_or(false) { P_EXEC } else { 0 };
         let ro0 = P_READ | P_USER | x0;
@@ -5842,7 +5870,7 @@ fn do_fork(parent: &mut Proc, parent_w: &[u64; 52]) -> Option<Proc> {
                 o
             } else { 0 };
             frame_ref_inc(oid);
-            child.pages.insert(va, Page { slot: pg.slot, objid: oid, cow: np0, fb: false });
+            child.pages.insert(va, Page { slot: pg.slot, objid: oid, cow: np0, fb: false, shm: false });
         }
         if np0 {
             let r = e::vspace_protect_range(parent.vspace, va0, n as u64, ro0);
@@ -5876,9 +5904,20 @@ fn do_fork(parent: &mut Proc, parent_w: &[u64; 52]) -> Option<Proc> {
     // Map the zone framebuffer SharedPages into the child VSpace (zero-copy
     // shared with the parent; /dev/fb0 is shared memory, not COW).
     for (&va, pg) in parent.pages.iter() {
-        if !pg.fb { continue; }
-        if e::map_into(tid, pg.slot, va).is_some() {
-            child.pages.insert(va, Page { slot: pg.slot, objid: 0, cow: false, fb: true });
+        if pg.fb {
+            if e::map_into(tid, pg.slot, va).is_some() {
+                child.pages.insert(va, Page { slot: pg.slot, objid: 0, cow: false, fb: true, shm: false });
+            }
+            continue;
+        }
+        if pg.shm {
+            // Shared-memory object mapping: both processes share the same
+            // Frame writable (no COW break), exactly like two mmaps of the
+            // same memfd.
+            let r = vma_for(parent, va).map(|v| v.rights).unwrap_or(P_READ | P_WRITE | P_USER);
+            if e::vspace_map_rights(tid, pg.slot, va, r) {
+                child.pages.insert(va, Page { slot: pg.slot, objid: 0, cow: false, fb: false, shm: true });
+            }
         }
     }
     child.tid = tid;

@@ -87,12 +87,18 @@ int main(int argc, char **argv) {
    * Linux ABI server (openbox loads dozens of shared libraries lazily). */
   int wm_managed = 0;
   int ox = 0, oy = 0;
+  int keep_mode = getenv("X11_KEEP") != NULL;
   if (wm_mode) {
     /* Wait for the window manager to reparent (manage) our window; also
      * check the EWMH _NET_SUPPORTING_WM_CHECK property (openbox sets it, twm
      * does not). This can take a while under the ring-3 Linux ABI server
      * (openbox loads dozens of shared libraries lazily). */
-    for (int i = 0; i < 6000 && !wm_managed; i++) {
+    /* In persistent desktop mode (X11_KEEP) do not block the zone's
+     * readiness on the WM's cold start: paint the zone screen right away and
+     * let the WM manage the window whenever it is ready (it will trigger an
+     * Expose which repaints). */
+    int wait_iters = keep_mode ? 150 : 6000;
+    for (int i = 0; i < wait_iters && !wm_managed; i++) {
       Window rr, par, *kids = NULL; unsigned int nk = 0;
       XQueryTree(d, w, &rr, &par, &kids, &nk);
       if (kids) XFree(kids);
@@ -119,7 +125,7 @@ int main(int argc, char **argv) {
       usleep(50000);
     }
     printf("WM_MANAGED=%d ORIGIN=%d,%d\n", wm_managed, ox, oy);
-    if (!wm_managed) { printf("X11_DEMO_FAIL\n"); XCloseDisplay(d); return 1; }
+    if (!wm_managed && !keep_mode) { printf("X11_DEMO_FAIL\n"); XCloseDisplay(d); return 1; }
     /* The WM reparents (and may briefly unmap) the client window; wait until
      * it is viewable again before painting / XGetImage. */
     for (int i = 0; i < 100; i++) {
@@ -130,7 +136,6 @@ int main(int argc, char **argv) {
   }
   /* Persistent desktop mode (X11_KEEP): paint the zone screen and stay mapped
    * forever so the host can switch scanouts and screenshot the live desktop. */
-  int keep_mode = getenv("X11_KEEP") != NULL;
   /* In WM mode the WM may resize the client (e.g. openbox adds a title bar
    * and shrinks the client area), which clears the window with its background.
    * Wait for the geometry to stabilise before painting. */

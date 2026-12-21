@@ -355,9 +355,9 @@ if [ -n "$QEMU_HOST" ]; then
   cat > "$OUT/pod_run.sh" <<'POD'
 #!/bin/bash
 set -u
-QDIR="$1"; NSHOTS="$2"; EVERY="$3"; INNER="$4"
+QDIR="$1"; NSHOTS="$2"; EVERY="$3"; INNER="$4"; READY_WAIT="${5:-480}"
 cd "$QDIR"
-python3 - "$NSHOTS" "$EVERY" "$QDIR" > "$QDIR/qmp_driver.log" 2>&1 <<'PY' &
+python3 - "$NSHOTS" "$EVERY" "$QDIR" "$READY_WAIT" > "$QDIR/qmp_driver.log" 2>&1 <<'PY' &
 import socket, time, os, sys, json
 nshots, every, qdir = int(sys.argv[1]), float(sys.argv[2]), sys.argv[3]
 sock = qdir + "/qmp.sock"
@@ -378,7 +378,8 @@ def cmd(obj):
 cmd({"execute": "qmp_capabilities"})
 # wait for the guest to report all zones ready
 t0 = time.time()
-while time.time() - t0 < 280:
+READY_WAIT = int(sys.argv[4]) if len(sys.argv) > 4 else 480
+while time.time() - t0 < READY_WAIT:
     try:
         txt = open(qdir + "/serial.log", "rb").read().replace(b"\x00", b"")
     except Exception:
@@ -408,8 +409,9 @@ POD
   chmod +x "$OUT/pod_run.sh"
   timeout 40 kubectl -n sandbox cp "$OUT/pod_run.sh" "$QEMU_HOST:$QDIR/pod_run.sh" >/dev/null 2>&1
   # Outer time budget: readiness wait up to 280s, then NSHOTS * EVERY + slack.
-  TOTAL=$(( 300 + SHOTS * 4 + 60 ))
-  timeout $(( TOTAL + 40 )) kubectl -n sandbox exec "$QEMU_HOST" -- bash -c 'bash "$1/pod_run.sh" "$1" "$2" "$3" "$4"' -- "$QDIR" "$SHOTS" "$SHOT_EVERY" "$TOTAL" > "$OUT/qmp_driver.log" 2>&1 || true
+  READY_WAIT="${READY_WAIT:-480}"
+  TOTAL=$(( READY_WAIT + 40 + SHOTS * 4 + 60 ))
+  timeout $(( TOTAL + 40 )) kubectl -n sandbox exec "$QEMU_HOST" -- bash -c 'bash "$1/pod_run.sh" "$1" "$2" "$3" "$4" "$5"' -- "$QDIR" "$SHOTS" "$SHOT_EVERY" "$TOTAL" "$READY_WAIT" > "$OUT/qmp_driver.log" 2>&1 || true
   timeout 60 kubectl -n sandbox cp "$QEMU_HOST:$QDIR/qmp_driver.log" "$OUT/qmp_driver.pod.log" >/dev/null 2>&1 || true
   timeout 60 kubectl -n sandbox cp "$QEMU_HOST:$QDIR/serial.log" "$LOG" >/dev/null 2>&1 || true
   mkdir -p "$OUT/shots"
