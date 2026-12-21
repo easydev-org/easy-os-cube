@@ -62,7 +62,7 @@ int main(int argc, char **argv) {
      * check the EWMH _NET_SUPPORTING_WM_CHECK property (openbox sets it, twm
      * does not). This can take a while under the ring-3 Linux ABI server
      * (openbox loads dozens of shared libraries lazily). */
-    for (int i = 0; i < 2400 && !wm_managed; i++) {
+    for (int i = 0; i < 6000 && !wm_managed; i++) {
       Window rr, par, *kids = NULL; unsigned int nk = 0;
       XQueryTree(d, w, &rr, &par, &kids, &nk);
       if (kids) XFree(kids);

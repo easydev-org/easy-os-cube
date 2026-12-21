@@ -4224,15 +4224,16 @@ fn main() -> ! {
         if !have_msg {
             // If a task is parked in epoll_wait, poll (so timer deadlines and
             // fd readiness are re-checked) instead of blocking forever.
-            let has_epoll = procs.iter().any(|p| {
+            let has_epoll = procs.iter().any(|p| !p.exited && (
                 p.pending_epoll.is_some() || p.pending_sleep.is_some() ||
                 p.pending_pipe.map(|(fd, _, _, _)| p.fds.get(&fd).map(|f| f.is_dev == 9 || f.is_dev == 10).unwrap_or(false)).unwrap_or(false)
-            });
+            ));
             if has_epoll {
                 let mut idle = 0u32;
                 loop {
                     n = e::recvv_nb(ep_id, &mut w[..8]);
                     if n != 0 && n != usize::MAX { break; }
+                    if procs.iter().all(|p| p.exited) { break; }
                     let woke = wake_epoll_waiters(&mut procs) | wake_sleepers(&mut procs) | wake_pipe_waiters(&mut procs);
                     if woke { continue; }
                     // Yield while waiting for guest syscalls (a 10 ms sleep per

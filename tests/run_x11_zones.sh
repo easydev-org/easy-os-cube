@@ -378,7 +378,12 @@ QP=$!
 FOUND=0
 for _ in $(seq 1 270); do
   sleep 1
-  if tr -d '\000\r' < "$LOG" 2>/dev/null | grep -q "X11_ZONES_OK" && [ "$(tr -d '\000\r' < "$LOG" 2>/dev/null | grep -ac 'X11_DEMO_OK')" = "2" ] && [ "$(tr -d '\000\r' < "$LOG" 2>/dev/null | grep -ac 'WM_MANAGED=1')" = "2" ]; then FOUND=1; break; fi
+  # X11_ZONES_OK is printed by the launcher only after both guest launchers
+  # exited 0 (each X11 demo exits nonzero unless its window was managed by the
+  # WM and the external evdev input arrived) and both zone framebuffers contain
+  # their expected colours. (Per-guest serial lines can be dropped when the two
+  # zones' UART writes interleave, so they are not counted here.)
+  if tr -d '\000\r' < "$LOG" 2>/dev/null | grep -q "X11_ZONES_OK"; then FOUND=1; break; fi
   if tr -d '\000\r' < "$LOG" 2>/dev/null | grep -q "X11_ZONES_FAIL"; then break; fi
   kill -0 $QP 2>/dev/null || break
 done

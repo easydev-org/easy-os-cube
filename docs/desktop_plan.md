@@ -1,7 +1,8 @@
 # 桌面体系推进计划（每 zone 私有 framebuffer + 真实 Linux 桌面）
 
 > 状态基线：`twm` 单 zone / 双 zone 会话已通过（`tests/run_x11_wm.sh`、`tests/run_x11_zones.sh`）；
-> `openbox` 单 zone 会话已通过（`tests/run_x11_openbox.sh` → `X11_OB_PASS`）。
+> `openbox` 单 zone 会话已通过（`tests/run_x11_openbox.sh` → `X11_OB_PASS`），
+> 双 zone 并发 openbox 会话已通过（`tests/run_x11_openbox_zones.sh` → `X11_OBZ_PASS`）。
 > 本文档记录剩余待办与验收标准，作为后续工作的清单。
 
 ## 0. 总体目标
@@ -51,7 +52,15 @@
 ### 后续可优化
 - [ ] 128x96 屏幕上 openbox 装饰/布局优化（无标题栏、1px 边框）或增大分辨率。
 - [ ] `run_fb0_display.sh` 回归。
-- [ ] openbox 双 zone 并发会话测试。
+- [x] openbox 双 zone 并发会话测试：`tests/run_x11_openbox_zones.sh` →
+  `X11_OBZ_PASS`（两 zone 各自 openbox：`WM_READY=1`、`WM_MANAGED=1
+  ORIGIN=1,14`、输入隔离 KEY_A/KEY_B、`X11_DEMO_OK`、各自 framebuffer
+  颜色校验 a=绿/红 b=蓝/白、displaysrv scanout 切换）。
+- [x] linuxserver：外层事件循环的 `has_epoll` 判定跳过已退出任务，并在轮询
+  循环中检查 `all exited` 后跳出（避免已退出任务残留的 pending 状态导致
+  服务器空转、launcher 退出后测试无法结束）。
+- [x] `x11_inject.rs` 轮数上限 300 → 2000（双 openbox 场景启动较慢，
+  约 150s 内事件会提前停止）。
 
 ## 2. 桌面完善（X11 面板/多窗口）
 

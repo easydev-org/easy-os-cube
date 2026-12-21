@@ -98,7 +98,7 @@ fn main() -> ! {
         let _ = mouse.push(EV_KEY, BTN_LEFT, 1); mouse.sync_event();
         let _ = mouse.push(EV_KEY, BTN_LEFT, 0); mouse.sync_event();
         rounds += 1;
-        if rounds > 300 { break; } // ~150 s safety bound (sleep(50) = 500 ms)
+        if rounds > 2000 { break; } // ~1000 s safety bound (sleep(50) = 500 ms)
         e::sleep(50);
     }
     e::console_write(b"[inj] done rounds=");
