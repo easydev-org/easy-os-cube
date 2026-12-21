@@ -390,6 +390,47 @@ fn fmap_forget(slot: usize) {
     }
 }
 
+/// The kernel's FRAME_MAP 4 KiB window has a finite number of slots (16K).
+/// linuxserver keeps FRAME_MAP mappings cached per Frame slot for fast
+/// server-side access (frame_read/frame_write), but a guest with many large
+/// shared libraries can have more live guest pages than the window holds. Keep
+/// the cache bounded and evict the oldest mappings (FIFO) so a new FRAME_MAP
+/// always succeeds; an evicted Frame is simply re-mapped on next access.
+const FMAP_MAX: usize = 8192;
+static mut FMAP_RING: Option<Vec<usize>> = None;
+static mut FMAP_RING_HEAD: usize = 0;
+static mut FMAP_COUNT: usize = 0;
+
+fn fmap_evict_oldest() -> bool {
+    unsafe {
+        if FMAP_RING.is_none() { FMAP_RING = Some(Vec::with_capacity(FMAP_MAX)); }
+        let ring = FMAP_RING.as_mut().unwrap();
+        while !ring.is_empty() {
+            let idx = FMAP_RING_HEAD % ring.len();
+            let slot = ring[idx];
+            FMAP_RING_HEAD += 1;
+            let va = if slot < F_SLOT_CAP { F_SLOT_VA.as_ref().unwrap()[slot] } else { 0 };
+            if va != 0 {
+                fmap_forget(slot);
+                FMAP_COUNT = FMAP_COUNT.saturating_sub(1);
+                return true;
+            }
+            // Already forgotten through another path; drop the stale entry.
+            ring.remove(idx);
+        }
+        false
+    }
+}
+fn fmap_remember(slot: usize) {
+    unsafe {
+        if FMAP_RING.is_none() { FMAP_RING = Some(Vec::with_capacity(FMAP_MAX)); }
+        if slot < F_SLOT_CAP {
+            FMAP_RING.as_mut().unwrap().push(slot);
+            FMAP_COUNT += 1;
+        }
+    }
+}
+
 #[inline]
 fn fmap_va(slot: usize) -> Option<usize> {
     unsafe {
@@ -398,7 +439,23 @@ fn fmap_va(slot: usize) -> Option<usize> {
             let cached = F_SLOT_VA.as_ref().unwrap()[slot];
             if cached != 0 { return Some(cached); }
         }
-        let mut va = e::map_frame(slot)?;
+        // Bound the cache: evict oldest mappings before adding a new one.
+        while FMAP_COUNT >= FMAP_MAX {
+            if !fmap_evict_oldest() { break; }
+        }
+        let mut va = match e::map_frame(slot) {
+            Some(v) => v,
+            None => {
+                // Window still full of live mappings: evict a batch and retry.
+                let mut evicted = 0usize;
+                while evicted < 512 {
+                    if !fmap_evict_oldest() { break; }
+                    evicted += 1;
+                }
+                if evicted == 0 { return None; }
+                e::map_frame(slot)?
+            }
+        };
         if let Some(&old) = F_VA_OWNER.as_ref().unwrap().get(&va) {
             if old != slot {
                 // Drop the just-installed PTE and invalidate its TLB entry, then
@@ -411,6 +468,7 @@ fn fmap_va(slot: usize) -> Option<usize> {
         }
         if slot < F_SLOT_CAP { F_SLOT_VA.as_mut().unwrap()[slot] = va; }
         F_VA_OWNER.as_mut().unwrap().insert(va, slot);
+        fmap_remember(slot);
         Some(va)
     }
 }

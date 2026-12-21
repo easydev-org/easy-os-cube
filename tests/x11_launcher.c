@@ -43,8 +43,13 @@ static int log_has(const char *needle, int *size_out) {
 static pid_t run(char *const argv[]) {
   pid_t p = fork();
   if (p == 0) {
-    if (strstr(argv[0], "x11demo")) {
+    if (strstr(argv[0], "x11demo") || strstr(argv[0], "x11multi")) {
       int f = open("/tmp/demo.out", O_WRONLY|O_CREAT|O_TRUNC, 0666);
+      if (f >= 0) { dup2(f, 1); dup2(f, 2); close(f); }
+    }
+    if (strstr(argv[0], "tint2")) {
+      /* Panel chatter would flood the serial console (no flow control). */
+      int f = open("/tmp/panel.out", O_WRONLY|O_CREAT|O_TRUNC, 0666);
       if (f >= 0) { dup2(f, 1); dup2(f, 2); close(f); }
     }
     setenv("DISPLAY", ":0", 1);
@@ -133,8 +138,100 @@ int main(int argc, char **argv) {
     printf("XLAUNCH_WM_PID=%d\n", (int)wmp);
     msleep(1200);
   }
+  /* Optional panel/taskbar (X11_PANEL=/usr/bin/tint2): a real desktop panel
+   * started after the WM, so its taskbar shows the WM-managed windows. */
+  pid_t pp = -1;
+  const char *panel = getenv("X11_PANEL");
+  if (panel && panel[0]) {
+    char *panel_argv[8]; int n = 0;
+    panel_argv[n++] = (char *)panel;
+    const char *pa = getenv("X11_PANEL_ARGS");
+    if (pa && pa[0]) {
+      static char pargs[256];
+      strncpy(pargs, pa, sizeof pargs - 1);
+      pargs[sizeof pargs - 1] = 0;
+      char *tok = strtok(pargs, " ");
+      while (tok && n < 7) { panel_argv[n++] = tok; tok = strtok(NULL, " "); }
+    }
+    panel_argv[n] = NULL;
+    pp = run(panel_argv);
+    printf("XLAUNCH_PANEL_PID=%d\n", (int)pp);
+    msleep(600);
+  }
   char *cli_argv[] = { (char *)client, NULL };
   pid_t cp = run(cli_argv);
+  if (getenv("X11_MULTI")) {
+    /* Multi-window E2E: the external injector script drives the WM (focus,
+     * drag, Alt+Tab, maximize, close); the client exits when both windows are
+     * closed. No framebuffer snapshot/freeze here. */
+    int st = 0;
+    waitpid(cp, &st, 0);
+    printf("XLAUNCH_CLIENT_STATUS=%d t=%ldms\n", WIFEXITED(st) ? WEXITSTATUS(st) : -1, now_ms() - t0);
+    kill(xp, SIGKILL);
+    waitpid(xp, NULL, 0);
+    if (pp > 0) {
+      int pst = 0;
+      int p_alive = waitpid(pp, &pst, WNOHANG) == 0;
+      printf("XLAUNCH_PANEL_ALIVE=%d\n", p_alive);
+      if (p_alive) { kill(pp, SIGKILL); waitpid(pp, &pst, 0); }
+      printf("XLAUNCH_PANEL_STATUS=%d\n", WIFEXITED(pst) ? WEXITSTATUS(pst) : -WTERMSIG(pst));
+    }
+    if (wmp > 0) {
+      int wst = 0;
+      int w_alive = waitpid(wmp, &wst, WNOHANG) == 0;
+      printf("XLAUNCH_WM_ALIVE=%d\n", w_alive);
+      if (w_alive) { kill(wmp, SIGKILL); waitpid(wmp, &wst, 0); }
+      printf("XLAUNCH_WM_STATUS=%d\n", WIFEXITED(wst) ? WEXITSTATUS(wst) : -WTERMSIG(wst));
+    }
+    /* Verify the real-WM behaviours from the client's event log in-guest and
+     * print only compact markers (long serial bursts can lose bytes). */
+    int v_frame = 0, v_focus1 = 0, v_focus2 = 0, v_closed1 = 0, v_closed2 = 0;
+    int v_moved = 0, v_max = 0, v_init1x = -1, v_init1y = -1;
+    {
+      int df = open("/tmp/demo.out", O_RDONLY);
+      if (df >= 0) {
+        static char lb[8192]; ssize_t n = read(df, lb, sizeof lb - 1); close(df);
+        if (n < 0) n = 0; lb[n] = 0;
+        char *p = lb;
+        while (p && *p) {
+          char *nl = strchr(p, '\n'); if (nl) *nl = 0;
+          if (strncmp(p, "FRAME w1", 8) == 0 || strncmp(p, "FRAME w2", 8) == 0) v_frame++;
+          else if (strncmp(p, "FOCUS w1", 8) == 0) v_focus1++;
+          else if (strncmp(p, "FOCUS w2", 8) == 0) v_focus2++;
+          else if (strncmp(p, "CLOSED w1", 9) == 0) v_closed1++;
+          else if (strncmp(p, "CLOSED w2", 9) == 0) v_closed2++;
+          else if (strncmp(p, "GEOM w1 x=", 10) == 0) {
+            int gx = -1, gy = -1, gw = -1, gh = -1;
+            if (sscanf(p, "GEOM w1 x=%d y=%d w=%d h=%d", &gx, &gy, &gw, &gh) == 4) {
+              if (v_init1x < 0) { v_init1x = gx; v_init1y = gy; }
+              else if (gx != v_init1x || gy != v_init1y) v_moved = 1;
+            }
+          } else if (strncmp(p, "GEOM w2 x=", 10) == 0) {
+            int gx = -1, gy = -1, gw = -1, gh = -1;
+            if (sscanf(p, "GEOM w2 x=%d y=%d w=%d h=%d", &gx, &gy, &gw, &gh) == 4) {
+              if (gw >= 120 && gh >= 75) v_max = 1;
+            }
+          }
+          p = nl ? nl + 1 : NULL;
+        }
+      }
+    }
+    printf("XLAUNCH_MULTI frame=%d f1=%d f2=%d c1=%d c2=%d mv=%d mx=%d\n",
+           v_frame, v_focus1, v_focus2, v_closed1, v_closed2, v_moved, v_max);
+    int multi_ok = WIFEXITED(st) && WEXITSTATUS(st) == 0
+      && v_frame >= 2 && v_focus1 > 0 && v_focus2 > 0
+      && v_closed1 > 0 && v_closed2 > 0 && v_moved && v_max;
+    if (getenv("X11_PANEL")) {
+      /* Panel E2E: clicking the tint2 taskbar items must switch the active
+       * window back and forth, so focus must change at least twice after the
+       * initial focus (f1>=2 and f2>=2 with 3 panel clicks alternating). */
+      multi_ok = WIFEXITED(st) && WEXITSTATUS(st) == 0
+        && v_frame >= 2 && v_focus1 >= 2 && v_focus2 >= 2;
+      printf("XLAUNCH_PANEL_CHECK f1=%d f2=%d ok=%d\n", v_focus1, v_focus2, multi_ok);
+    }
+    printf("XLAUNCH_DONE\n");
+    return multi_ok ? 0 : 1;
+  }
   /* While the client still has its window mapped (it pauses briefly after
    * printing X11_DEMO_OK), snapshot the zone framebuffer via /dev/fb0. After
    * the client disconnects, the WM repaints the desktop and overwrites it. */
@@ -155,19 +252,26 @@ int main(int argc, char **argv) {
     if (demo_ok) {
       /* Freeze the WM and the X server so the pixels stay in the zone fb
        * after the client is torn down; the parent launcher verifies the
-       * framebuffer after this guest exits. */
+       * framebuffer after this guest exits. Give the signals a moment to take
+       * effect, then snapshot (retry briefly until both colours are seen). */
       if (wmp > 0) kill(wmp, SIGSTOP);
       kill(xp, SIGSTOP);
-      int fb = open("/dev/fb0", O_RDONLY);
-      if (fb >= 0) {
-        unsigned char buf[128 * 96 * 4];
-        ssize_t r = pread(fb, buf, sizeof buf, 0);
-        for (ssize_t k = 0; k + 4 <= r; k += 4) {
-          unsigned int v = buf[k] | (buf[k+1] << 8) | (buf[k+2] << 16);
-          if (v == want_bg) fb_bg = 1;
-          if (v == want_fg) fb_fg = 1;
+      msleep(120);
+      for (int t = 0; t < 20; t++) {
+        fb_bg = 0; fb_fg = 0;
+        int fb = open("/dev/fb0", O_RDONLY);
+        if (fb >= 0) {
+          unsigned char buf[128 * 96 * 4];
+          ssize_t r = pread(fb, buf, sizeof buf, 0);
+          for (ssize_t k = 0; k + 4 <= r; k += 4) {
+            unsigned int v = buf[k] | (buf[k+1] << 8) | (buf[k+2] << 16);
+            if (v == want_bg) fb_bg = 1;
+            if (v == want_fg) fb_fg = 1;
+          }
+          close(fb);
         }
-        close(fb);
+        if (fb_bg && fb_fg) break;
+        msleep(50);
       }
       break;
     }

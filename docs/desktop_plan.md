@@ -71,17 +71,25 @@
 > 用到 linuxserver 尚未支持的 Linux ABI（syscall、/proc、/dev、/sys、dbus 等），
 > 就补齐 linuxserver 的支持。
 
-- [ ] 面板/任务栏：打包真实 `tint2`（或 xfce4-panel）进 rootfs 并随桌面启动，
-  验证它能在 128x96 zone 屏幕上渲染、点击其按钮/任务项可切换窗口。
+- [x] 面板/任务栏：打包真实 `tint2`（17.0.1：`tests/run_x11_panel.sh` 从 Ubuntu
+  archive 获取并解包二进制 + 依赖库 + 128x96 `tint2rc`）进 rootfs 并随 Openbox
+  启动，验证它在 128x96 zone 屏幕上渲染、点击其任务栏项可切换活动窗口
+  （tint2 发 `_NET_ACTIVE_WINDOW`，Openbox 聚焦，客户端 `FOCUS w1/w2` 交替）
+  → `X11_PANEL_PASS`。
+  - 期间修复 linuxserver `FRAME_MAP` 4 KiB 窗口（16384 槽）被缓存映射耗尽后
+    `fmap_va` 静默失败、导致大库页面未写入（tint2 的 librsvg 等）的问题：
+    对 fmap 缓存做有界 FIFO 淘汰，窗口满时按需回收最旧映射。
 - [ ] 根窗口背景：通过 WM 配置（如 openbox 的 rc.xml / i3 的壁纸设置）设置，
   不是自绘。
-- [ ] 多窗口 E2E 验证（验证的是真实 WM 提供的功能）：
-  - [ ] 启动两个 X 客户端窗口，均被 WM 管理；
-  - [ ] 焦点切换（点击聚焦、Alt+Tab 循环）——由 WM 实现，测试用 evdev 注入
-    按键/鼠标并检查焦点窗口变化；
-  - [ ] 窗口拖拽移动（拖标题栏/边框，真实鼠标相对移动）；
-  - [ ] 窗口关闭（点 WM 的关闭按钮或快捷键），确认客户端进程退出；
-  - [ ] 窗口最大化/还原（如 openbox 支持）。
+- [x] 多窗口 E2E 验证（验证的是真实 WM 提供的功能）：
+  - [x] 启动两个 X 客户端窗口（`tests/x11multi.c`），均被 Openbox 管理；
+  - [x] 焦点切换（点击标题栏聚焦、Alt+Tab 循环）——由 WM 实现，测试用外部
+    evdev 注入按键/鼠标并检查焦点窗口变化（`FOCUS w1/w2`）；
+  - [x] 窗口拖拽移动（拖标题栏，真实鼠标相对移动，`GEOM w1` 改变）；
+  - [x] 窗口关闭（Alt+F4 → WM_DELETE_WINDOW），确认客户端窗口关闭；
+  - [x] 窗口最大化/还原（Alt+F10，客户区 76x57 → 128x83 → 76x57）。
+  - 脚本：`tests/run_x11_multi.sh` → `X11_MULTI_PASS`；注入器
+    `tests/x11_multi_inject.rs`（脚本化事件序列）。
 - [ ] 双 zone 各自运行 openbox 桌面（参照 `run_x11_zones.sh`），验证输入与
   framebuffer 隔离（已完成 `run_x11_openbox_zones.sh`）。
 
