@@ -171,14 +171,21 @@
 ## 6. 回归与文档
 
 - [ ] 所有桌面测试脚本保持自包含、可重复、并发隔离；
-- [ ] 回归清单：
+- [x] 回归清单（全部通过）：
   - `run_fb0_display.sh` → `FB0_DISPLAY_PASS`
+  - `run_fb0_zone.sh` → `FB0_ZONE_PASS`
+  - `run_display_gpu.sh` → `DISPLAY_GPU_PASS`
   - `run_x11_fb0.sh` → `X11_FB0_PASS`
   - `run_x11_evdev.sh` → `X11_EVDEV_PASS`
   - `run_x11_wm.sh` → `X11_WM_PASS`
   - `run_x11_zones.sh` → `X11_ZONES_PASS`
   - `run_x11_openbox.sh` → `X11_OB_PASS`
-  - 后续 `run_x11_i3.sh`、`run_wayland_sway.sh` 等
+  - `run_x11_openbox_zones.sh` → `X11_OBZ_PASS`（`-smp 2`）
+  - `run_x11_multi.sh` → `X11_MULTI_PASS`
+  - `run_x11_panel.sh` → `X11_PANEL_PASS`
+  - `run_x11_i3.sh` → `X11_I3_PASS`
+  - `run_wayland_sway.sh` → `WL_SWAY_PASS`
+  - `run_wayland_labwc.sh` → `WL_LABWC_PASS`
 - [ ] 更新 `docs/architecture.md` 中关于桌面/输入链路的说明（如有必要）。
 
 ## 7. 提交与推送约定
