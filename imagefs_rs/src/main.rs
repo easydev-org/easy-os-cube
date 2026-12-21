@@ -54,6 +54,7 @@ const KIND_SYMLINK: u8 = 2;
 
 const OP_READDIR: u32 = 0x59;
 const OP_READLINK: u32 = 0x5A;
+const OP_READ_AT: u32 = 0x5B; // path@buf[0..], words[0]=offset, arg=buf cap -> bytes read
 
 const MAGIC: &[u8; 8] = b"CUBEIMG1";
 
@@ -408,6 +409,37 @@ impl e::Server for ImageSrv {
                                         off += 2 + name.len();
                                     }
                                     Ok(off as u64)
+                                }
+                            }
+                        }
+                        Ok(None) => Err(e::fs::ERR_NOENT),
+                        Err(er) => Err(er),
+                    }
+                }
+                None => Err(e::fs::ERR_INVAL),
+            },
+            x if x == OP_READ_AT => match req.data {
+                Some(mut b) => {
+                    let path = e::rd_cstr(b.as_slice(), 0);
+                    let off = if req.words.len() >= 1 { req.words[0] as usize } else { 0 };
+                    match walk(root, path, true) {
+                        Ok(Some(i)) => {
+                            let e = ent(i);
+                            if e.kind == KIND_DIR { Err(e::fs::ERR_ISDIR) }
+                            else {
+                                let hdr = e::fs::SESS_HDR;
+                                if b.len() < hdr { Err(e::fs::ERR_INVAL) }
+                                else if off >= e.size as usize { Ok(0) }
+                                else {
+                                    let cap = core::cmp::min(arg as usize, b.len() - hdr);
+                                    let size = core::cmp::min(cap, e.size as usize - off);
+                                    let src = img();
+                                    let o = e.data_off as usize + off;
+                                    if o + size > src.len() { Err(e::fs::ERR_IO) }
+                                    else {
+                                        b.as_mut_slice()[hdr..hdr + size].copy_from_slice(&src[o..o + size]);
+                                        Ok(size as u64)
+                                    }
                                 }
                             }
                         }

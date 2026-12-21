@@ -110,10 +110,28 @@
 
 ## 5. 性能与体验
 
-- [ ] Xorg 冷启动约 30–32 秒，分析瓶颈：
-  - [ ] 逐 syscall 模拟开销 / 100 Hz tick 影响；
-  - [ ] epoll 轮询与缺页路径优化；
-  - [ ] 大库（openbox 63 个库）加载的缺页批量窗口调优。
+- [x] Xorg/Openbox 冷启动优化（实测真实 Linux 7.3.8 + QEMU/KVM 上 Xvfb ~0.5s、
+  Openbox 就绪 ~50–100ms，整机到桌面 ~0.65s，作为对照基线）：
+  - [x] 定位到瓶颈不在 syscall 数量本身：`LSRV_PROF` 剖析显示 `fs_calls=2584`
+    花了 15.9s（每次 fs RPC 平均 6ms）——imagefs 的 `serve_server_session`
+    空闲时 `sleep(1)`（10ms tick），每个请求都要等下一次 tick 才被看到。
+    改为 `yield_now()` 自旋退避（每 20000 次才 sleep 1 tick），fs RPC 总耗时
+    15.9s → 0.15s。
+  - [x] 第二瓶颈：linuxserver 在 guest 有 parked evdev/epoll 任务时的空转轮询
+    循环（实测 2.37 亿次迭代）把同一核上的 guest 任务饿死（所有 guest 任务都
+    pin 在创建它的核上）。每 64 次 `yield_now()` 让出 CPU，Xorg 就绪
+    32s → 2.1s，Openbox 就绪 78s → 2.1s（启动后约 30ms）。
+  - [x] VFS 复用固定 256 KiB SharedBuffer（不再每次 stat/read/readdir 新建
+    并销毁 SharedRegion）+ imagefs 新增 `OP_READ_AT`（0x5B，按偏移分块读），
+    避免首次 open 一个 31 MB 库时分配/映射/释放 7500 页。
+  - [x] 结果：单 zone Openbox 会话 139s → 4.3s；双 zone Openbox 会话
+    6–8 分钟 → ~6s（`-smp 1`）。
+  - [x] 测试健壮性：launcher 去掉 `-terminate`（就绪探测 connect+close 会触发
+    Xorg 退出）、Xorg 用 SIGKILL 停止（避免 SIGTERM 走 CloseScreen 清空
+    fbdev）；x11demo 设置 `PPosition` 让 WM 把窗口放在屏幕内、忽略 X 错误、
+    等待窗口 viewable；twm 测试按实际窗口位置扫描 framebuffer 校验像素。
+  - [ ] `-smp 2` 双 zone 下内核 `user exception vector 6 (kernel) -> halt`
+    仍是独立的内核 bug（与本次性能无关），双 zone 暂用 `-smp 1`。
 - [ ] 外部注入器支持更多事件（组合键、滚轮、多按键序列）。
 - [ ] displaysrv / zonecomp 集成：zone 桌面切换的流畅度与帧完整性。
 

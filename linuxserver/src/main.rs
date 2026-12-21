@@ -4243,6 +4243,11 @@ fn main() -> ! {
                     // tick (10 ms) per guest syscall; a plain spin keeps
                     // syscall latency low while still checking epoll timers.
                     idle += 1;
+                    // Yield to the guest instead of spinning: all guest tasks
+                    // are pinned to this core (created by this server), so a
+                    // bare spin here starves them. yield_now() keeps latency
+                    // low (no timer-tick wait) while letting them run.
+                    if idle % 64 == 0 { e::yield_now(); }
                     if idle % 200000 == 0 { e::sleep(1); }
                 }
             } else {

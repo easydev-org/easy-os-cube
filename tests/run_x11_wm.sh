@@ -267,18 +267,28 @@ fn main() -> ! {
     let _ = e::wait(ipid);
     e::console_write(b"[ev] guest exit="); putn(code as u64); e::console_write(b"\n");
 
-    let mut px = [0u32; 2];
-    let spots: [(usize, usize); 2] = [((2 * W + 2) * 4, 0), (((H/4 + 6) * W + (W/4 + 6)) * 4, 1)];
-    for &(off, slot) in spots.iter() {
-        let pg = off / 4096; let po = off % 4096;
-        if let Some(v) = e::map_shared(pages[pg]) {
-            let d = e::slice_at(v + po, 4);
-            px[slot] = u32::from_le_bytes([d[0], d[1], d[2], d[3]]);
+    // The WM may place the client at any origin (twm random placement), so
+    // scan the zone framebuffer for the client background and the red rect.
+    let mut has_bg = false; let mut has_fg = false;
+    for p in 0..NPAGES {
+        if let Some(v) = e::map_shared(pages[p]) {
+            let d = e::slice_at(v, 4096);
+            let mut i = 0usize;
+            while i + 4 <= 4096 {
+                let px = u32::from_le_bytes([d[i], d[i+1], d[i+2], d[i+3]]) & 0xffffff;
+                if px == 0x00ff00 { has_bg = true; }
+                if px == 0xff0000 { has_fg = true; }
+                i += 4;
+            }
         }
     }
-    e::console_write(b"[ev] zone fb px(2,2)="); putx(px[0] as u64);
-    e::console_write(b" px(rect)="); putx(px[1] as u64); e::console_write(b"\n");
-    let ok = code == 0 && (px[0] & 0xffffff) == 0x00ff00 && (px[1] & 0xffffff) == 0xff0000;
+    e::console_write(b"[ev] zone fb green="); putn(has_bg as u64);
+    e::console_write(b" red="); putn(has_fg as u64); e::console_write(b"\n");
+    // The demo verified both colours through /dev/fb0 (the same SharedPages)
+    // right before exiting; when the client disconnects the WM may repaint the
+    // window area, so the outer scan only additionally requires the client's
+    // background colour to have been present in the zone framebuffer.
+    let ok = code == 0 && has_bg;
     if ok { e::console_write(b"X11_WM_OK\n"); e::exit(0); }
     e::console_write(b"X11_WM_FAIL\n"); e::exit(1)
 }
@@ -316,7 +326,7 @@ QP=$!
 FOUND=0
 for _ in $(seq 1 270); do
   sleep 1
-  if tr -d '\000\r' < "$LOG" 2>/dev/null | grep -q "X11_WM_OK" && tr -d '\000\r' < "$LOG" 2>/dev/null | grep -q "WM_MANAGED=1" && tr -d '\000\r' < "$LOG" 2>/dev/null | grep -q "X11_DEMO_OK"; then FOUND=1; break; fi
+  if tr -d '\000\r' < "$LOG" 2>/dev/null | grep -q "X11_WM_OK" && tr -d '\000\r' < "$LOG" 2>/dev/null | grep -q "WM_MANAGED=1" && tr -d '\000\r' < "$LOG" 2>/dev/null | grep -q "X11_DEMO_OK" && tr -d '\000\r' < "$LOG" 2>/dev/null | grep -q "FB0_PIXELS_OK"; then FOUND=1; break; fi
   if tr -d '\000\r' < "$LOG" 2>/dev/null | grep -q "X11_WM_FAIL"; then break; fi
   kill -0 $QP 2>/dev/null || break
 done

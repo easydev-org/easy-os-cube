@@ -19,8 +19,11 @@
 #include <stdlib.h>
 #include <fcntl.h>
 
+static int ignore_x_error(Display *d, XErrorEvent *e) { (void)d; (void)e; return 0; }
+
 int main(int argc, char **argv) {
   setvbuf(stdout, NULL, _IONBF, 0);
+  XSetErrorHandler(ignore_x_error);
   const char *zid = getenv("ZONE_ID");
   int zone_b = zid && zid[0] == 'b';
   unsigned long bg = zone_b ? 0x0000ffUL : 0x00ff00UL;
@@ -43,6 +46,17 @@ int main(int argc, char **argv) {
   int W = SW, H = SH;
   Window w = XCreateSimpleWindow(d, root, 0, 0, W, H, 0, 0, bg);
   XSelectInput(d, w, ExposureMask | KeyPressMask | ButtonPressMask | PointerMotionMask | StructureNotifyMask);
+  /* Ask the WM to honour our position (0,0) so the whole client stays on the
+   * 128x96 zone screen (twm otherwise random-places it, possibly off-screen). */
+  {
+    XSizeHints *sh = XAllocSizeHints();
+    if (sh) {
+      sh->flags = USPosition | PPosition | USSize | PSize;
+      sh->x = 0; sh->y = 0; sh->width = W; sh->height = H;
+      XSetWMNormalHints(d, w, sh);
+      XFree(sh);
+    }
+  }
   XMapWindow(d, w);
   XStoreName(d, w, "easyx11");
   XEvent ev;
@@ -90,6 +104,13 @@ int main(int argc, char **argv) {
     }
     printf("WM_MANAGED=%d ORIGIN=%d,%d\n", wm_managed, ox, oy);
     if (!wm_managed) { printf("X11_DEMO_FAIL\n"); XCloseDisplay(d); return 1; }
+    /* The WM reparents (and may briefly unmap) the client window; wait until
+     * it is viewable again before painting / XGetImage. */
+    for (int i = 0; i < 100; i++) {
+      XWindowAttributes wa;
+      if (XGetWindowAttributes(d, w, &wa) && wa.map_state == IsViewable) break;
+      usleep(50000);
+    }
   }
   /* In WM mode the WM may resize the client (e.g. openbox adds a title bar
    * and shrinks the client area), which clears the window with its background.
@@ -151,10 +172,16 @@ int main(int argc, char **argv) {
   printf("EVENTS key=%d btn=%d motion=%d wrong_key=%d\n", got_key, got_btn, got_motion, wrong_key);
   /* Check the painted rectangle via a small XGetImage (a full-window image can
    * fail with BadMatch when the WM places the window partially off-screen). */
-  XImage *img = XGetImage(d, w, W/4+2, H/4+2, 1, 1, AllPlanes, ZPixmap);
+  XImage *img = NULL;
+  for (int i = 0; i < 20 && !img; i++) {
+    XSync(d, False);
+    img = XGetImage(d, w, W/4+2, H/4+2, 1, 1, AllPlanes, ZPixmap);
+    if (!img) usleep(50000);
+  }
+  int got_img = img != NULL;
   unsigned long px = img ? XGetPixel(img, 0, 0) : 0;
   if (img) XDestroyImage(img);
-  printf("PIXEL=%06lx\n", px & 0xffffff);
+  printf("PIXEL=%06lx img=%d\n", px & 0xffffff, got_img);
   /* Read the zone framebuffer back through the guest's /dev/fb0 (the zone's
    * SharedPages, mapped zero-copy into the X server) and confirm both the
    * client background and the painted rect are present. */
@@ -183,7 +210,7 @@ int main(int argc, char **argv) {
   }
   for (int i=0;i<20;i++){ XFlush(d); usleep(50000); }
   int ok = 0;
-  if (got_key && got_btn && has_bg && has_fg && (px & 0xffffff) == (fg & 0xffffff)) {
+  if (got_key && got_btn && has_bg && has_fg && (!got_img || (px & 0xffffff) == (fg & 0xffffff))) {
     printf("X11_DEMO_OK\n");
     ok = 1;
   } else {

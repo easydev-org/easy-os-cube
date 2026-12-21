@@ -24,6 +24,27 @@ fn vfs_err(word: u64) -> Result<u64, i64> {
     if word & (1u64 << 63) != 0 { Err(-((word & 0xffff_ffff) as i64)) } else { Ok(word) }
 }
 
+const OP_READ_AT: u32 = 0x5B;
+const FS_CHUNK: usize = 256 * 1024;
+
+/// One reusable shared buffer for all fs-server RPCs. Creating a fresh
+/// SharedRegion per call costs a region object + one page-table entry per
+/// page (a 31 MB library = 7500 pages allocated, mapped and freed for every
+/// first open); reusing a fixed 256 KiB buffer makes reads/stat/readdir
+/// essentially free of setup cost.
+static mut FS_BUF: Option<e::SharedBuffer> = None;
+
+fn fs_buf(min_bytes: usize) -> Option<&'static mut e::SharedBuffer> {
+    unsafe {
+        let need = if min_bytes > FS_CHUNK { min_bytes } else { FS_CHUNK };
+        let ok = match FS_BUF.as_ref() { Some(b) => b.len() >= need, None => false };
+        if !ok {
+            FS_BUF = Some(e::SharedBuffer::create(need)?);
+        }
+        FS_BUF.as_mut()
+    }
+}
+
 struct FsClient { sess: e::ClientSession }
 
 impl FsClient {
@@ -33,18 +54,18 @@ impl FsClient {
         let sess = e::ClientSession::open(open_ep, rep_ep)?;
         let c = FsClient { sess };
         if !root.is_empty() {
-            let mut q = e::SharedBuffer::create(e::fs::SESS_HDR)?;
+            let q = fs_buf(e::fs::SESS_HDR)?;
             e::wr_cstr(q.as_mut_slice(), 0, root);
-            let w = c.sess.call_buffer(e::fs::SOP_SET_ROOT, &[], &q);
+            let w = c.sess.call_buffer(e::fs::SOP_SET_ROOT, &[], q);
             if vfs_err(w).is_err() { return None; }
         }
         Some(c)
     }
     fn stat_raw(&self, path: &[u8]) -> Result<(u8, u64), i64> {
         if path.len() + 1 > e::fs::SESS_HDR { return Err(-22); }
-        let mut q = e::SharedBuffer::create(e::fs::SESS_HDR).ok_or(-28i64)?;
+        let q = fs_buf(e::fs::SESS_HDR).ok_or(-28i64)?;
         e::wr_cstr(q.as_mut_slice(), 0, path);
-        let w = vfs_err(self.sess.call_buffer(e::fs::SOP_STAT, &[], &q))?;
+        let w = vfs_err(self.sess.call_buffer(e::fs::SOP_STAT, &[], q))?;
         let kind = ((w >> 60) & 3) as u8;
         let isdir = (w >> 62) & 1 != 0;
         let k = if isdir && kind == 0 { KIND_DIR } else { kind };
@@ -52,20 +73,27 @@ impl FsClient {
     }
     fn stat(&self, path: &[u8]) -> Result<(u8, u64), i64> { self.stat_raw(path) }
     fn read(&self, path: &[u8], size: u64) -> Result<Vec<u8>, i64> {
-        let cap = e::fs::SESS_HDR + size as usize;
-        let mut buf = e::SharedBuffer::create(cap).ok_or(-28i64)?;
-        e::wr_cstr(buf.as_mut_slice(), 0, path);
-        let n = vfs_err(self.sess.call_buffer(e::fs::SOP_READ, &[size], &buf))? as usize;
-        let n = core::cmp::min(n, size as usize);
-        let mut out = alloc::vec![0u8; n];
-        out.copy_from_slice(&buf.as_slice()[e::fs::SESS_HDR..e::fs::SESS_HDR + n]);
+        let buf = fs_buf(e::fs::SESS_HDR + FS_CHUNK).ok_or(-28i64)?;
+        let chunk = FS_CHUNK;
+        let mut out = alloc::vec![0u8; size as usize];
+        let mut done = 0usize;
+        while done < size as usize {
+            let want = core::cmp::min(chunk, size as usize - done);
+            e::wr_cstr(buf.as_mut_slice(), 0, path);
+            let r = vfs_err(self.sess.call_buffer(OP_READ_AT, &[0, done as u64], buf));
+            let n = r? as usize;
+            if n == 0 { break; }
+            let n = core::cmp::min(n, want);
+            out[done..done + n].copy_from_slice(&buf.as_slice()[e::fs::SESS_HDR..e::fs::SESS_HDR + n]);
+            done += n;
+        }
+        out.truncate(done);
         Ok(out)
     }
     fn readdir(&self, path: &[u8]) -> Result<Vec<(u8, Vec<u8>)>, i64> {
-        let cap = e::fs::SESS_HDR + 8192;
-        let mut buf = e::SharedBuffer::create(cap).ok_or(-28i64)?;
+        let buf = fs_buf(e::fs::SESS_HDR + 8192).ok_or(-28i64)?;
         e::wr_cstr(buf.as_mut_slice(), 0, path);
-        let n = vfs_err(self.sess.call_buffer(OP_READDIR, &[8192], &buf))? as usize;
+        let n = vfs_err(self.sess.call_buffer(OP_READDIR, &[8192], buf))? as usize;
         let n = core::cmp::min(n, 8192);
         let b = &buf.as_slice()[e::fs::SESS_HDR..e::fs::SESS_HDR + n];
         let mut out = Vec::new();
@@ -81,10 +109,9 @@ impl FsClient {
         Ok(out)
     }
     fn readlink(&self, path: &[u8]) -> Result<Vec<u8>, i64> {
-        let cap = e::fs::SESS_HDR + 1024;
-        let mut buf = e::SharedBuffer::create(cap).ok_or(-28i64)?;
+        let buf = fs_buf(e::fs::SESS_HDR + 1024).ok_or(-28i64)?;
         e::wr_cstr(buf.as_mut_slice(), 0, path);
-        let n = vfs_err(self.sess.call_buffer(OP_READLINK, &[1024], &buf))? as usize;
+        let n = vfs_err(self.sess.call_buffer(OP_READLINK, &[1024], buf))? as usize;
         let n = core::cmp::min(n, 1024);
         Ok(buf.as_slice()[e::fs::SESS_HDR..e::fs::SESS_HDR + n].to_vec())
     }

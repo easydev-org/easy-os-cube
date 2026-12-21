@@ -70,7 +70,10 @@ int main(int argc, char **argv) {
     "/usr/lib/xorg/Xorg", ":0",
     "-config", "/etc/X11/xorg.conf",
     "-modulepath", "/usr/lib/xorg/modules",
-    "-nolisten", "tcp", "-noreset", "-terminate",
+    /* No -terminate: the readiness probe below connects and immediately
+     * closes, and -terminate would make Xorg exit as soon as its last client
+     * disconnects (racy once startup is fast). The launcher stops Xorg itself. */
+    "-nolisten", "tcp", "-noreset",
     "-logfile", "/tmp/xorg.log",
     NULL
   };
@@ -147,8 +150,10 @@ int main(int argc, char **argv) {
       if (wf >= 0) { char b[512]; ssize_t n; int total = 0; printf("XLAUNCH_WMLOG_BEGIN\n"); while ((n = read(wf, b, sizeof b)) > 0) { if (write(1, b, n) < 0) break; total += n; if (total > 4096) break; } close(wf); printf("\nXLAUNCH_WMLOG_END\n"); }
     }
   }
-  /* Stop the X server; "-noreset -terminate" does not exit on its own. */
-  kill(xp, SIGTERM);
+  /* Stop the X server; "-noreset -terminate" does not exit on its own.
+   * SIGKILL: a graceful SIGTERM runs Xorg's CloseScreen/fbdev restore, which
+   * can clear the zone framebuffer before the launcher verifies its pixels. */
+  kill(xp, SIGKILL);
   waitpid(xp, NULL, 0);
   if (!(WIFEXITED(st) && WEXITSTATUS(st) == 0)) dump_log("CLIENTFAIL");
   {
