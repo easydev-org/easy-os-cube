@@ -57,6 +57,8 @@ struct state {
   struct zwlr_screencopy_manager_v1 *screencopy;
   struct wl_output *output;
   uint32_t out_w, out_h;
+  int keep_fb_w, keep_fb_h;
+  int keep_fb_fd;
   struct xdg_surface *xdg_surf;
   struct xdg_toplevel *toplevel;
   struct wl_surface *surface;
@@ -95,6 +97,20 @@ static const struct xdg_toplevel_listener toplevel_listener = {
 static void buffer_release(void *data, struct wl_buffer *b) { (void)data; (void)b; }
 static const struct wl_buffer_listener buffer_listener = { buffer_release };
 
+static void out_geometry(void *data, struct wl_output *o, int32_t x, int32_t y, int32_t pw, int32_t ph, int32_t subpixel, const char *make, const char *model, int32_t transform) {
+  (void)data; (void)o; (void)x; (void)y; (void)pw; (void)ph; (void)subpixel; (void)make; (void)model; (void)transform;
+}
+static void out_mode(void *data, struct wl_output *o, uint32_t flags, int32_t w, int32_t h, int32_t refresh) {
+  (void)o; (void)refresh;
+  struct state *st = data;
+  if ((flags & 1) || (!st->out_w && w > 0)) { st->out_w = (uint32_t)w; st->out_h = (uint32_t)h; }
+}
+static void out_done(void *data, struct wl_output *o) { (void)data; (void)o; }
+static void out_scale(void *data, struct wl_output *o, int32_t f) { (void)data; (void)o; (void)f; }
+static void out_name(void *data, struct wl_output *o, const char *n) { (void)data; (void)o; (void)n; }
+static void out_desc(void *data, struct wl_output *o, const char *d) { (void)data; (void)o; (void)d; }
+static const struct wl_output_listener out_listener = { out_geometry, out_mode, out_done, out_scale, out_name, out_desc };
+
 static void reg_global(void *data, struct wl_registry *reg, uint32_t name, const char *iface, uint32_t ver) {
   struct state *st = data;
   if (strcmp(iface, wl_compositor_interface.name) == 0) {
@@ -108,7 +124,10 @@ static void reg_global(void *data, struct wl_registry *reg, uint32_t name, const
   } else if (strcmp(iface, zwlr_screencopy_manager_v1_interface.name) == 0) {
     st->screencopy = wl_registry_bind(reg, name, &zwlr_screencopy_manager_v1_interface, 3);
   } else if (strcmp(iface, wl_output_interface.name) == 0) {
-    if (!st->output) st->output = wl_registry_bind(reg, name, &wl_output_interface, 1);
+    if (!st->output) {
+      st->output = wl_registry_bind(reg, name, &wl_output_interface, 1);
+      wl_output_add_listener(st->output, &out_listener, st);
+    }
   }
 }
 static void reg_remove(void *data, struct wl_registry *reg, uint32_t name) { (void)data; (void)reg; (void)name; }
@@ -139,6 +158,8 @@ struct copy_state {
   int w, h;
   int done;
   int has_bg, has_fg;
+  int keep_capture;
+  struct wl_buffer *buf;
 };
 static void copy_buffer(void *data, struct zwlr_screencopy_frame_v1 *f, uint32_t fmt, uint32_t w, uint32_t h, uint32_t stride) {
   struct copy_state *cs = data;
@@ -161,17 +182,20 @@ static void copy_buffer_done(void *data, struct zwlr_screencopy_frame_v1 *f) {
   struct wl_buffer *buf = make_shm_buffer(st, cs->w, cs->h, 0, &map, &size);
   if (!buf) { cs->done = 1; return; }
   cs->pixels = map;
+  cs->buf = buf;
   zwlr_screencopy_frame_v1_copy(f, buf);
-  wl_buffer_add_listener(buf, &buffer_listener, st);
+  if (!cs->keep_capture) wl_buffer_add_listener(buf, &buffer_listener, st);
 }
 static void copy_ready2(void *data, struct zwlr_screencopy_frame_v1 *f, uint32_t tv_sec_hi, uint32_t tv_sec_lo, uint32_t tv_nsec) {
   (void)f; (void)tv_sec_hi; (void)tv_sec_lo; (void)tv_nsec;
   struct copy_state *cs = data;
-  uint32_t want_bg = cs->st->bg, want_fg = cs->st->fg;
-  for (int i = 0; i < cs->w * cs->h; i++) {
-    uint32_t v = cs->pixels[i] & 0xffffff;
-    if (v == want_bg) cs->has_bg = 1;
-    if (v == want_fg) cs->has_fg = 1;
+  if (!cs->keep_capture) {
+    uint32_t want_bg = cs->st->bg, want_fg = cs->st->fg;
+    for (int i = 0; i < cs->w * cs->h; i++) {
+      uint32_t v = cs->pixels[i] & 0xffffff;
+      if (v == want_bg) cs->has_bg = 1;
+      if (v == want_fg) cs->has_fg = 1;
+    }
   }
   cs->done = 1;
 }
@@ -185,6 +209,17 @@ int main(int argc, char **argv) {
   memset(&st, 0, sizeof st);
   st.bg = argc > 1 ? (uint32_t)strtoul(argv[1], NULL, 16) : 0x00ff00u;
   st.fg = argc > 2 ? (uint32_t)strtoul(argv[2], NULL, 16) : 0xff0000u;
+  const char *kbg = getenv("WL_BG"), *kfg = getenv("WL_FG");
+  if (kbg && strlen(kbg) >= 6) st.bg = (uint32_t)strtoul(kbg, NULL, 16);
+  if (kfg && strlen(kfg) >= 6) st.fg = (uint32_t)strtoul(kfg, NULL, 16);
+  int keep_mode = getenv("WAYLAND_KEEP") != NULL;
+  st.keep_fb_fd = -1;
+  if (keep_mode) {
+    const char *fbw = getenv("FB0_W"), *fbh = getenv("FB0_H");
+    st.keep_fb_w = fbw ? atoi(fbw) : 1024;
+    st.keep_fb_h = fbh ? atoi(fbh) : 768;
+    st.keep_fb_fd = open("/dev/fb0", O_RDWR);
+  }
   st.display = wl_display_connect(NULL);
   if (!st.display) { printf("WL_CONNECT_FAIL\n"); return 1; }
   printf("WL_CONNECTED\n");
@@ -194,16 +229,15 @@ int main(int argc, char **argv) {
   int r2 = wl_display_roundtrip(st.display);
   if (!st.compositor || !st.shm || !st.wm_base) { printf("WL_MISSING_GLOBALS\n"); return 1; }
   int W = 64, H = 48;
-  if (st.output) {
-    /* Ask the compositor for the output size via wl_output geometry/mode:
-     * not strictly needed; use 64x48 toplevel. */
-  }
+  if (keep_mode) { W = st.out_w ? (int)st.out_w : st.keep_fb_w; H = st.out_h ? (int)st.out_h : st.keep_fb_h; }
+  printf("WL_OUTPUT %ux%u\n", st.out_w, st.out_h);
   st.surface = wl_compositor_create_surface(st.compositor);
   st.xdg_surf = xdg_wm_base_get_xdg_surface(st.wm_base, st.surface);
   xdg_surface_add_listener(st.xdg_surf, &xdg_surface_listener, &st);
   st.toplevel = xdg_surface_get_toplevel(st.xdg_surf);
   xdg_toplevel_add_listener(st.toplevel, &toplevel_listener, &st);
   xdg_toplevel_set_title(st.toplevel, "wldemo");
+  if (keep_mode) xdg_toplevel_set_fullscreen(st.toplevel, st.output);
   wl_surface_commit(st.surface);
   for (int i = 0; i < 200 && !st.configured; i++) {
     dispatch_timeout(st.display, 50);
@@ -223,6 +257,50 @@ int main(int argc, char **argv) {
   for (int i = 0; i < 20; i++) { dispatch_timeout(st.display, 50); }
   printf("WL_BUFFER_COMMITTED\n");
   if (!st.screencopy || !st.output) { printf("WL_NO_SCREENCOPY\n"); return 1; }
+  if (keep_mode) {
+    /* Persistent Wayland desktop zone: continuously capture the compositor's
+     * output with wlr-screencopy and blit it into the zone's /dev/fb0 (the
+     * SharedPages that back the host scanout). */
+    printf("WL_KEEP_READY out=%dx%d fb=%dx%d bg=%06x fg=%06x\n", W, H, st.keep_fb_w, st.keep_fb_h, st.bg & 0xffffff, st.fg & 0xffffff);
+    fflush(stdout);
+    int fbw = st.keep_fb_w, fbh = st.keep_fb_h;
+    unsigned char *row = malloc((size_t)fbw * 4);
+    if (!row) return 1;
+    for (;;) {
+      struct copy_state cs;
+      memset(&cs, 0, sizeof cs);
+      cs.st = &st;
+      cs.keep_capture = 1;
+      struct zwlr_screencopy_frame_v1 *frame = zwlr_screencopy_manager_v1_capture_output(st.screencopy, 0, st.output);
+      zwlr_screencopy_frame_v1_add_listener(frame, &copy_listener, &cs);
+      for (int i = 0; i < 200 && !cs.done; i++) dispatch_timeout(st.display, 50);
+      if (cs.done && cs.pixels && st.keep_fb_fd >= 0) {
+        for (int y = 0; y < fbh; y++) {
+          if (y < cs.h) {
+            uint32_t *src = cs.pixels + (size_t)y * (size_t)cs.w;
+            for (int x = 0; x < fbw; x++) {
+              uint32_t px = (x < cs.w) ? (src[x] | 0xff000000u) : 0;
+              row[x*4+0] = (px >> 0) & 0xff;
+              row[x*4+1] = (px >> 8) & 0xff;
+              row[x*4+2] = (px >> 16) & 0xff;
+              row[x*4+3] = 0xff;
+            }
+          } else memset(row, 0, (size_t)fbw * 4);
+          size_t off = (size_t)y * (size_t)fbw * 4;
+          size_t left = (size_t)fbw * 4;
+          while (left > 0) {
+            ssize_t n = pwrite(st.keep_fb_fd, row + ((size_t)fbw * 4 - left), left, (off_t)off);
+            if (n <= 0) break;
+            off += (size_t)n; left -= (size_t)n;
+          }
+        }
+      }
+      if (cs.pixels) munmap(cs.pixels, (size_t)cs.w * cs.h * 4);
+      if (cs.buf) { wl_buffer_destroy(cs.buf); cs.buf = NULL; }
+      zwlr_screencopy_frame_v1_destroy(frame);
+      for (int i = 0; i < 4; i++) dispatch_timeout(st.display, 20);
+    }
+  }
   for (int i = 0; i < 20; i++) { dispatch_timeout(st.display, 50); }
   struct copy_state cs;
   memset(&cs, 0, sizeof cs);

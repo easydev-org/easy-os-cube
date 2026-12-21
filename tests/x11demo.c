@@ -28,6 +28,22 @@ int main(int argc, char **argv) {
   int zone_b = zid && zid[0] == 'b';
   unsigned long bg = zone_b ? 0x0000ffUL : 0x00ff00UL;
   unsigned long fg = zone_b ? 0xffffffUL : 0xff0000UL;
+  /* Per-zone palette for the multi-zone 1024x768 desktop test: a green/red,
+   * b blue/white, c magenta/cyan, d cyan/yellow, e yellow/blue. */
+  if (zid && zid[0]) {
+    switch (zid[0]) {
+      case 'a': bg = 0x00ff00UL; fg = 0xff0000UL; break;
+      case 'b': bg = 0x0000ffUL; fg = 0xffffffUL; break;
+      case 'c': bg = 0xff00ffUL; fg = 0x00ffffUL; break;
+      case 'd': bg = 0x00ffffUL; fg = 0xffff00UL; break;
+      case 'e': bg = 0xffff00UL; fg = 0x0000ffUL; break;
+    }
+  }
+  {
+    const char *eb = getenv("X11_BG"), *ef = getenv("X11_FG");
+    if (eb && strlen(eb) >= 6) bg = strtoul(eb, NULL, 16);
+    if (ef && strlen(ef) >= 6) fg = strtoul(ef, NULL, 16);
+  }
   printf("ZONE=%s\n", zone_b ? "b" : "a");
   Display *d = NULL;
   for (int i = 0; i < 100 && !d; i++) {
@@ -112,6 +128,9 @@ int main(int argc, char **argv) {
       usleep(50000);
     }
   }
+  /* Persistent desktop mode (X11_KEEP): paint the zone screen and stay mapped
+   * forever so the host can switch scanouts and screenshot the live desktop. */
+  int keep_mode = getenv("X11_KEEP") != NULL;
   /* In WM mode the WM may resize the client (e.g. openbox adds a title bar
    * and shrinks the client area), which clears the window with its background.
    * Wait for the geometry to stabilise before painting. */
@@ -134,6 +153,18 @@ int main(int argc, char **argv) {
     XFlush(d); } while (0)
   DRAW_CONTENT();
   usleep(100000);
+  if (keep_mode) {
+    printf("X11_KEEP_READY wm=%d %dx%d bg=%06lx fg=%06lx\n", wm_managed, SW, SH, bg & 0xffffff, fg & 0xffffff);
+    fflush(stdout);
+    for (;;) {
+      while (XPending(d)) {
+        XNextEvent(d, &ev);
+        if (ev.type == Expose) DRAW_CONTENT();
+      }
+      XFlush(d);
+      usleep(100000);
+    }
+  }
   /* Inject key 'a' and mouse click via XTEST. */
   int ev_base, err_base, maj, min;
   int xtest = XTestQueryExtension(d, &ev_base, &err_base, &maj, &min);

@@ -13,6 +13,7 @@
 #include <time.h>
 #include <signal.h>
 #include <dirent.h>
+#include <errno.h>
 
 static long now_ms(void) {
   struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -46,6 +47,10 @@ static pid_t run(char *const argv[]) {
   if (p == 0) {
     if (strstr(argv[0], "x11demo") || strstr(argv[0], "x11multi") || strstr(argv[0], "wlscreencopy")) {
       int f = open("/tmp/demo.out", O_WRONLY|O_CREAT|O_TRUNC, 0666);
+      if (f >= 0) { dup2(f, 1); dup2(f, 2); close(f); }
+    }
+    if (strstr(argv[0], "wlr-randr")) {
+      int f = open("/tmp/wm.out", O_WRONLY|O_CREAT|O_TRUNC, 0666);
       if (f >= 0) { dup2(f, 1); dup2(f, 2); close(f); }
     }
     if (strstr(argv[0], "tint2")) {
@@ -132,8 +137,54 @@ int main(int argc, char **argv) {
     setenv("WAYLAND_DISPLAY", sock, 1);
     printf("XLAUNCH_WAYLAND_SOCKET=%s\n", sock);
     msleep(300);
-    char *wcli_argv[] = { (char *)client, NULL };
+    {
+      const char *sm = getenv("WAYLAND_SETMODE");
+      if (sm && sm[0]) {
+        static char smargs[128];
+        strncpy(smargs, sm, sizeof smargs - 1); smargs[sizeof smargs - 1] = 0;
+        char *sa[8]; int sn = 0;
+        sa[sn++] = "/usr/bin/wlr-randr";
+        char *tok = strtok(smargs, " ");
+        while (tok && sn < 7) { sa[sn++] = tok; tok = strtok(NULL, " "); }
+        sa[sn] = NULL;
+        pid_t sp = run(sa);
+        int sst = 0;
+        for (int i = 0; i < 50; i++) {
+          if (waitpid(sp, &sst, WNOHANG) == sp) break;
+          msleep(100);
+        }
+        if (WIFEXITED(sst) && WEXITSTATUS(sst) == 0) printf("XLAUNCH_SETMODE_OK\n");
+        else { printf("XLAUNCH_SETMODE_FAIL st=%d\n", sst); kill(sp, SIGKILL); waitpid(sp, NULL, 0); }
+      }
+    }
+    const char *wcli = getenv("WAYLAND_CLIENT");
+    char *wcli_argv[] = { (char *)((wcli && wcli[0]) ? wcli : client), NULL };
     pid_t cp = run(wcli_argv);
+    if (getenv("WAYLAND_KEEP")) {
+      /* Persistent Wayland desktop zone: keep compositor + screencopy client
+       * alive for the host scanout switcher. */
+      int ready_printed = 0;
+      for (;;) {
+        int kst = 0;
+        if (!ready_printed) {
+          int df = open("/tmp/demo.out", O_RDONLY);
+          if (df >= 0) {
+            char db[1024]; ssize_t dn = read(df, db, sizeof db - 1); close(df);
+            if (dn > 0) { db[dn] = 0; if (strstr(db, "KEEP_READY")) {
+              printf("XLAUNCH_KEEP_READY z=%s\n", getenv("ZONE_ID") ? getenv("ZONE_ID") : "?");
+              ready_printed = 1;
+            } }
+          }
+        }
+        if (waitpid(cp, &kst, WNOHANG) == cp) { printf("XLAUNCH_KEEP_CLIENT_EXIT st=%d\n", kst); break; }
+        if (waitpid(wp, &kst, WNOHANG) == wp) { printf("XLAUNCH_KEEP_COMP_EXIT st=%d\n", kst); break; }
+        msleep(500);
+      }
+      kill(cp, SIGKILL); waitpid(cp, NULL, 0);
+      kill(wp, SIGKILL); waitpid(wp, NULL, 0);
+      printf("XLAUNCH_DONE\n");
+      return 1;
+    }
     int st = 0;
     int client_done = 0;
     for (int i = 0; i < 300; i++) {
@@ -250,6 +301,62 @@ int main(int argc, char **argv) {
   }
   char *cli_argv[] = { (char *)client, NULL };
   pid_t cp = run(cli_argv);
+  if (getenv("X11_KEEP")) {
+    /* Persistent desktop mode: the client paints a full-screen zone colour and
+     * stays mapped; the launcher keeps Xorg + WM + client alive for the host
+     * scanout switcher (the host stops the whole VM when it is done). */
+    int ready_printed = 0;
+    static char seen_demo[4096]; int seen_n = 0;
+    int loop_n = 0;
+    for (;;) {
+      int st0 = 0;
+      {
+        int df = open("/tmp/demo.out", O_RDONLY);
+        if (df >= 0) {
+          char db[2048]; ssize_t dn = read(df, db, sizeof db - 1); close(df);
+          if (dn > 0) { db[dn] = 0;
+            if (!ready_printed && strstr(db, "KEEP_READY")) {
+              printf("XLAUNCH_KEEP_READY z=%s\n", getenv("ZONE_ID") ? getenv("ZONE_ID") : "?");
+              ready_printed = 1;
+            }
+            /* echo any complete new lines of the client log when requested */
+            if (getenv("XLAUNCH_ECHO_DEMO") && (int)dn > seen_n) {
+              int start = seen_n;
+              for (int i = seen_n; i < (int)dn; i++) {
+                if (db[i] == '\n') {
+                  int l = i - start + 1; if (l > 1000) l = 1000;
+                  printf("XLAUNCH_DEMO[%s] %.*s", getenv("ZONE_ID") ? getenv("ZONE_ID") : "?", l, db + start);
+                  start = i + 1;
+                }
+              }
+              seen_n = start; /* only consume complete lines */
+              if (seen_n > (int)sizeof seen_demo - 2048) seen_n = 0;
+            }
+          }
+        }
+      }
+      if (waitpid(cp, &st0, WNOHANG) == cp) {
+        printf("XLAUNCH_KEEP_CLIENT_EXIT st=%d\n", st0);
+        break;
+      }
+      if (wmp > 0 && waitpid(wmp, &st0, WNOHANG) == wmp) {
+        printf("XLAUNCH_KEEP_WM_EXIT st=%d\n", st0);
+        break;
+      }
+      if (getenv("XLAUNCH_ECHO_WM") && ++loop_n % 20 == 0) {
+        int wf = open("/tmp/wm.out", O_RDONLY);
+        if (wf >= 0) {
+          char b[400]; ssize_t n = read(wf, b, sizeof b - 1); close(wf);
+          if (n > 0) { b[n] = 0; printf("XLAUNCH_WMT[%s] %s\n", getenv("ZONE_ID") ? getenv("ZONE_ID") : "?", b); }
+        }
+      }
+      msleep(500);
+    }
+    if (wmp > 0) { kill(wmp, SIGTERM); msleep(200); kill(wmp, SIGKILL); waitpid(wmp, NULL, 0); }
+    kill(xp, SIGKILL); waitpid(xp, NULL, 0);
+    printf("XLAUNCH_DONE\n");
+    return 1;
+  }
   if (getenv("X11_MULTI")) {
     /* Multi-window E2E: the external injector script drives the WM (focus,
      * drag, Alt+Tab, maximize, close); the client exits when both windows are
@@ -354,7 +461,10 @@ int main(int argc, char **argv) {
        * after the client is torn down; the parent launcher verifies the
        * framebuffer after this guest exits. Give the signals a moment to take
        * effect, then snapshot (retry briefly until both colours are seen). */
-      if (wmp > 0) kill(wmp, SIGSTOP);
+      if (wmp > 0) {
+        if (strstr(getenv("X11_WM") ? getenv("X11_WM") : "", "xfwm_launch")) kill(-wmp, SIGSTOP);
+        else kill(wmp, SIGSTOP);
+      }
       kill(xp, SIGSTOP);
       msleep(120);
       for (int t = 0; t < 20; t++) {
@@ -395,7 +505,10 @@ int main(int argc, char **argv) {
     /* WM should still be alive while the client runs; if it exited early say so. */
     int w_alive = waitpid(wmp, &wst, WNOHANG) == 0;
     printf("XLAUNCH_WM_ALIVE=%d\n", w_alive);
-    if (w_alive) { kill(wmp, SIGKILL); waitpid(wmp, &wst, 0); }
+    if (w_alive) {
+      if (strstr(wm, "xfwm_launch")) kill(-wmp, SIGKILL); else kill(wmp, SIGKILL);
+      waitpid(wmp, &wst, 0);
+    }
     printf("XLAUNCH_WM_STATUS=%d\n", WIFEXITED(wst) ? WEXITSTATUS(wst) : -WTERMSIG(wst));
     {
       int wf = open("/tmp/wm.out", O_RDONLY);

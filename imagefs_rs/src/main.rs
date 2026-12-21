@@ -27,8 +27,11 @@ extern crate alloc;
 use easyrt as e;
 
 // ---- bump allocator over a static heap (imagefs only uses small path/symlink Vecs) ----
+// Many concurrent zones share one imagefs: each path lookup allocates a small
+// Vec that the bump allocator never reclaims, so keep a generous lazy BSS heap
+// (only touched pages are materialised).
 struct Bump;
-static mut HEAP: [u8; 4 << 20] = [0; 4 << 20];
+static mut HEAP: [u8; 16 << 20] = [0; 16 << 20];
 static NEXT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 unsafe impl core::alloc::GlobalAlloc for Bump {
     unsafe fn alloc(&self, layout: core::alloc::Layout) -> *mut u8 {
@@ -36,7 +39,7 @@ unsafe impl core::alloc::GlobalAlloc for Bump {
         let cur = NEXT.load(core::sync::atomic::Ordering::Relaxed);
         let aligned = (cur + layout.align() - 1) & !(layout.align() - 1);
         let end = aligned + layout.size();
-        if end > (4 << 20) { return core::ptr::null_mut(); }
+        if end > (16 << 20) { return core::ptr::null_mut(); }
         NEXT.store(end, core::sync::atomic::Ordering::Relaxed);
         base.add(aligned)
     }

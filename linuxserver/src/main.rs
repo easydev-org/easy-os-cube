@@ -1100,10 +1100,12 @@ fn fb_init(env: &[Vec<u8>]) {
         if let Some(r) = e.strip_prefix(b"FB0_W=") { w = parse_u32(r).unwrap_or(w); }
         if let Some(r) = e.strip_prefix(b"FB0_H=") { h = parse_u32(r).unwrap_or(h); }
     }
+    let need = ((w as usize * h as usize * 4) + 4095) / 4096;
     let mut pages: Vec<usize> = Vec::new();
-    // `fb0-buf` (page 0) then `fb0-buf.1`.. in order.
+    // `fb0-buf` (page 0) then `fb0-buf.1`.. in order, up to the geometry need
+    // (a 1024x768 zone framebuffer is 768 pages).
     if let Some(s) = e::cap_slot_named(e::CAP_SHAREDPAGE, b"fb0-buf") { pages.push(s); }
-    for i in 1..64u32 {
+    for i in 1..(need.max(1).min(1024) as u32) {
         let mut nm = [0u8; 32];
         let pre = b"fb0-buf.";
         let mut nl = 0usize;
@@ -1113,7 +1115,6 @@ fn fb_init(env: &[Vec<u8>]) {
         for k in (0..n).rev() { nm[nl] = d[k]; nl += 1; }
         if let Some(s) = e::cap_slot_named(e::CAP_SHAREDPAGE, &nm[..nl]) { pages.push(s); } else { break; }
     }
-    let need = ((w as usize * h as usize * 4) + 4095) / 4096;
     if pages.len() < need {
         // No zone framebuffer was granted: synthesize an in-memory shadow so
         // /dev/fb0 still works as a headless framebuffer (tests/legacy guests).
@@ -4363,24 +4364,34 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             let fd = a[0] as i32; let _level = a[1] as i32; let opt = a[2] as i32; let val = a[3]; let lenp = a[4];
             if unix_sock_fd(p, fd).is_none() { ret = -88; }
             else {
-                let v: u32 = match opt {
-                    3 => 1,        // SO_TYPE = SOCK_STREAM
-                    4 => 0,        // SO_ERROR
-                    7 | 8 => 212992, // SO_SNDBUF / SO_RCVBUF
-                    30 => 0,       // SO_ACCEPTCONN
-                    39 => 1,       // SO_DOMAIN = AF_UNIX
-                    38 => 0,       // SO_PROTOCOL
-                    17 => 0,       // SO_PEERCRED (zeroed struct)
-                    _ => 0,
-                };
                 let mut l = [0u8; 4];
                 gread(p, lenp, &mut l);
-                let want = core::cmp::min(u32::from_le_bytes(l) as usize, 4);
-                let vb = v.to_le_bytes();
-                gwrite(p, val, &vb[..want]);
-                let nl = 4u32;
-                gwrite(p, lenp, &nl.to_le_bytes());
-                ret = 0;
+                let lv = u32::from_le_bytes(l) as usize;
+                if opt == 17 { // SO_PEERCRED: struct ucred { pid, uid, gid }
+                    let mut vb = [0u8; 12];
+                    vb[0..4].copy_from_slice(&(p.pid as i32).to_le_bytes());
+                    vb[4..8].copy_from_slice(&0i32.to_le_bytes());
+                    vb[8..12].copy_from_slice(&0i32.to_le_bytes());
+                    let want = core::cmp::min(lv, 12);
+                    gwrite(p, val, &vb[..want]);
+                    gwrite(p, lenp, &12u32.to_le_bytes());
+                    ret = 0;
+                } else {
+                    let v: u32 = match opt {
+                        3 => 1,        // SO_TYPE = SOCK_STREAM
+                        4 => 0,        // SO_ERROR
+                        7 | 8 => 212992, // SO_SNDBUF / SO_RCVBUF
+                        30 => 0,       // SO_ACCEPTCONN
+                        39 => 1,       // SO_DOMAIN = AF_UNIX
+                        38 => 0,       // SO_PROTOCOL
+                        _ => 0,
+                    };
+                    let want = core::cmp::min(lv, 4);
+                    let vb = v.to_le_bytes();
+                    gwrite(p, val, &vb[..want]);
+                    gwrite(p, lenp, &4u32.to_le_bytes());
+                    ret = 0;
+                }
             }
         }
         137 | 138 => { // statfs / fstatfs
@@ -4838,6 +4849,7 @@ fn main() -> ! {
                 continue;
             }
             if procs.iter().any(|p| !p.exited) {
+                if has_parked(&procs) { let _ = e::reply(0); continue; }
                 let k = e::reply_recv_regs(ep_id, 0, &mut w, &[]);
                 if k != usize::MAX { n = k; have_msg = true; }
             } else { let _ = e::reply(0); }
@@ -4845,6 +4857,7 @@ fn main() -> ! {
         }
         if kind != e::FAULT_SYSCALL {
             if procs.iter().any(|p| !p.exited) {
+                if has_parked(&procs) { let _ = e::reply(0); continue; }
                 let k = e::reply_recv_regs(ep_id, 0, &mut w, &[]);
                 if k != usize::MAX { n = k; have_msg = true; }
             } else { let _ = e::reply(0); }
@@ -4861,6 +4874,7 @@ fn main() -> ! {
                 procs[pi].exit_code = a[0] as i32;
                 let _ = e::task_kill(procs[pi].tid);
                 if procs.iter().any(|p| !p.exited) {
+                    if has_parked(&procs) { let _ = e::reply(0); continue; }
                     let k = e::reply_recv_regs(ep_id, 0, &mut w, &[]);
                     if k != usize::MAX { n = k; have_msg = true; }
                 } else { let _ = e::reply(0); }
@@ -4882,6 +4896,7 @@ fn main() -> ! {
             wake_pipe_waiters(&mut procs);
             reap_waiters(&mut procs);
             if procs.iter().any(|p| !p.exited) {
+                if has_parked(&procs) { let _ = e::reply(0); continue; }
                 let k = e::reply_recv_regs(ep_id, 0, &mut w, &[]);
                 if k != usize::MAX { n = k; have_msg = true; }
             } else { let _ = e::reply(0); }
@@ -5256,7 +5271,7 @@ fn main() -> ! {
         let has_evdev_waiter = procs.iter().any(|p| {
             p.pending_pipe.map(|(fd, _, _, _)| p.fds.get(&fd).map(|f| f.is_dev == 9 || f.is_dev == 10 || f.is_dev == 11 || f.is_dev == 12 || f.is_dev == 13).unwrap_or(false)).unwrap_or(false)
         });
-        if has_evdev_waiter || procs.iter().any(|p| p.pending_epoll.is_some() || p.pending_poll.is_some() || p.pending_sleep.is_some()) {
+        if has_evdev_waiter || has_parked(&procs) {
             // At least one task is parked in epoll_wait/nanosleep/evdev read:
             // reply and return to the poll loop so readiness/timers are
             // re-checked (a blocking reply_recv_regs would never reach wakers).
@@ -5346,6 +5361,16 @@ fn reap_waiters(procs: &mut Vec<Proc>) {
             destroy_proc_space(&mut dead);
         }
     }
+}
+
+/// True when some guest task is parked (epoll/poll/nanosleep/evdev read) and
+/// therefore needs the server's polling loop to run wakers rather than a
+/// blocking reply_recv_regs (which would never observe timer deadlines).
+fn has_parked(procs: &[Proc]) -> bool {
+    procs.iter().any(|p| !p.exited && (
+        p.pending_epoll.is_some() || p.pending_poll.is_some() || p.pending_sleep.is_some() ||
+        p.pending_pipe.map(|(fd, _, _, _)| p.fds.get(&fd).map(|f| f.is_dev >= 9 && f.is_dev <= 13).unwrap_or(false)).unwrap_or(false)
+    ))
 }
 
 /// Resume tasks parked in nanosleep whose deadline passed (or with a pending

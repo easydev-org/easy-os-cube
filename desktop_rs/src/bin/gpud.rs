@@ -91,6 +91,10 @@ struct Gpu {
     cmd_p: u64,
     resp_v: usize,
     resp_p: u64,
+    /// Size in bytes of the queue page/region (4 KiB for the legacy SharedPage
+    /// queue, larger when the launcher grants a SharedRegion so a 1024x768
+    /// framebuffer's 768-entry backing list fits in one command).
+    qlen: usize,
 }
 
 impl Gpu {
@@ -107,10 +111,35 @@ impl Gpu {
         }
         if dev == usize::MAX { e::console_write(b"[gpud] no virtio-gpu device\n"); return None; }
         let base = e::device_map(dev)?;
-        // Prefer the named page granted by init; fall back to the first SharedPage.
-        let qslot = e::cap_slot_named(e::CAP_SHAREDPAGE, b"gpu-queue").or_else(|| e::find_shared_page())?;
-        let qphys = e::shared_phys(qslot);
-        let qva = e::map_shared(qslot)?;
+        // Prefer the named queue granted by init (SharedRegion or SharedPage);
+        // fall back to the first SharedPage.
+        let (qslot, qregion) = if let Some(s) = e::cap_slot_named(e::CAP_REGION, b"gpu-queue") {
+            (s, true)
+        } else if let Some(s) = e::cap_slot_named(e::CAP_SHAREDPAGE, b"gpu-queue") {
+            (s, false)
+        } else {
+            (e::find_shared_page()?, false)
+        };
+        // Queue physical addresses: the legacy SharedPage is one contiguous
+        // frame; a SharedRegion may be scattered (each frame allocated
+        // separately), so resolve the physical frame of each used page.
+        let (qva, qlen, qpage0, qcmd_p, qresp_p) = if qregion {
+            let pages = e::region_pages(qslot);
+            let va = e::region_map(qslot)?;
+            let len = pages * 4096;
+            let (cmd_off, resp_off) = if len >= 4096 + 32768 + 256 { (4096usize, 4096usize + 32768usize) } else { (256usize, 2208usize) };
+            let base0 = e::region_frame(qslot, 0);
+            if base0 == 0 || base0 == u64::MAX { return None; }
+            let cf = e::region_frame(qslot, cmd_off / 4096);
+            let rf = e::region_frame(qslot, resp_off / 4096);
+            if cf == 0 || cf == u64::MAX || rf == 0 || rf == u64::MAX { return None; }
+            (va, len, base0, cf + (cmd_off % 4096) as u64, rf + (resp_off % 4096) as u64)
+        } else {
+            let phys = e::shared_phys(qslot);
+            let va = e::map_shared(qslot)?;
+            (va, 4096, phys, phys + 256, phys + 2208)
+        };
+        let qphys = qpage0;
         wr(base, R_STATUS, 0);
         wr(base, R_STATUS, S_ACK);
         wr(base, R_STATUS, S_ACK | S_DRIVER);
@@ -131,9 +160,12 @@ impl Gpu {
         wr(base, R_QDEV_LO, up as u32); wr(base, R_QDEV_HI, (up >> 32) as u32);
         wr(base, R_QREADY, 1);
         wr(base, R_STATUS, S_ACK | S_DRIVER | S_FEATURES_OK | S_OK);
-        // Layout in the 4 KiB queue page: desc@0, avail@128, used@2048,
-        // cmd@256 (large enough for multi-page backing lists), resp@2208.
-        Some(Gpu { base, qva, qnum, last_used: 0, cmd_v: qva + 256, cmd_p: qphys + 256, resp_v: qva + 2208, resp_p: qphys + 2208 })
+        // Layout: desc@0, avail@128, used@2048. cmd_v/resp_v are CPU VAs in
+        // the (contiguous) region mapping; cmd_p/resp_p are the corresponding
+        // device-visible physical addresses resolved above.
+        let cmd_v = qva + (if qlen >= 4096 + 32768 + 256 { 4096usize } else { 256usize });
+        let resp_v = qva + (if qlen >= 4096 + 32768 + 256 { 4096usize + 32768usize } else { 2208usize });
+        Some(Gpu { base, qva, qnum, last_used: 0, cmd_v, cmd_p: qcmd_p, resp_v, resp_p: qresp_p, qlen })
     }
 
     fn ctrl(&mut self, cmd_len: u32, resp_len: u32) -> Option<u32> {
@@ -168,7 +200,8 @@ impl Gpu {
     /// pages the compositor and the guest's /dev/fb0 write are the GPU backing).
     fn attach_named_pages(&mut self, res_id: u32, letter: u8, w: u32, h: u32) -> bool {
         let need = (w as usize * h as usize * 4 + 4095) / 4096;
-        if need == 0 || need > 110 { return false; }
+        let max_pages = if self.qlen >= 65536 { 2047 } else { 110 };
+        if need == 0 || need > max_pages { return false; }
         let cmd_len = (32 + 16 * need) as u32;
         out(self.cmd_v, 0, CMD_RESOURCE_ATTACH_BACKING);
         out(self.cmd_v, 4, 0);
@@ -217,8 +250,8 @@ impl Gpu {
         let pages = e::region_pages(slot);
         let need = (w as usize * h as usize * 4 + 4095) / 4096;
         if pages < need || need == 0 { return false; }
-        // cmd buffer capacity ~1900 bytes = 32 + 16*entries -> max 110 pages.
-        if need > 110 { return false; }
+        let max_pages = if self.qlen >= 65536 { 2047 } else { 110 };
+        if need > max_pages { return false; }
         let cmd_len = (32 + 16 * need) as u32;
         out(self.cmd_v, 0, CMD_RESOURCE_ATTACH_BACKING);
         out(self.cmd_v, 4, 0);
