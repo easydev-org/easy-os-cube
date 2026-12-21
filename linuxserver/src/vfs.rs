@@ -495,6 +495,19 @@ fn fs_open(path: &[u8], flags: i32) -> Result<usize, i64> {
         // Virtual device nodes: synthesize a node entry.
         return Ok(v.create_upper(path, KIND_FILE, Vec::new(), 0o100666));
     }
+    if path.starts_with(b"/dev/shm/") {
+        // POSIX shared memory (shm_open / wlroots shm allocator).
+        let rp = norm_path(b"/", path);
+        if shm_find_path(&rp).is_some() {
+            return Ok(v.create_upper(&rp, KIND_FILE, Vec::new(), 0o100600));
+        }
+        if creat || (flags & 3) != 0 {
+            let id = match shm_create(0, Some(rp.clone())) { Some(i) => i, None => return Err(-12) };
+            unsafe { SHM_OPEN_LAST = id; }
+            return Ok(v.create_upper(&rp, KIND_FILE, Vec::new(), 0o100600));
+        }
+        return Err(-2);
+    }
     if path.starts_with(b"/proc/") {
         // /proc/<x>/fd, /proc/<x>/task etc. are directories; files are synthesized.
         if let Some(i) = procfs_open(path) { return Ok(i); }
@@ -714,7 +727,11 @@ pub fn path_ino(path: &[u8]) -> u64 {
 }
 fn fs_stat_mode(path: &[u8], out: &mut [u8; 144], follow: bool) -> Result<(), i64> {
     let v = vfs();
-    let (rp, kind, sz, mode) = v.resolve(path, follow)?;
+    let (rp, kind, sz, mut mode) = v.resolve(path, follow)?;
+    // Preserve the file-type bits (an upper node created by mkdir stores the
+    // caller's permission bits with S_IFDIR already set; normalise if not).
+    let ifmt = match kind { KIND_DIR => 0o040000, KIND_SYMLINK => 0o120000, _ => 0o100000 };
+    mode = ifmt | (mode & 0o7777);
     let ino = path_ino(&rp);
     fill_stat_from(out, kind, sz, ino, Some(mode));
     Ok(())

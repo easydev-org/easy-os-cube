@@ -12,6 +12,7 @@
 #include <fcntl.h>
 #include <time.h>
 #include <signal.h>
+#include <dirent.h>
 
 static long now_ms(void) {
   struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -43,7 +44,7 @@ static int log_has(const char *needle, int *size_out) {
 static pid_t run(char *const argv[]) {
   pid_t p = fork();
   if (p == 0) {
-    if (strstr(argv[0], "x11demo") || strstr(argv[0], "x11multi")) {
+    if (strstr(argv[0], "x11demo") || strstr(argv[0], "x11multi") || strstr(argv[0], "wlscreencopy")) {
       int f = open("/tmp/demo.out", O_WRONLY|O_CREAT|O_TRUNC, 0666);
       if (f >= 0) { dup2(f, 1); dup2(f, 2); close(f); }
     }
@@ -82,6 +83,95 @@ int main(int argc, char **argv) {
     "-logfile", "/tmp/xorg.log",
     NULL
   };
+  if (getenv("WAYLAND_LAUNCHER")) {
+    /* Wayland compositor mode: the launcher just runs the compositor (sway or
+     * labwc) and the Wayland client; no Xorg, no WM. */
+    printf("XLAUNCH_START\n");
+    const char *comp = getenv("WAYLAND_COMPOSITOR");
+    char *comp_argv[8]; int cn = 0;
+    comp_argv[cn++] = (char *)(comp && comp[0] ? comp : "/usr/bin/sway");
+    const char *ca = getenv("WAYLAND_COMPOSITOR_ARGS");
+    if (ca && ca[0]) {
+      static char cargs[256];
+      strncpy(cargs, ca, sizeof cargs - 1); cargs[sizeof cargs - 1] = 0;
+      char *tok = strtok(cargs, " ");
+      while (tok && cn < 7) { comp_argv[cn++] = tok; tok = strtok(NULL, " "); }
+    }
+    comp_argv[cn] = NULL;
+    /* Create the runtime dir BEFORE starting the compositor (sway binds its
+     * Wayland socket there at startup). */
+    const char *rt = getenv("XDG_RUNTIME_DIR");
+    if (!rt || !rt[0]) { rt = "/tmp/wayland-run"; setenv("XDG_RUNTIME_DIR", rt, 1); }
+    mkdir(rt, 0700);
+    chmod(rt, 0700);
+    /* labwc starts Xwayland, which needs a /tmp/.X11-unix directory with the
+     * sticky bit set (01777). */
+    mkdir("/tmp/.X11-unix", 0777);
+    chmod("/tmp/.X11-unix", 01777);
+    pid_t wp = run(comp_argv);
+    printf("XLAUNCH_COMP_PID=%d\n", (int)wp);
+    /* Wait for the compositor socket ($XDG_RUNTIME_DIR/wayland-*). */
+    char sock[256] = {0};
+    for (int i = 0; i < 300; i++) {
+      DIR *dd = opendir(rt);
+      if (dd) {
+        struct dirent *de;
+        while ((de = readdir(dd))) {
+          if (strncmp(de->d_name, "wayland-", 8) == 0 && !strstr(de->d_name, ".lock")) {
+            snprintf(sock, sizeof sock, "%s", de->d_name); break;
+          }
+        }
+        closedir(dd);
+      }
+      if (sock[0]) break;
+      int st = 0;
+      if (waitpid(wp, &st, WNOHANG) == wp) { printf("XLAUNCH_COMP_EXITED st=%d\n", st); return 2; }
+      msleep(100);
+    }
+    if (!sock[0]) { printf("XLAUNCH_NO_WAYLAND_SOCKET\n"); return 2; }
+    setenv("WAYLAND_DISPLAY", sock, 1);
+    printf("XLAUNCH_WAYLAND_SOCKET=%s\n", sock);
+    msleep(300);
+    char *wcli_argv[] = { (char *)client, NULL };
+    pid_t cp = run(wcli_argv);
+    int st = 0;
+    int client_done = 0;
+    for (int i = 0; i < 300; i++) {
+      if (waitpid(cp, &st, WNOHANG) == cp) { client_done = 1; break; }
+      msleep(100);
+    }
+    if (!client_done) {
+      printf("XLAUNCH_CLIENT_TIMEOUT\n");
+      {
+        int df = open("/tmp/demo.out", O_RDONLY);
+        if (df >= 0) { char b[1024]; ssize_t n; printf("XLAUNCH_DEMOOUT_BEGIN\n"); while ((n = read(df, b, sizeof b)) > 0) { if (write(1, b, n) < 0) break; } close(df); printf("\nXLAUNCH_DEMOOUT_END\n"); }
+      }
+      kill(cp, SIGKILL); waitpid(cp, &st, 0);
+    }
+    printf("XLAUNCH_CLIENT_STATUS=%d t=%ldms\n", WIFEXITED(st) ? WEXITSTATUS(st) : -1, now_ms() - t0);
+    int wst_placeholder = 0;
+    int w_alive = waitpid(wp, &wst_placeholder, WNOHANG) == 0;
+    printf("XLAUNCH_COMP_ALIVE=%d\n", w_alive);
+    if (w_alive) { kill(wp, SIGKILL); waitpid(wp, NULL, 0); }
+    {
+      int df = open("/tmp/demo.out", O_RDONLY);
+      if (df >= 0) { char b[512]; ssize_t n; printf("XLAUNCH_DEMOOUT_BEGIN\n"); while ((n = read(df, b, sizeof b)) > 0) { if (write(1, b, n) < 0) break; } close(df); printf("\nXLAUNCH_DEMOOUT_END\n"); }
+    }
+    /* Verify the Wayland client's screencopy pixel check in /tmp/demo.out. */
+    int wl_bg = 0, wl_done = 0;
+    {
+      int df = open("/tmp/demo.out", O_RDONLY);
+      if (df >= 0) {
+        char lb[4096]; ssize_t n = read(df, lb, sizeof lb - 1); close(df);
+        if (n < 0) n = 0; lb[n] = 0;
+        if (strstr(lb, "WL_SCREENCOPY") && strstr(lb, "bg=1")) wl_bg = 1;
+        if (strstr(lb, "WL_DONE")) wl_done = 1;
+      }
+    }
+    printf("XLAUNCH_WL_CHECK bg=%d done=%d\n", wl_bg, wl_done);
+    printf("XLAUNCH_DONE\n");
+    return (WIFEXITED(st) && WEXITSTATUS(st) == 0 && wl_bg && wl_done) ? 0 : 1;
+  }
   printf("XLAUNCH_START\n");
   pid_t xp = run(xorg_argv);
   /* Wait until Xorg reaches its main loop ("Initializing extension DRI2")

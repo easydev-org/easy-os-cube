@@ -113,18 +113,33 @@
 
 ## 4. Wayland 桌面
 
-- [ ] 评估 guest 内 Wayland 合成器运行环境：
-  - [ ] headless/`wlroots` 后端（sway `WLR_BACKENDS=headless` 或
-    `WLR_RENDERER=pixman` + 输出到共享内存/fbdev）；
-  - [ ] 所需协议/设备（DRM 或 headless、`/dev/shm`、memfd、eventfd、signalfd、
-    timerfd、epoll 等）在 linuxserver 中的支持缺口清单；
-  - [ ] 输入：libinput 或自定义 evdev 读取，继续使用 `input-page` 注入；
-  - [ ] 客户端：wayland 客户端（如 `weston-terminal`/`foot`/简单 shm 客户端）
-    渲染到 zone framebuffer，像素校验。
-- [ ] `sway` E2E：`tests/run_wayland_sway.sh`；
-- [ ] `labwc` E2E：`tests/run_wayland_labwc.sh`；
-- [ ] 若 Wayland 需要 DRM 渲染，评估用 virtio-gpu 或 pixman 软件渲染输出到
-  SharedPages 的可行路径（保持零内核改动）。
+- [x] 评估 guest 内 Wayland 合成器运行环境（结论：wlroots headless 后端 +
+  pixman 软件渲染可行，零内核改动）：
+  - [x] headless/`wlroots` 后端：`WLR_BACKENDS=headless` + `WLR_RENDERER=pixman`
+    + `WLR_HEADLESS_OUTPUTS=1`，合成器输出到内存，客户端通过
+    `wl_shm`（memfd/`/dev/shm` 共享映射）+ `wlr-screencopy` 协议抓屏校验像素；
+  - [x] linuxserver 补齐的 Wayland 所需 Linux ABI：
+    - `memfd_create`（319）与 `/dev/shm/<name>` 共享内存对象（`MAP_SHARED`
+      映射到同一组 Frame，`ftruncate`/`lseek`/`read`/`write` 支持）；
+    - AF_UNIX `sendmsg`/`recvmsg` 的 `SCM_RIGHTS` fd 传递（Wayland 客户端
+      连接/传 buffer fd 必需）、`MSG_DONTWAIT`、`accept4` 的
+      `SOCK_NONBLOCK`/`SOCK_CLOEXEC`；`connect()` 后 socket `kind` 修正；
+    - `eventfd2`（290）、`timerfd_create`（283）/`timerfd_settime`（286）、
+      `signalfd4`（289）及其 epoll/poll 就绪判定；
+    - `poll`/`ppoll` 阻塞等待（park 到 fd 就绪或超时）、`recvmsg`/`sendmsg`
+      阻塞时按原 syscall 重新分发；
+    - `fcntl(F_DUPFD/F_DUPFD_CLOEXEC)`、`flock`（73）、`fadvise64`（221）、
+      `sched_getparam/setscheduler/getscheduler/priority_{min,max}`
+      （143–147）、`chmod`/`mkdir` 模式记录与 `stat` 类型位规范化。
+  - [x] 客户端：`tests/wlscreencopy.c`（真实 Wayland 客户端：xdg-shell toplevel
+    + wl_shm 绘制 + wlr-screencopy 抓屏校验背景/前景色）。
+  - [x] 输入：headless 模式下 `WLR_LIBINPUT_NO_DEVICES=1`（不依赖 libinput
+    设备）；输入注入路径保持 `input-page`（X11 evdev 已有），Wayland 键盘/指针
+    注入留待后续（需 wl_seat 虚拟设备或 uinput 兼容）。
+- [x] `sway` E2E：`tests/run_wayland_sway.sh` → `WL_SWAY_PASS`（连续 2 次）；
+- [x] `labwc` E2E：`tests/run_wayland_labwc.sh` → `WL_LABWC_PASS`；
+- [x] 渲染路径：pixman 软件渲染输出到内存，客户端用 wl_shm 共享内存，零内核
+  改动；virtio-gpu 硬件渲染留待后续。
 
 ## 5. 性能与体验
 
