@@ -195,10 +195,11 @@
   `struct ucred`（D-Bus EXTERNAL 认证）；`fb_init` 按几何枚举最多 1024 页
   （1024×768 = 768 页）；easyrt `named_slot` 固定区间 + `cap_revoke` 释放
   server 端每次 RPC 收到的 buffer cap 副本（避免 cap 表耗尽）。
-- [ ] xfwm4 zone（c）在 5-zone 并发时仍会在约 100s 后台崩溃
-  （`malloc(): unaligned tcache chunk detected`，ld.so `_dl_*`）；桌面就绪
-  与截图在崩溃前已完成，但长期稳定性待查（疑似多进程共享 /dev/shm 或
-  futex 相关）。
+- [ ] 5-zone 并发运行超过约 100s 后，Wayland sway zone（d）可能崩溃
+  （`malloc(): unaligned tcache chunk detected`，ld.so `_dl_*`）；单 zone
+  sway/labwc 与 5-zone 就绪/截图（~40s）均稳定通过。长期稳定性待查
+  （疑似 guest 内 glibc 堆在 Ring-3 linuxserver 的 brk/mmap/futex 语义下
+  被破坏）。
 - [ ] 更新 `docs/architecture.md` 中关于桌面/输入链路的说明（如有必要）。
 
 ## 7. 提交与推送约定

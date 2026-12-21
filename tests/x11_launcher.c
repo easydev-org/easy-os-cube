@@ -176,8 +176,8 @@ int main(int argc, char **argv) {
             } }
           }
         }
-        if (waitpid(cp, &kst, WNOHANG) == cp) { printf("XLAUNCH_KEEP_CLIENT_EXIT st=%d\n", kst); break; }
-        if (waitpid(wp, &kst, WNOHANG) == wp) { printf("XLAUNCH_KEEP_COMP_EXIT st=%d\n", kst); break; }
+        if (waitpid(cp, &kst, WNOHANG) == cp) { printf("XLAUNCH_KEEP_CLIENT_EXIT z=%s st=%d\n", getenv("ZONE_ID") ? getenv("ZONE_ID") : "?", kst); break; }
+        if (waitpid(wp, &kst, WNOHANG) == wp) { printf("XLAUNCH_KEEP_COMP_EXIT z=%s st=%d\n", getenv("ZONE_ID") ? getenv("ZONE_ID") : "?", kst); break; }
         msleep(500);
       }
       kill(cp, SIGKILL); waitpid(cp, NULL, 0);
@@ -370,11 +370,11 @@ int main(int argc, char **argv) {
         }
       }
       if (waitpid(cp, &st0, WNOHANG) == cp) {
-        printf("XLAUNCH_KEEP_CLIENT_EXIT st=%d\n", st0);
+        printf("XLAUNCH_KEEP_CLIENT_EXIT z=%s st=%d\n", getenv("ZONE_ID") ? getenv("ZONE_ID") : "?", st0);
         break;
       }
       if (wmp > 0 && waitpid(wmp, &st0, WNOHANG) == wmp) {
-        printf("XLAUNCH_KEEP_WM_EXIT st=%d\n", st0);
+        printf("XLAUNCH_KEEP_WM_EXIT z=%s st=%d\n", getenv("ZONE_ID") ? getenv("ZONE_ID") : "?", st0);
         break;
       }
       if (getenv("XLAUNCH_ECHO_WM") && ++loop_n % 20 == 0) {
