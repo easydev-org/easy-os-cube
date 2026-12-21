@@ -253,6 +253,19 @@ int main(int argc, char **argv) {
   }
   printf("XLAUNCH_READY sock=%d log=%d accepted=%d t=%ldms\n", ready, log_seen, accepted, now_ms() - t0);
   if (!ready || !log_seen || !accepted) { dump_log("FAIL"); return 2; }
+  /* Xorg's accept loop opens before its evdev keyboard init finishes ("Using
+   * input driver 'evdev' for 'kbd0'"). A WM started too early can fail to
+   * open the display. Wait (bounded) for keyboard init to complete before
+   * starting the WM. */
+  if (getenv("X11_WM") && getenv("X11_WM")[0]) {
+    for (int i = 0; i < 100; i++) {
+      if (log_has("Using input driver 'evdev' for 'kbd0'", NULL)) break;
+      int st = 0;
+      if (waitpid(xp, &st, WNOHANG) == xp) break;
+      msleep(100);
+    }
+    msleep(200);
+  }
   /* Optional window manager (X11_WM=/usr/bin/twm): start it before the client
    * so the client's window is managed (reparented) by a real WM. */
   pid_t wmp = -1;
@@ -277,7 +290,28 @@ int main(int argc, char **argv) {
     wm_argv[n] = NULL;
     wmp = run(wm_argv);
     printf("XLAUNCH_WM_PID=%d\n", (int)wmp);
-    msleep(1200);
+    /* Wait for the WM to establish itself. A WM may exit immediately if it
+     * raced Xorg finishing its keyboard/input setup (Xorg's accept loop opens
+     * before the keyboard is configured; WM startup then fails to open the
+     * display). Retry the WM up to 4 times while Xorg is still alive. */
+    for (int attempt = 0; attempt < 4; attempt++) {
+      int wst_early = 0;
+      int exited = 0;
+      int stable = 0;
+      for (int i = 0; i < 40; i++) {
+        if (waitpid(wmp, &wst_early, WNOHANG) == wmp) { exited = 1; break; }
+        /* 400ms without exiting: assume the WM connected successfully */
+        if (i >= 4) { stable = 1; break; }
+        msleep(100);
+      }
+      if (!exited) break;
+      printf("XLAUNCH_WM_EARLY_EXIT st=%d attempt=%d stable=%d\n", wst_early, attempt, stable);
+      msleep(400);
+      int sst = 0;
+      if (waitpid(xp, &sst, WNOHANG) == xp) { printf("XLAUNCH_XORG_GONE st=%d\n", sst); wmp = -1; break; }
+      wmp = run(wm_argv);
+      printf("XLAUNCH_WM_PID=%d\n", (int)wmp);
+    }
   }
   /* Optional panel/taskbar (X11_PANEL=/usr/bin/tint2): a real desktop panel
    * started after the WM, so its taskbar shows the WM-managed windows. */
@@ -457,17 +491,15 @@ int main(int argc, char **argv) {
       }
     }
     if (demo_ok) {
-      /* Freeze the WM and the X server so the pixels stay in the zone fb
-       * after the client is torn down; the parent launcher verifies the
-       * framebuffer after this guest exits. Give the signals a moment to take
-       * effect, then snapshot (retry briefly until both colours are seen). */
-      if (wmp > 0) {
-        if (strstr(getenv("X11_WM") ? getenv("X11_WM") : "", "xfwm_launch")) kill(-wmp, SIGSTOP);
-        else kill(wmp, SIGSTOP);
-      }
-      kill(xp, SIGSTOP);
-      msleep(120);
-      for (int t = 0; t < 20; t++) {
+      /* The client printed X11_DEMO_OK after requesting its final paint, but
+       * Xorg may not have processed that request yet. Wait until BOTH zone
+       * colours are visible in /dev/fb0 BEFORE freezing WM/Xorg, otherwise a
+       * SIGSTOP can land between the background and foreground fills and the
+       * framebuffer snapshot would miss the painted rectangle. Then freeze
+       * the WM and the X server so the pixels stay in the zone fb after the
+       * client is torn down; the parent launcher verifies the framebuffer
+       * after this guest exits. */
+      for (int t = 0; t < 60; t++) {
         fb_bg = 0; fb_fg = 0;
         int fb = open("/dev/fb0", O_RDONLY);
         if (fb >= 0) {
@@ -482,6 +514,30 @@ int main(int argc, char **argv) {
         }
         if (fb_bg && fb_fg) break;
         msleep(50);
+      }
+      int pre_bg = fb_bg, pre_fg = fb_fg;
+      if (wmp > 0) {
+        if (strstr(getenv("X11_WM") ? getenv("X11_WM") : "", "xfwm_launch")) kill(-wmp, SIGSTOP);
+        else kill(wmp, SIGSTOP);
+      }
+      kill(xp, SIGSTOP);
+      msleep(120);
+      /* Re-read after the freeze, OR-ing with the pre-freeze observation so a
+       * partially-completed paint can never erase a colour that was already
+       * present. */
+      {
+        fb_bg = pre_bg; fb_fg = pre_fg;
+        int fb = open("/dev/fb0", O_RDONLY);
+        if (fb >= 0) {
+          unsigned char buf[128 * 96 * 4];
+          ssize_t r = pread(fb, buf, sizeof buf, 0);
+          for (ssize_t k = 0; k + 4 <= r; k += 4) {
+            unsigned int v = buf[k] | (buf[k+1] << 8) | (buf[k+2] << 16);
+            if (v == want_bg) fb_bg = 1;
+            if (v == want_fg) fb_fg = 1;
+          }
+          close(fb);
+        }
       }
       break;
     }
