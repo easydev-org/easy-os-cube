@@ -101,10 +101,11 @@ DESKTOPS = {
         "data": ["etc/fonts", "etc/xdg", "etc/dbus-1", "etc/passwd", "etc/group", "etc/machine-id",
                  "etc/os-release", "etc/nsswitch.conf", "etc/ld.so.conf", "etc/ld.so.conf.d",
                  "usr/share/xsessions", "usr/share/applications", "usr/share/icons/Adwaita",
-                 "usr/share/icons/hicolor", "usr/share/fonts", "usr/share/themes/Default",
+                 "usr/share/icons/hicolor", "usr/share/fonts", "usr/share/themes",
                  "usr/share/mime", "usr/share/glib-2.0/schemas", "usr/share/dbus-1",
                  "usr/share/X11/xkb", "usr/share/X11/locale", "usr/share/xkeyboard-config-2",
                  "usr/lib/locale", "usr/lib/gio/modules", "usr/share/zoneinfo/UTC"],
+        "etc": ["etc/xdg/openbox"],
         "session": "lxqt",
     },
     "cinnamon": {
@@ -116,11 +117,11 @@ DESKTOPS = {
         "data": ["etc/fonts", "etc/xdg", "etc/dbus-1", "etc/passwd", "etc/group", "etc/machine-id",
                  "etc/os-release", "etc/nsswitch.conf", "etc/ld.so.conf", "etc/ld.so.conf.d",
                  "usr/share/xsessions", "usr/share/applications", "usr/share/icons/Adwaita",
-                 "usr/share/icons/hicolor", "usr/share/fonts", "usr/share/themes/Default",
-                 "usr/share/themes/Adwaita", "usr/share/mime", "usr/share/glib-2.0/schemas",
+                 "usr/share/icons/hicolor", "usr/share/fonts", "usr/share/themes",
+                 "usr/share/mime", "usr/share/glib-2.0/schemas",
                  "usr/share/dbus-1", "usr/share/X11/xkb", "usr/share/X11/locale",
                  "usr/share/xkeyboard-config-2", "usr/lib/locale", "usr/lib/gio/modules",
-                 "usr/share/zoneinfo/UTC"],
+                 "usr/share/cinnamon", "usr/share/nemo", "usr/share/zoneinfo/UTC"],
         "session": "cinnamon",
     },
 }
@@ -304,6 +305,25 @@ while True:
     libs |= new
     if not new:
         break
+
+# Desktop compositor plugin dirs (muffin/cinnamon load libs by path, not as
+# DT_NEEDED): copy /usr/lib/muffin, /usr/lib/cinnamon and their deps.
+for plugdir in ["usr/lib/muffin", "usr/lib/cinnamon", "usr/lib/cinnamon-session"]:
+    sp = os.path.join(src, plugdir)
+    if os.path.isdir(sp):
+        for root, dirs, files in os.walk(sp):
+            rel = os.path.relpath(root, src)
+            for n in files:
+                p = os.path.join(root, n)
+                out = os.path.join(dst, rel, n)
+                os.makedirs(os.path.dirname(out), exist_ok=True)
+                if os.path.islink(p):
+                    if not os.path.lexists(out):
+                        os.symlink(os.readlink(p), out)
+                elif os.path.isfile(p) and not os.path.exists(out):
+                    shutil.copy2(p, out)
+                if n.endswith(".so"):
+                    libs |= ldd_libs("/" + os.path.join(rel, n))
 
 # gvfs daemons (dbus-activated by gio modules): /usr/lib/gvfsd* + libs
 for n in os.listdir(os.path.join(src, "usr/lib")):

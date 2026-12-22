@@ -165,7 +165,7 @@ int main(void) {
     char *wm_argv[] = { "/usr/bin/openbox", "--sm-disable", NULL };
     pid_t sp = spawn("/usr/bin/openbox", wm_argv, "/tmp/wm.out"); add_pid_named(sp, "openbox");
     printf("SPAWN openbox=%d t=%ld\n", (int)sp, now_ms() - g_t0); fflush(stdout);
-    { int wc = wait_class(d, "openbox", 30); printf("DESK_STAGE openbox=%d t=%ld\n", wc, now_ms() - g_t0); fflush(stdout); }
+    { int wc = wait_class(d, "openbox", 8); printf("DESK_STAGE openbox=%d t=%ld\n", wc, now_ms() - g_t0); fflush(stdout); }
     char *pa[] = { "/usr/bin/lxqt-panel", NULL };
     sp = spawn("/usr/bin/lxqt-panel", pa, "/tmp/panel.out"); add_pid_named(sp, "panel");
     char *ca[] = { "/usr/bin/pcmanfm-qt", "/", NULL };
