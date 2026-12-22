@@ -179,7 +179,12 @@ int main(int argc, char **argv) {
             } }
           }
         }
-        if (waitpid(cp, &kst, WNOHANG) == cp) { printf("XLAUNCH_KEEP_CLIENT_EXIT z=%s st=%d\n", getenv("ZONE_ID") ? getenv("ZONE_ID") : "?", kst); break; }
+        if (waitpid(cp, &kst, WNOHANG) == cp) {
+          printf("XLAUNCH_KEEP_CLIENT_EXIT z=%s st=%d\n", getenv("ZONE_ID") ? getenv("ZONE_ID") : "?", kst);
+          int df = open("/tmp/demo.out", O_RDONLY);
+          if (df >= 0) { char b[1024]; ssize_t n = read(df, b, sizeof b - 1); close(df); if (n > 0) { b[n] = 0; printf("XLAUNCH_WL_DEMOOUT %s\n", b); } }
+          break;
+        }
         if (waitpid(wp, &kst, WNOHANG) == wp) { printf("XLAUNCH_KEEP_COMP_EXIT z=%s st=%d\n", getenv("ZONE_ID") ? getenv("ZONE_ID") : "?", kst); break; }
         msleep(500);
       }

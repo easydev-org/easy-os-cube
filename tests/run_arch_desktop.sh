@@ -113,6 +113,11 @@ cp /tmp/archbin/desk_launch "$OUT/rootfs/tmp/desk_launch"
 cp /tmp/archbin/desk_check "$OUT/rootfs/tmp/desk_check"
 cp "$OUT/rootfs/tmp/desk_launch" "$OUT/rootfs/tmp/xfce_launch"
 cp "$OUT/rootfs/tmp/desk_check" "$OUT/rootfs/tmp/xfce_check"
+# Wayland client for Wayland desktop sessions (sway/labwc): the launcher runs
+# it as WAYLAND_CLIENT; it paints the zone colours and copies the compositor
+# output into /dev/fb0 (keep mode).
+gcc -O2 -o "$OUT/rootfs/tmp/wlscreencopy" "$S/tests/wlscreencopy.c" "$OUT/xdg-shell-protocol.c" "$OUT/wlr-screencopy-protocol.c" -I"$OUT" -lwayland-client
+chmod 755 "$OUT/rootfs/tmp/wlscreencopy"
 chmod 755 "$OUT/rootfs/tmp/x11_launcher" "$OUT/rootfs/tmp/desk_launch" "$OUT/rootfs/tmp/desk_check" "$OUT/rootfs/tmp/xfce_launch" "$OUT/rootfs/tmp/xfce_check"
 printf "/tmp/x11_launcher\0/tmp/xfce_check\0" > "$OUT/rootfs/etc/cube/cmd"
 printf "/\n" > "$OUT/rootfs/etc/cube/workdir"
@@ -125,8 +130,23 @@ out, s = sys.argv[1], sys.argv[2]
 src = open(os.path.join(s, "tests", "desktop_tty.rs")).read()
 import os as _os
 src = src.replace("@ZONES@", _os.environ.get("DESKTOP_ZONES", "abcde")).replace("@NZ@", str(len(_os.environ.get("DESKTOP_ZONES", "abcde"))))
-src = src.replace('b"X11_WM=/tmp/xfce_launch"', 'b"X11_WM=/tmp/desk_launch"')
-src = src.replace('b"XFCE_CHECK_TIMEOUT=420"', 'b"DESK_CHECK_TIMEOUT=420"')
+# Desktop session kind (X11 session manager or Wayland compositor) comes from
+# ARCH_SESSION (x11|wayland) and ARCH_SESSION_CMD (the compositor/session binary).
+import os as _os
+_sess = _os.environ.get("ARCH_SESSION", "x11")
+if _sess == "wayland":
+    _comp = _os.environ.get("ARCH_COMPOSITOR", "/usr/bin/sway")
+    _cargs = _os.environ.get("ARCH_COMPOSITOR_ARGS", "--unsupported-gpu")
+    src = src.replace('b"X11_WM=/tmp/xfce_launch"', 'b"WAYLAND_LAUNCHER=1", b"XDG_RUNTIME_DIR=/tmp/wlrun", b"WLR_BACKENDS=headless", b"WLR_RENDERER=pixman", b"WLR_LIBINPUT_NO_DEVICES=1", b"WLR_HEADLESS_OUTPUTS=1"')
+    src = src.replace('b"X11_WM_ARGS="', 'b"WAYLAND_COMPOSITOR=%s"' % _comp)
+    src = src.replace('b"X11_XFCE=1"', 'b"WAYLAND_COMPOSITOR_ARGS=%s"' % _cargs)
+    src = src.replace('b"XFCE_CHECK_TIMEOUT=420"', 'b"WAYLAND_CLIENT=/tmp/wlscreencopy"')
+    src = src.replace('b"X11_BG=ff8000"', 'b"WL_BG=ff8000"')
+    src = src.replace('b"X11_FG=0040ff"', 'b"WL_FG=0040ff"')
+    src = src.replace('b"X11_KEEP=1"', 'b"WAYLAND_KEEP=1"')
+else:
+    src = src.replace('b"X11_WM=/tmp/xfce_launch"', 'b"X11_WM=/tmp/desk_launch"')
+    src = src.replace('b"XFCE_CHECK_TIMEOUT=420"', 'b"DESK_CHECK_TIMEOUT=420"')
 open(os.path.join(out, "launch.rs"), "w").write(src)
 PY
 # The launcher embeds its payloads via include_bytes!; point them at the build dir.
@@ -365,7 +385,8 @@ for f in files:
         # The Xfce desktop zone paints a real desktop/panel/windows over the
         # zone canvas, so its two colours only cover the desktop/test window
         # (still both clearly present). Plain zones are almost entirely solid.
-        xfce_zone = "XFCE_COMPONENTS" in open(log, "rb").read().decode("latin1", "ignore")
+        _logtxt = open(log, "rb").read().decode("latin1", "ignore")
+        xfce_zone = ("XFCE_COMPONENTS" in _logtxt) or ("DESK_COMPONENTS" in _logtxt)
         min_bg, min_fg = (0.005, 0.005) if (xfce_zone and z == "f") else (0.30, 0.05)
         if bgc > min_bg and fgc > min_fg:
             if cand is None or bgc + fgc > cand[1]:
