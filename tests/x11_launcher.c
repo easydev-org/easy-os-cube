@@ -105,6 +105,7 @@ int main(int argc, char **argv) {
     comp_argv[cn] = NULL;
     /* Create the runtime dir BEFORE starting the compositor (sway binds its
      * Wayland socket there at startup). */
+    if (getenv("WAYLAND_SETUID")) { setgid(1000); setuid(1000); }
     const char *rt = getenv("XDG_RUNTIME_DIR");
     if (!rt || !rt[0]) { rt = "/tmp/wayland-run"; setenv("XDG_RUNTIME_DIR", rt, 1); }
     mkdir(rt, 0700);

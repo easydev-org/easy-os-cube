@@ -136,7 +136,8 @@ DESKTOPS.update({
                  "usr/share/icons/hicolor", "usr/share/fonts", "usr/share/themes",
                  "usr/share/mime", "usr/share/glib-2.0/schemas", "usr/share/dbus-1",
                  "usr/share/X11/xkb", "usr/share/X11/locale", "usr/share/xkeyboard-config-2",
-                 "usr/lib/locale", "usr/lib/gio/modules", "usr/share/zoneinfo/UTC"],
+                 "usr/lib/locale", "usr/lib/gio/modules", "usr/share/zoneinfo/UTC",
+                 "usr/share/wayfire"],
         "etc": ["etc/wayfire"],
         "session": "wayfire",
     },
@@ -396,7 +397,7 @@ while True:
 
 # Desktop compositor plugin dirs (muffin/cinnamon load libs by path, not as
 # DT_NEEDED): copy /usr/lib/muffin, /usr/lib/cinnamon and their deps.
-for plugdir in ["usr/lib/muffin", "usr/lib/cinnamon", "usr/lib/cinnamon-session"]:
+for plugdir in ["usr/lib/muffin", "usr/lib/cinnamon", "usr/lib/cinnamon-session", "usr/lib/wayfire"]:
     sp = os.path.join(src, plugdir)
     if os.path.isdir(sp):
         for root, dirs, files in os.walk(sp):

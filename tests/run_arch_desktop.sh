@@ -138,6 +138,8 @@ if _sess == "wayland":
     _comp = _os.environ.get("ARCH_COMPOSITOR", "/usr/bin/sway")
     _cargs = _os.environ.get("ARCH_COMPOSITOR_ARGS", "--unsupported-gpu")
     src = src.replace('b"X11_WM=/tmp/xfce_launch"', 'b"WAYLAND_LAUNCHER=1", b"XDG_RUNTIME_DIR=/tmp/wlrun", b"WLR_BACKENDS=headless", b"WLR_RENDERER=pixman", b"WLR_LIBINPUT_NO_DEVICES=1", b"WLR_HEADLESS_OUTPUTS=1"')
+    if _os.environ.get("ARCH_SETUID"):
+        src = src.replace('b"WAYLAND_LAUNCHER=1", b"XDG_RUNTIME_DIR=/tmp/wlrun"', 'b"WAYLAND_LAUNCHER=1", b"WAYLAND_SETUID=1", b"XDG_RUNTIME_DIR=/tmp/wlrun"')
     src = src.replace('b"X11_WM_ARGS="', 'b"WAYLAND_COMPOSITOR=%s"' % _comp)
     src = src.replace('b"X11_XFCE=1"', 'b"WAYLAND_COMPOSITOR_ARGS=%s"' % _cargs)
     src = src.replace('b"XFCE_CHECK_TIMEOUT=420"', 'b"WAYLAND_CLIENT=/tmp/wlscreencopy"')

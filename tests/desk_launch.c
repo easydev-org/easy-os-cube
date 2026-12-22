@@ -173,6 +173,13 @@ int main(void) {
     char *ta[] = { "/usr/bin/qterminal", NULL };
     sp = spawn("/usr/bin/qterminal", ta, "/tmp/terminal.out"); add_pid_named(sp, "qterminal");
     printf("SPAWN lxqt-components t=%ld\n", now_ms() - g_t0); fflush(stdout);
+  } else if (strcmp(sess, "wayfire") == 0) {
+    /* Wayfire refuses to run as root: drop to uid/gid 1000 first. */
+    setgid(1000); setuid(1000);
+    char *sa[] = { "/usr/bin/wayfire", NULL };
+    pid_t sp = spawn("/usr/bin/wayfire", sa, "/tmp/wm.out"); add_pid_named(sp, "wayfire");
+    printf("SPAWN wayfire=%d t=%ld\n", (int)sp, now_ms() - g_t0); fflush(stdout);
+    msleep(2000);
   } else if (strcmp(sess, "qtile") == 0) {
     /* Qtile is a Python window manager: start it directly with a minimal
      * config that draws a bar (the assertion that the session is up). */
