@@ -94,7 +94,7 @@ fn zone_env(z: u8) -> &'static [&'static [u8]] {
             b"FB0_W=1024", b"FB0_H=768", b"ZONE_ID=f", b"X11_EVDEV=1",
             b"X11_WM=/tmp/xfce_launch", b"X11_WM_ARGS=",
             b"X11_XFCE=1", b"X11_KEEP=1", b"X11_BG=ff8000", b"X11_FG=0040ff", b"XLAUNCH_ECHO_LOGS=1",
-            b"XFCE_CHECK_TIMEOUT=420", b"LSRV_STATS=1",
+            b"XFCE_CHECK_TIMEOUT=420",
         ],
         _ => &[],
     }
