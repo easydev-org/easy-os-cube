@@ -173,6 +173,17 @@ int main(void) {
     char *ta[] = { "/usr/bin/qterminal", NULL };
     sp = spawn("/usr/bin/qterminal", ta, "/tmp/terminal.out"); add_pid_named(sp, "qterminal");
     printf("SPAWN lxqt-components t=%ld\n", now_ms() - g_t0); fflush(stdout);
+  } else if (strcmp(sess, "qtile") == 0) {
+    /* Qtile is a Python window manager: start it directly with a minimal
+     * config that draws a bar (the assertion that the session is up). */
+    mkdir("/root/.config", 0700); mkdir("/root/.config/qtile", 0700);
+    { int f = open("/root/.config/qtile/config.py", O_WRONLY | O_CREAT | O_TRUNC, 0666);
+      if (f >= 0) { const char *cfg = "from libqtile import bar, layout\nfrom libqtile.config import Screen\nfrom libqtile import qtile\nscreens = [Screen(top=bar.Bar([], 24))]\n"; if (write(f, cfg, strlen(cfg)) < 0) {} close(f); } }
+    /* /usr/bin/qtile is a python script wrapper: run it through python3. */
+    char *sa[] = { "/usr/bin/python3", "/usr/bin/qtile", "start", NULL };
+    pid_t sp = spawn("/usr/bin/python3", sa, "/tmp/wm.out"); add_pid_named(sp, "qtile");
+    printf("SPAWN qtile=%d t=%ld\n", (int)sp, now_ms() - g_t0); fflush(stdout);
+    { int wc = wait_class(d, "qtile", 60); printf("DESK_STAGE qtile=%d t=%ld\n", wc, now_ms() - g_t0); fflush(stdout); }
   } else if (strcmp(sess, "cinnamon") == 0) {
     /* Cinnamon components directly: muffin (WM) + cinnamon (panel/desktop) +
      * nemo (file manager). */

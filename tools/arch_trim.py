@@ -125,6 +125,85 @@ DESKTOPS = {
         "session": "cinnamon",
     },
 }
+DESKTOPS.update({
+    "wayfire": {
+        "bins": ["usr/bin/wayfire", "usr/bin/wayfire-plugin", "usr/bin/foot", "usr/bin/swaybg",
+                 "usr/bin/dbus-daemon", "usr/bin/dbus-run-session", "usr/bin/dbus-launch",
+                 "usr/bin/bash", "usr/bin/env", "usr/bin/true"],
+        "data": ["etc/fonts", "etc/xdg", "etc/dbus-1", "etc/passwd", "etc/group", "etc/machine-id",
+                 "etc/os-release", "etc/nsswitch.conf", "etc/ld.so.conf", "etc/ld.so.conf.d",
+                 "usr/share/wayland-sessions", "usr/share/applications", "usr/share/icons/Adwaita",
+                 "usr/share/icons/hicolor", "usr/share/fonts", "usr/share/themes",
+                 "usr/share/mime", "usr/share/glib-2.0/schemas", "usr/share/dbus-1",
+                 "usr/share/X11/xkb", "usr/share/X11/locale", "usr/share/xkeyboard-config-2",
+                 "usr/lib/locale", "usr/lib/gio/modules", "usr/share/zoneinfo/UTC"],
+        "etc": ["etc/wayfire"],
+        "session": "wayfire",
+    },
+    "qtile": {
+        "bins": ["usr/lib/Xorg", "usr/bin/qtile", "usr/bin/python3", "usr/bin/xterm",
+                 "usr/bin/dbus-daemon", "usr/bin/dbus-run-session", "usr/bin/dbus-launch",
+                 "usr/bin/xkbcomp", "usr/bin/bash", "usr/bin/env", "usr/bin/true"],
+        "data": ["etc/fonts", "etc/xdg", "etc/dbus-1", "etc/passwd", "etc/group", "etc/machine-id",
+                 "etc/os-release", "etc/nsswitch.conf", "etc/ld.so.conf", "etc/ld.so.conf.d",
+                 "usr/share/xsessions", "usr/share/applications", "usr/share/icons/Adwaita",
+                 "usr/share/icons/hicolor", "usr/share/fonts", "usr/share/themes/Default",
+                 "usr/share/mime", "usr/share/glib-2.0/schemas", "usr/share/dbus-1",
+                 "usr/share/X11/xkb", "usr/share/X11/locale", "usr/share/xkeyboard-config-2",
+                 "usr/lib/locale", "usr/lib/gio/modules", "usr/share/zoneinfo/UTC",
+                 "usr/lib/python3.14"],
+        "etc": ["etc/xdg/qtile", "etc/qtile"],
+        "extra_libs": ["libpango-1.0.so.0", "libpangocairo-1.0.so.0", "libpangoft2-1.0.so.0",
+                       "libgobject-2.0.so.0", "libglib-2.0.so.0", "libcairo.so.2",
+                       "libffi.so.8", "libgdk_pixbuf-2.0.so.0", "libfontconfig.so.1",
+                       "libfreetype.so.6", "libharfbuzz.so.0", "libxcb.so.1", "libX11.so.6",
+                       "libX11-xcb.so.1", "libxcb-render.so.0", "libxcb-shm.so.0"],
+        "session": "qtile",
+    },
+    "qtile-wayland": {
+        "bins": ["usr/bin/qtile", "usr/bin/python3", "usr/bin/foot",
+                 "usr/bin/dbus-daemon", "usr/bin/dbus-run-session", "usr/bin/dbus-launch",
+                 "usr/bin/bash", "usr/bin/env", "usr/bin/true"],
+        "data": ["etc/fonts", "etc/xdg", "etc/dbus-1", "etc/passwd", "etc/group", "etc/machine-id",
+                 "etc/os-release", "etc/nsswitch.conf", "etc/ld.so.conf", "etc/ld.so.conf.d",
+                 "usr/share/wayland-sessions", "usr/share/applications", "usr/share/icons/Adwaita",
+                 "usr/share/icons/hicolor", "usr/share/fonts", "usr/share/themes/Default",
+                 "usr/share/mime", "usr/share/glib-2.0/schemas", "usr/share/dbus-1",
+                 "usr/share/X11/xkb", "usr/share/X11/locale", "usr/share/xkeyboard-config-2",
+                 "usr/lib/locale", "usr/lib/gio/modules", "usr/share/zoneinfo/UTC",
+                 "usr/lib/python3.14"],
+        "etc": ["etc/xdg/qtile", "etc/qtile"],
+        "extra_libs": ["libpango-1.0.so.0", "libpangocairo-1.0.so.0", "libpangoft2-1.0.so.0",
+                       "libgobject-2.0.so.0", "libglib-2.0.so.0", "libcairo.so.2",
+                       "libffi.so.8", "libgdk_pixbuf-2.0.so.0", "libfontconfig.so.1",
+                       "libfreetype.so.6", "libharfbuzz.so.0", "libxcb.so.1", "libX11.so.6",
+                       "libX11-xcb.so.1", "libxcb-render.so.0", "libxcb-shm.so.0"],
+        "session": "qtile-wayland",
+    },
+    "xfce-wayland": {
+        "bins": ["usr/bin/startxfce4", "usr/bin/xfce4-session", "usr/bin/xfwm4", "usr/bin/xfce4-panel",
+                 "usr/bin/xfdesktop", "usr/bin/thunar", "usr/bin/xfce4-terminal", "usr/bin/xfsettingsd",
+                 "usr/bin/labwc", "usr/bin/foot", "usr/bin/Xwayland",
+                 "usr/lib/xfce4/xfconf/xfconfd", "usr/lib/xfce4/panel/wrapper-2.0",
+                 "usr/bin/dbus-daemon", "usr/bin/dbus-run-session", "usr/bin/dbus-launch",
+                 "usr/bin/xkbcomp", "usr/bin/bash", "usr/bin/env", "usr/bin/true"],
+        "plugins": "usr/lib/xfce4/panel/plugins",
+        "data": ["etc/fonts", "etc/xdg/xfce4", "etc/xdg/menus", "etc/xdg/autostart", "etc/dbus-1",
+                 "etc/passwd", "etc/group", "etc/machine-id", "etc/os-release", "etc/nsswitch.conf",
+                 "etc/ld.so.conf", "etc/ld.so.conf.d", "etc/profile.d",
+                 "usr/share/xfce4", "usr/share/xsessions", "usr/share/wayland-sessions",
+                 "usr/share/applications", "usr/share/icons/Adwaita", "usr/share/icons/hicolor",
+                 "usr/share/icons/AdwaitaLegacy", "usr/share/fonts", "usr/share/themes/Default",
+                 "usr/share/themes/Adwaita", "usr/share/mime", "usr/share/glib-2.0/schemas",
+                 "usr/share/dbus-1", "usr/share/X11/xkb", "usr/share/X11/locale",
+                 "usr/share/xkeyboard-config-2", "usr/lib/locale", "usr/lib/gio/modules",
+                 "usr/lib/gtk-3.0", "usr/share/gtk-3.0", "usr/share/desktop-directories",
+                 "usr/lib/xfce4/panel", "usr/lib/xfce4/session", "usr/lib/xfce4/xfconf",
+                 "usr/lib/xfce4/notifyd", "usr/share/zoneinfo/UTC", "usr/share/xfwm4"],
+        "etc": ["etc/labwc"],
+        "session": "xfce-wayland",
+    },
+})
 DEFAULT = {
     "bins": ["usr/lib/Xorg", "usr/bin/dbus-daemon", "usr/bin/dbus-run-session", "usr/bin/dbus-launch",
              "usr/bin/xkbcomp", "usr/bin/bash", "usr/bin/env", "usr/bin/true"],
@@ -282,13 +361,25 @@ if cfg.get("plugins"):
                 copy_file(p)
                 libs |= ldd_libs("/" + os.path.relpath(os.path.realpath(p), src))
 
-# lib closure
+# extra dlopen()ed libraries per session (ctypes/cffi load these by soname, so
+# they are not DT_NEEDED of any shipped binary)
+for lib in cfg.get("extra_libs", []):
+    for base in [src, "/tmp/archroot"]:
+        for cand in [os.path.join(base, "usr/lib", lib), os.path.join(base, "usr/lib/x86_64-linux-gnu", lib)]:
+            if os.path.exists(cand):
+                libs.add("/usr/lib/" + lib)
+                break
+        else:
+            continue
+        break
+
+# lib closure (worklist: never mutate the set being iterated)
 seen = set()
 while True:
-    new = set()
-    for l in libs:
-        if l in seen:
-            continue
+    todo = [l for l in libs if l not in seen]
+    if not todo:
+        break
+    for l in todo:
         seen.add(l)
         real = resolve(l)
         if not real:
@@ -302,9 +393,6 @@ while True:
             os.makedirs(os.path.dirname(dp), exist_ok=True)
             os.symlink(os.readlink(sp), dp)
         libs |= ldd_libs("/" + os.path.relpath(real, src))
-    libs |= new
-    if not new:
-        break
 
 # Desktop compositor plugin dirs (muffin/cinnamon load libs by path, not as
 # DT_NEEDED): copy /usr/lib/muffin, /usr/lib/cinnamon and their deps.
@@ -433,6 +521,19 @@ for _round in range(12):
                 progress = True
     if not progress:
         break
+
+# Python C-extension libraries use ctypes/cffi dlopen("libfoo.so"), which
+# needs the unversioned SONAME symlink that Arch only ships with -devel
+# packages. For every libX*.so.N present, create libX*.so -> libX*.so.N.
+libdir = os.path.join(dst, "usr/lib")
+if os.path.isdir(libdir):
+    names = os.listdir(libdir)
+    for n in list(names):
+        if ".so." in n and not n.endswith(".so"):
+            base = n.split(".so.")[0] + ".so"
+            bp = os.path.join(libdir, base)
+            if not os.path.lexists(bp):
+                os.symlink(n, bp)
 
 # /bin/sh -> bash (the Xorg xkbcomp/evdev helpers and session scripts use sh)
 shp = os.path.join(dst, "usr/bin/sh")
