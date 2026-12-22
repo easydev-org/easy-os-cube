@@ -123,7 +123,15 @@ int main(void) {
    * slow-cold-start component never races the ones after it. */
   char *wm_argv[] = { "/usr/bin/xfwm4", "--replace", "--compositor=off", NULL };
   sp = spawn("/usr/bin/xfwm4", wm_argv, "/tmp/wm.out"); add_pid_named(sp, "xfwm4"); printf("SPAWN xfwm4=%d t=%ld\n", (int)sp, now_ms()-g_t0); fflush(stdout);
-  { int wc = wait_class(d, "Xfwm4", 300); printf("XFCE_STAGE xfwm4=%d t=%ld\n", wc, now_ms()-g_t0); fflush(stdout); }
+  { int wc = wait_class(d, "Xfwm4", 60); printf("XFCE_STAGE xfwm4=%d t=%ld\n", wc, now_ms()-g_t0); fflush(stdout);
+    if (!wc) {
+      int lf = open("/tmp/wm.out", O_RDONLY);
+      if (lf >= 0) { char b[1024]; ssize_t n = read(lf, b, sizeof b - 1); close(lf); if (n > 0) { b[n] = 0; printf("XFCE_WMLOG %s\n", b); } }
+      lf = open("/tmp/dbus.log", O_RDONLY);
+      if (lf >= 0) { char b[1024]; ssize_t n = read(lf, b, sizeof b - 1); close(lf); if (n > 0) { b[n] = 0; printf("XFCE_DBUSLOG %s\n", b); } }
+      fflush(stdout);
+    }
+  }
   char *panel_argv[] = { "/usr/bin/xfce4-panel", NULL };
   sp = spawn("/usr/bin/xfce4-panel", panel_argv, "/tmp/panel.out"); add_pid_named(sp, "panel"); printf("SPAWN panel=%d t=%ld\n", (int)sp, now_ms()-g_t0); fflush(stdout);
   char *desk_argv[] = { "/usr/bin/xfdesktop", NULL };

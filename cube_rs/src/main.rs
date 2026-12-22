@@ -57,7 +57,9 @@ const HDR: usize = 16;
 #[repr(C)]
 struct Blk { size: usize, next: *mut Blk }
 static mut FREE_LIST: *mut Blk = core::ptr::null_mut();
-static mut HEAP_ARENAS: Option<Vec<usize>> = None;
+const MAX_HEAP_ARENAS: usize = 64;
+static mut HEAP_ARENAS: [usize; MAX_HEAP_ARENAS] = [0; MAX_HEAP_ARENAS];
+static mut HEAP_ARENA_N: usize = 0;
 static LOCK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 fn lock() { while LOCK.swap(true, core::sync::atomic::Ordering::Acquire) { core::hint::spin_loop(); } }
 fn unlock() { LOCK.store(false, core::sync::atomic::Ordering::Release); }
@@ -81,11 +83,13 @@ unsafe fn heap_add_block(block: *mut u8, size: usize) {
 }
 /// Grow the heap by one 16 MiB untyped-backed arena. Returns false if no memory.
 unsafe fn heap_grow() -> bool {
-    if HEAP_ARENAS.is_none() { HEAP_ARENAS = Some(Vec::new()); }
-    if HEAP_ARENAS.as_ref().unwrap().len() >= 64 { return false; }
+    // NOTE: called with LOCK held, so it must not touch the global allocator
+    // (a Vec push here would deadlock on the non-reentrant heap lock).
+    if HEAP_ARENA_N >= MAX_HEAP_ARENAS { return false; }
     let rgn = match e::region_create_scatter(HEAP_ARENA_PAGES) { Some(r) => r, None => return false };
     let va = match e::region_map(rgn) { Some(v) => v, None => return false };
-    HEAP_ARENAS.as_mut().unwrap().push(rgn);
+    HEAP_ARENAS[HEAP_ARENA_N] = rgn;
+    HEAP_ARENA_N += 1;
     heap_add_block(va as *mut u8, (HEAP_ARENA_PAGES as usize) * 4096);
     true
 }
