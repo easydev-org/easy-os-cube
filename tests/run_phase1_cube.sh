@@ -35,7 +35,7 @@ build_rs() { # <src> <out> <name> [env LSRV_*...]
     cp "$S/cube_rs/src/"*.rs "$d/src/"
   fi
   if [ "$name" = "linuxserver" ]; then
-    cp "$LSRV_SRC/src/vfs.rs" "$d/src/"
+    cp "$LSRV_SRC/src/vfs.rs" "$LSRV_SRC/src/common.rs" "$d/src/"
     cp "$LSRV_SRC/build.rs" "$d/"
     cp "$LSRV_SRC/vdso/"* "$d/vdso/" 2>/dev/null || true
     cp "$LSRV_SRC/fastlib/"* "$d/fastlib/" 2>/dev/null || true

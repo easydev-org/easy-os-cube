@@ -51,7 +51,7 @@ CEOF
 }
 build_simple imagefs "$S/imagefs_rs/src/main.rs" "$OUT/imagefs"
 mkdir -p "$OUT/w/lsrv/src" "$OUT/w/lsrv/.cargo" "$OUT/w/lsrv/vdso" "$OUT/w/lsrv/fastlib"
-cp "$LSRV_SRC/src/main.rs" "$LSRV_SRC/src/vfs.rs" "$OUT/w/lsrv/src/"; cp "$LSRV_SRC/build.rs" "$OUT/w/lsrv/"
+cp "$LSRV_SRC/src/main.rs" "$LSRV_SRC/src/vfs.rs" "$LSRV_SRC/src/common.rs" "$OUT/w/lsrv/src/"; cp "$LSRV_SRC/build.rs" "$OUT/w/lsrv/"
 cp "$LSRV_SRC/vdso/"* "$OUT/w/lsrv/vdso/" 2>/dev/null || true; cp "$LSRV_SRC/fastlib/"* "$OUT/w/lsrv/fastlib/" 2>/dev/null || true
 cat > "$OUT/w/lsrv/Cargo.toml" <<CEOF
 [package]

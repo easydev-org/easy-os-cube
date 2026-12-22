@@ -38,7 +38,7 @@ LIB="$EASYRT/target/$TGT/release/libeasyrt.rlib"
 gcc -static -nostdlib -no-pie -O2 -fno-builtin -fno-stack-protector -Wl,-Ttext-segment=0x8000000000 -Wl,-e,_start -o "$OUT/fb0probe" "$S/tests/fb0_probe.c"
 # build linuxserver with the guest ELF embedded as INIT_GUEST_ELF
 mkdir -p "$OUT/w/lsrv/src" "$OUT/w/lsrv/.cargo" "$OUT/w/lsrv/vdso" "$OUT/w/lsrv/fastlib"
-cp "$LSRV_SRC/src/main.rs" "$LSRV_SRC/src/vfs.rs" "$OUT/w/lsrv/src/"
+cp "$LSRV_SRC/src/main.rs" "$LSRV_SRC/src/vfs.rs" "$LSRV_SRC/src/common.rs" "$OUT/w/lsrv/src/"
 cp "$LSRV_SRC/build.rs" "$OUT/w/lsrv/"
 cp "$LSRV_SRC/vdso/"* "$OUT/w/lsrv/vdso/" 2>/dev/null || true
 cp "$LSRV_SRC/fastlib/"* "$OUT/w/lsrv/fastlib/" 2>/dev/null || true

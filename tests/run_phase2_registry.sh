@@ -179,7 +179,7 @@ CEOF
 cargo build --release --offline 2>&1 | grep -E "^error" -A6 | head -20 || true )
 [ -x "$OUT/w/imagefs/target/$TGT/release/imagefs" ] || { echo "imagefs build failed"; exit 1; }
 mkdir -p "$OUT/w/lsrv/src" "$OUT/w/lsrv/.cargo"
-cp "$LSRV_SRC/src/main.rs" "$LSRV_SRC/src/vfs.rs" "$LSRV_SRC/build.rs" "$OUT/w/lsrv/"
+cp "$LSRV_SRC/src/main.rs" "$LSRV_SRC/src/vfs.rs" "$LSRV_SRC/src/common.rs" "$LSRV_SRC/build.rs" "$OUT/w/lsrv/"
 mkdir -p "$OUT/w/lsrv/vdso" "$OUT/w/lsrv/fastlib"
 cp "$LSRV_SRC/vdso/"* "$OUT/w/lsrv/vdso/" 2>/dev/null || true
 cp "$LSRV_SRC/fastlib/"* "$OUT/w/lsrv/fastlib/" 2>/dev/null || true

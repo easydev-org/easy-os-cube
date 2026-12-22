@@ -35,7 +35,7 @@ rustc --edition 2021 --target $TGT -O -C panic=abort -C link-arg=-nostdlib -C li
 # linuxserver without embedded rootfs (uses /etc/cube/cmd)
 mkdir -p "$OUT/lsrv/src" "$OUT/lsrv/.cargo"
 cp "$LSRV_SRC/build.rs" "$OUT/lsrv/build.rs"
-cp "$LSRV_SRC/src/main.rs" "$LSRV_SRC/src/vfs.rs" "$OUT/lsrv/src/"
+cp "$LSRV_SRC/src/main.rs" "$LSRV_SRC/src/vfs.rs" "$LSRV_SRC/src/common.rs" "$OUT/lsrv/src/"
 mkdir -p "$OUT/lsrv/vdso" "$OUT/lsrv/fastlib"
 cp "$LSRV_SRC/vdso/"* "$OUT/lsrv/vdso/" 2>/dev/null || true
 cp "$LSRV_SRC/fastlib/"* "$OUT/lsrv/fastlib/" 2>/dev/null || true

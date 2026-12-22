@@ -33,7 +33,7 @@ rustc --edition 2021 --target $TGT $CFLAGS --extern easyrt="$LIB" -o "$OUT/image
 [ -x "$OUT/imagefs" ] || { echo "imagefs build failed"; exit 1; }
 
 cp "$LSRV_SRC/build.rs" "$OUT/w/build.rs"
-cp "$LSRV_SRC/src/main.rs" "$LSRV_SRC/src/vfs.rs" "$OUT/w/"
+cp "$LSRV_SRC/src/main.rs" "$LSRV_SRC/src/vfs.rs" "$LSRV_SRC/src/common.rs" "$OUT/w/"
 mkdir -p "$OUT/w/vdso" "$OUT/w/fastlib" "$OUT/w/.cargo"
 cp "$LSRV_SRC/vdso/"* "$OUT/w/vdso/" 2>/dev/null || true
 cp "$LSRV_SRC/fastlib/"* "$OUT/w/fastlib/" 2>/dev/null || true
