@@ -31,7 +31,7 @@ use easyrt as e;
 // Vec that the bump allocator never reclaims, so keep a generous lazy BSS heap
 // (only touched pages are materialised).
 struct Bump;
-static mut HEAP: [u8; 16 << 20] = [0; 16 << 20];
+static mut HEAP: [u8; 2 << 20] = [0; 2 << 20];
 static NEXT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 unsafe impl core::alloc::GlobalAlloc for Bump {
     unsafe fn alloc(&self, layout: core::alloc::Layout) -> *mut u8 {
@@ -39,7 +39,7 @@ unsafe impl core::alloc::GlobalAlloc for Bump {
         let cur = NEXT.load(core::sync::atomic::Ordering::Relaxed);
         let aligned = (cur + layout.align() - 1) & !(layout.align() - 1);
         let end = aligned + layout.size();
-        if end > (16 << 20) { return core::ptr::null_mut(); }
+        if end > (2 << 20) { return core::ptr::null_mut(); }
         NEXT.store(end, core::sync::atomic::Ordering::Relaxed);
         base.add(aligned)
     }

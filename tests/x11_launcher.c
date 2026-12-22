@@ -117,7 +117,10 @@ int main(int argc, char **argv) {
     printf("XLAUNCH_COMP_PID=%d\n", (int)wp);
     /* Wait for the compositor socket ($XDG_RUNTIME_DIR/wayland-*). */
     char sock[256] = {0};
-    for (int i = 0; i < 300; i++) {
+    /* 5-zone concurrent cold start is slow (other zones share the CPU), so wait
+     * up to 180 s for the compositor socket (was 30 s, which made zone d fail
+     * intermittently under load). */
+    for (int i = 0; i < 1800; i++) {
       DIR *dd = opendir(rt);
       if (dd) {
         struct dirent *de;
