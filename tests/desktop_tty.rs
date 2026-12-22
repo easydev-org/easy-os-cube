@@ -196,11 +196,22 @@ fn main() -> ! {
     let _ = e::start_task(dpid);
     e::sleep(80); // let gpud create all 1024x768 resources
 
-    // imagefs serves the shared rootfs image from a SharedRegion.
-    let pages_img = ((ROOTFS_IMG.len() + 4095) / 4096) as u64;
-    let rgn = match e::region_create_scatter(pages_img) { Some(r) => r, None => { e::console_write(b"[tty] image region fail\n"); e::exit(1); } };
-    let va = match e::region_map(rgn) { Some(v) => v, None => { e::console_write(b"[tty] image map fail\n"); e::exit(1); } };
-    unsafe { core::ptr::copy_nonoverlapping(ROOTFS_IMG.as_ptr(), va as *mut u8, ROOTFS_IMG.len()); }
+    // imagefs serves the shared rootfs image from a SharedRegion. A large
+    // image may be passed as a kernel boot payload (loaded by QEMU's loader
+    // device) instead of being embedded in this ELF: then ROOTFS_IMG is empty
+    // and the kernel already placed the image in a SharedRegion cap.
+    let rgn = if ROOTFS_IMG.is_empty() {
+        match e::boot_payload() {
+            Some((slot, size)) => { e::console_write(b"[tty] payload region bytes="); putn(size); e::console_write(b"\n"); slot }
+            None => { e::console_write(b"[tty] no rootfs payload\n"); e::exit(1); }
+        }
+    } else {
+        let pages_img = ((ROOTFS_IMG.len() + 4095) / 4096) as u64;
+        let r = match e::region_create_scatter(pages_img) { Some(r) => r, None => { e::console_write(b"[tty] image region fail\n"); e::exit(1); } };
+        let va = match e::region_map(r) { Some(v) => v, None => { e::console_write(b"[tty] image map fail\n"); e::exit(1); } };
+        unsafe { core::ptr::copy_nonoverlapping(ROOTFS_IMG.as_ptr(), va as *mut u8, ROOTFS_IMG.len()); }
+        r
+    };
     let fs_open = match e::create_endpoint(e::CAP_SEND | e::CAP_RECV | e::CAP_GRANT) { Some(s) => s, None => e::exit(1) };
     let fpid = match e::spawn_suspended(IMAGEFS) { Some(p) => p, None => { e::console_write(b"[tty] spawn imagefs FAIL\n"); e::exit(1); } };
     let _ = e::cap_copy_named(rgn, fpid as usize, e::CAP_READ | e::CAP_WRITE, b"cube-image");

@@ -127,9 +127,13 @@ import sys, os
 out, lsrv = sys.argv[1], sys.argv[2]
 p = os.path.join(out, "launch.rs")
 src = open(p).read()
+# The rootfs image is loaded by QEMU's loader device as a kernel boot payload
+# (large Arch desktop images do not fit an embedded byte array). Embed an empty
+# placeholder so ROOTFS_IMG.is_empty() selects the boot_payload() path.
+open(os.path.join(out, "empty.img"), "wb").close()
 src = (src.replace("include_bytes!(\"@IMAGEFS@\")", 'include_bytes!("%s/imagefs")' % out)
           .replace("include_bytes!(\"@LSVR@\")", 'include_bytes!("%s")' % lsrv)
-          .replace("include_bytes!(\"@ROOTFS@\")", 'include_bytes!("%s/rootfs.img")' % out)
+          .replace("include_bytes!(\"@ROOTFS@\")", 'include_bytes!("%s/empty.img")' % out)
           .replace("include_bytes!(\"@GPUD@\")", 'include_bytes!("%s/gpud")' % out)
           .replace("include_bytes!(\"@DISPLAYSRV@\")", 'include_bytes!("%s/displaysrv")' % out))
 open(p, "w").write(src)
@@ -148,6 +152,7 @@ if [ -z "$QEMU_HOST" ]; then
   for p in $(pgrep -f "qemu-system-x86_64 .*$QDIR/" 2>/dev/null || true); do kill -9 "$p" 2>/dev/null || true; done
   rm -f "$QDIR"/shot*.ppm "$QDIR"/serial.log "$QDIR"/qmp.sock
   cp "$OUT/launch" "$QDIR/initrd"
+  cp "$OUT/rootfs.img" "$QDIR/rootfs.img"
   cp "$KERNEL" "$QDIR/kernel"
   cat > "$OUT/pod_run.sh" <<'POD'
 #!/bin/bash
@@ -191,10 +196,15 @@ for i in range(nshots):
 PY
 DRV=$!
 rm -f qmp.sock serial.log
+PAYLOAD_ADDR=20000000
+PAYLOAD_SIZE=$(stat -c %s "$QDIR/rootfs.img")
+PAYLOAD_HEX=$(printf "%x" "$PAYLOAD_SIZE")
 timeout "$INNER" qemu-system-x86_64 -machine microvm,accel=kvm -cpu host -smp 2 -m 3072M \
   -display none -no-reboot -global virtio-mmio.force-legacy=false \
   -device virtio-gpu-device,xres=1024,yres=768 \
   -kernel "$QDIR/kernel" -initrd "$QDIR/initrd" \
+  -append "easyos_payload=$PAYLOAD_ADDR:$PAYLOAD_HEX" \
+  -device loader,file="$QDIR/rootfs.img",addr=0x$PAYLOAD_ADDR,force-raw=on \
   -serial file:"$QDIR/serial.log" \
   -qmp unix:"$QDIR/qmp.sock",server,nowait > "$QDIR/qemu.log" 2>&1 &
 QP=$!
@@ -262,10 +272,15 @@ for i in range(nshots):
 PY
 DRV=$!
 rm -f qmp.sock serial.log
+PAYLOAD_ADDR=20000000
+PAYLOAD_SIZE=$(stat -c %s "$QDIR/rootfs.img")
+PAYLOAD_HEX=$(printf "%x" "$PAYLOAD_SIZE")
 timeout "$INNER" qemu-system-x86_64 -machine microvm,accel=kvm -cpu host -smp 2 -m 3072M \
   -display none -no-reboot -global virtio-mmio.force-legacy=false \
   -device virtio-gpu-device,xres=1024,yres=768 \
   -kernel "$QDIR/kernel" -initrd "$QDIR/initrd" \
+  -append "easyos_payload=$PAYLOAD_ADDR:$PAYLOAD_HEX" \
+  -device loader,file="$QDIR/rootfs.img",addr=0x$PAYLOAD_ADDR,force-raw=on \
   -serial file:"$QDIR/serial.log" \
   -qmp unix:"$QDIR/qmp.sock",server,nowait > "$QDIR/qemu.log" 2>&1 &
 QP=$!
