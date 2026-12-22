@@ -7,7 +7,7 @@ Everything lives in ring 3; the microkernel only provides mechanism.
 
 | component | role |
 |---|---|
-| `linuxserver/` | Linux ABI translation server. Runs inside a container zone; its VFS lower layer is an easyos fs-server session (`FsSession`), the writable upper layer is an in-memory overlay. |
+| `linuxserver` (external: [unixulator](https://github.com/easydev-org/unixulator)) | Linux ABI translation server. Runs inside a container zone; its VFS lower layer is an easyos fs-server session (`FsSession`), the writable upper layer is an in-memory overlay. |
 | `imagefs_rs/` | Read-only image filesystem server: serves an OCI/rootfs layer tree over the `FsSession` protocol (`SOP_SIZE/READ/STAT/SET_ROOT` + `READDIR`/`READLINK`). |
 | `cube_rs/` | easy-cube control server: registry pull (HTTP/TLS), Dockerfile builder, container runtime, declarative orchestration (one server, several session interfaces). |
 | `rngd/` | Ring-3 virtio-rng driver + entropy service; `cube_rs` uses it for TLS randomness with RDRAND fallback. |
@@ -27,7 +27,7 @@ See `docs/architecture.md`.
 
 ## Phase 0 (linuxserver pluggable VFS)
 
-* `linuxserver/src/vfs.rs` implements `Lower::Session(FsSession) | Lower::Embedded`
+* The linuxserver VFS (`vfs.rs` in the `unixulator` repository) implements `Lower::Session(FsSession) | Lower::Embedded`
   plus an in-memory writable upper overlay (whiteout, symlinks, directories).
 * Run configuration is read from the rootfs (`/etc/cube/cmd`, `/etc/cube/env`,
   `/etc/cube/workdir`), the startup page (`startup_argv/env`), or compile-time
@@ -38,7 +38,13 @@ See `docs/architecture.md`.
 
 ## Build
 
+linuxserver is developed in its own repository,
+[`easydev-org/unixulator`](https://github.com/easydev-org/unixulator). easy-cube
+consumes it as an external source tree: tests build linuxserver from
+`$LSRV_SRC` (default `/root/unixulator`) alongside the cube services.
+
 ```
 export EASYRT=/path/to/easy-os-easyrt
+export LSRV_SRC=/path/to/unixulator   # linuxserver source tree
 cargo build --release --offline
 ```

@@ -6,6 +6,11 @@
 set -eu
 HERE="$(cd "$(dirname "$0")" && pwd)"
 S="$(cd "$HERE/.." && pwd)"
+# linuxserver lives in the unixulator repository (developed in parallel).
+for cand in "${LSRV_SRC:-}" /root/unixulator /root/cube3/unixulator "$S/../unixulator" "$S/.."; do
+  if [ -f "$cand/src/main.rs" ] && [ -f "$cand/build.rs" ]; then LSRV_SRC="$cand"; break; fi
+done
+LSRV_SRC="${LSRV_SRC:?set LSRV_SRC to the unixulator repository (contains linuxserver src/main.rs)}"
 EASYRT="${EASYRT:-/root/easy-os-userland/build/deps/easy-os-easyrt}"
 KERNEL="${EASY_KERNEL:-/root/easy-os-kernel}/build/kernel.elf"
 TGT=x86_64-unknown-none
@@ -25,11 +30,11 @@ LIB="$EASYRT/target/$TGT/release/libeasyrt.rlib"
 rustc --edition 2021 --target $TGT $CFLAGS --extern easyrt="$LIB" -o "$OUT/imagefs" "$S/imagefs_rs/src/main.rs" 2>&1 | grep -E "^error" -A6 | head -20 || true
 [ -x "$OUT/imagefs" ] || { echo "imagefs build failed"; exit 1; }
 
-cp "$S/linuxserver/build.rs" "$OUT/w/build.rs"
-cp "$S/linuxserver/src/main.rs" "$S/linuxserver/src/vfs.rs" "$OUT/w/"
+cp "$LSRV_SRC/build.rs" "$OUT/w/build.rs"
+cp "$LSRV_SRC/src/main.rs" "$LSRV_SRC/src/vfs.rs" "$OUT/w/"
 mkdir -p "$OUT/w/vdso" "$OUT/w/fastlib" "$OUT/w/.cargo"
-cp "$S/linuxserver/vdso/"* "$OUT/w/vdso/" 2>/dev/null || true
-cp "$S/linuxserver/fastlib/"* "$OUT/w/fastlib/" 2>/dev/null || true
+cp "$LSRV_SRC/vdso/"* "$OUT/w/vdso/" 2>/dev/null || true
+cp "$LSRV_SRC/fastlib/"* "$OUT/w/fastlib/" 2>/dev/null || true
 cat > "$OUT/w/Cargo.toml" <<CEOF
 [package]
 name = "linuxserver"

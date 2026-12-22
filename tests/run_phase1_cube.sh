@@ -7,6 +7,11 @@
 set -eu
 HERE="$(cd "$(dirname "$0")" && pwd)"
 S="$(cd "$HERE/.." && pwd)"
+# linuxserver lives in the unixulator repository (developed in parallel).
+for cand in "${LSRV_SRC:-}" /root/unixulator /root/cube3/unixulator "$S/../unixulator" "$S/.."; do
+  if [ -f "$cand/src/main.rs" ] && [ -f "$cand/build.rs" ]; then LSRV_SRC="$cand"; break; fi
+done
+LSRV_SRC="${LSRV_SRC:?set LSRV_SRC to the unixulator repository (contains linuxserver src/main.rs)}"
 EASYRT="${EASYRT:-/root/easy-os-userland/build/deps/easy-os-easyrt}"
 KERNEL="${EASY_KERNEL:-/root/easy-os-kernel}/build/kernel.elf"
 TGT=x86_64-unknown-none
@@ -25,15 +30,15 @@ LIB="$EASYRT/target/$TGT/release/libeasyrt.rlib"
 build_rs() { # <src> <out> <name> [env LSRV_*...]
   local src="$1" out="$2" name="$3"; shift 3
   local d="$OUT/b_$name"; mkdir -p "$d/src" "$d/.cargo" "$d/vdso" "$d/fastlib"
-  cp "$S/$src" "$d/src/main.rs"
+  case "$src" in /*) cp "$src" "$d/src/main.rs" ;; *) cp "$S/$src" "$d/src/main.rs" ;; esac
   if [ "$name" = "cube" ]; then
     cp "$S/cube_rs/src/"*.rs "$d/src/"
   fi
   if [ "$name" = "linuxserver" ]; then
-    cp "$S/linuxserver/src/vfs.rs" "$d/src/"
-    cp "$S/linuxserver/build.rs" "$d/"
-    cp "$S/linuxserver/vdso/"* "$d/vdso/" 2>/dev/null || true
-    cp "$S/linuxserver/fastlib/"* "$d/fastlib/" 2>/dev/null || true
+    cp "$LSRV_SRC/src/vfs.rs" "$d/src/"
+    cp "$LSRV_SRC/build.rs" "$d/"
+    cp "$LSRV_SRC/vdso/"* "$d/vdso/" 2>/dev/null || true
+    cp "$LSRV_SRC/fastlib/"* "$d/fastlib/" 2>/dev/null || true
   fi
   cat > "$d/Cargo.toml" <<CEOF
 [package]
@@ -79,7 +84,7 @@ CEOF
 
 echo "[1/4] building imagefs_rs + linuxserver"
 build_rs imagefs_rs/src/main.rs "$OUT/imagefs" imagefs LSRV_PROG=/bin/sh
-build_rs linuxserver/src/main.rs "$OUT/linuxserver" linuxserver LSRV_PROG=/bin/sh LSRV_ARGV=/dev/null LSRV_FILES="" LSRV_DIRS=""
+build_rs "$LSRV_SRC/src/main.rs" "$OUT/linuxserver" linuxserver LSRV_PROG=/bin/sh LSRV_ARGV=/dev/null LSRV_FILES="" LSRV_DIRS=""
 [ -x "$OUT/imagefs" ] && [ -x "$OUT/linuxserver" ] || { echo "build failed"; exit 1; }
 
 echo "[2/4] building cube_rs"

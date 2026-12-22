@@ -6,6 +6,11 @@
 set -eu
 HERE="$(cd "$(dirname "$0")" && pwd)"
 S="$(cd "$HERE/.." && pwd)"
+# linuxserver lives in the unixulator repository (developed in parallel).
+for cand in "${LSRV_SRC:-}" /root/unixulator /root/cube3/unixulator "$S/../unixulator" "$S/.."; do
+  if [ -f "$cand/src/main.rs" ] && [ -f "$cand/build.rs" ]; then LSRV_SRC="$cand"; break; fi
+done
+LSRV_SRC="${LSRV_SRC:?set LSRV_SRC to the unixulator repository (contains linuxserver src/main.rs)}"
 REALROOT="${REALROOT:-/tmp/realroot}"
 EASYRT="${EASYRT:-/root/easy-os-userland/build/deps/easy-os-easyrt}"
 OUT="${CUBE_OUT:-/tmp/cube_phase0_linux}"
@@ -29,11 +34,11 @@ rustc --edition 2021 --target $TGT -O -C panic=abort -C link-arg=-nostdlib -C li
 [ -x "$OUT/imagefs" ] || { echo "imagefs build failed"; exit 1; }
 # linuxserver without embedded rootfs (uses /etc/cube/cmd)
 mkdir -p "$OUT/lsrv/src" "$OUT/lsrv/.cargo"
-cp "$S/linuxserver/build.rs" "$OUT/lsrv/build.rs"
-cp "$S/linuxserver/src/main.rs" "$S/linuxserver/src/vfs.rs" "$OUT/lsrv/src/"
+cp "$LSRV_SRC/build.rs" "$OUT/lsrv/build.rs"
+cp "$LSRV_SRC/src/main.rs" "$LSRV_SRC/src/vfs.rs" "$OUT/lsrv/src/"
 mkdir -p "$OUT/lsrv/vdso" "$OUT/lsrv/fastlib"
-cp "$S/linuxserver/vdso/"* "$OUT/lsrv/vdso/" 2>/dev/null || true
-cp "$S/linuxserver/fastlib/"* "$OUT/lsrv/fastlib/" 2>/dev/null || true
+cp "$LSRV_SRC/vdso/"* "$OUT/lsrv/vdso/" 2>/dev/null || true
+cp "$LSRV_SRC/fastlib/"* "$OUT/lsrv/fastlib/" 2>/dev/null || true
 cat > "$OUT/lsrv/Cargo.toml" <<CEOF
 [package]
 name = "linuxserver"

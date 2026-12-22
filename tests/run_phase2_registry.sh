@@ -22,6 +22,11 @@
 set -eu
 HERE="$(cd "$(dirname "$0")" && pwd)"
 S="$(cd "$HERE/.." && pwd)"
+# linuxserver lives in the unixulator repository (developed in parallel).
+for cand in "${LSRV_SRC:-}" /root/unixulator /root/cube3/unixulator "$S/../unixulator" "$S/.."; do
+  if [ -f "$cand/src/main.rs" ] && [ -f "$cand/build.rs" ]; then LSRV_SRC="$cand"; break; fi
+done
+LSRV_SRC="${LSRV_SRC:?set LSRV_SRC to the unixulator repository (contains linuxserver src/main.rs)}"
 EASYRT="${EASYRT:-/root/easy-os-userland/build/deps/easy-os-easyrt}"
 KERNEL="${EASY_KERNEL:-/root/easy-os-kernel}/build/kernel.elf"
 SERVERS="${SERVERS:-/root/easy-os-userland/build/deps/easy-os-servers}"
@@ -150,9 +155,8 @@ CEOF
 }
 # cube_rs uses build.rs embeds; for this test it needs imagefs/linuxserver too:
 # build those first, then cube_rs with them embedded (same as phase 1).
-mkdir -p "$OUT/w/imagefs/src" "$OUT/w/imagefs/src" "$OUT/w/linuxserver"
+mkdir -p "$OUT/w/imagefs/src"
 cp "$S/imagefs_rs/src/main.rs" "$OUT/w/imagefs/src/"
-cp -r "$S/linuxserver/"* "$OUT/w/linuxserver/" 2>/dev/null || true
 ( cd "$OUT/w/imagefs" && cat > Cargo.toml <<CEOF
 [package]
 name = "imagefs"
@@ -175,10 +179,10 @@ CEOF
 cargo build --release --offline 2>&1 | grep -E "^error" -A6 | head -20 || true )
 [ -x "$OUT/w/imagefs/target/$TGT/release/imagefs" ] || { echo "imagefs build failed"; exit 1; }
 mkdir -p "$OUT/w/lsrv/src" "$OUT/w/lsrv/.cargo"
-cp "$S/linuxserver/src/main.rs" "$S/linuxserver/src/vfs.rs" "$S/linuxserver/build.rs" "$OUT/w/lsrv/"
+cp "$LSRV_SRC/src/main.rs" "$LSRV_SRC/src/vfs.rs" "$LSRV_SRC/build.rs" "$OUT/w/lsrv/"
 mkdir -p "$OUT/w/lsrv/vdso" "$OUT/w/lsrv/fastlib"
-cp "$S/linuxserver/vdso/"* "$OUT/w/lsrv/vdso/" 2>/dev/null || true
-cp "$S/linuxserver/fastlib/"* "$OUT/w/lsrv/fastlib/" 2>/dev/null || true
+cp "$LSRV_SRC/vdso/"* "$OUT/w/lsrv/vdso/" 2>/dev/null || true
+cp "$LSRV_SRC/fastlib/"* "$OUT/w/lsrv/fastlib/" 2>/dev/null || true
 cat > "$OUT/w/lsrv/Cargo.toml" <<CEOF
 [package]
 name = "linuxserver"

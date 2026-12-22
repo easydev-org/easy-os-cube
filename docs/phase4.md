@@ -1,6 +1,7 @@
 # Phase 4 — runtime completeness (linuxserver)
 
-Implemented in `linuxserver/src/main.rs` / `vfs.rs`:
+Implemented in linuxserver (`src/main.rs` / `src/vfs.rs`, repository
+[easydev-org/unixulator](https://github.com/easydev-org/unixulator)):
 
 | feature | details |
 |---|---|
