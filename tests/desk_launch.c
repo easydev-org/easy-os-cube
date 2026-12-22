@@ -1,0 +1,203 @@
+/* desk_launch — start a real Arch desktop session inside a zone.
+ *
+ * Reads /etc/cube/desktop (session name) and starts the real desktop stack:
+ *   dbus-daemon (session bus) -> xfconfd (if present) -> session components.
+ * Every child shares one process group; the zone launcher kills the group.
+ *
+ * Sessions:
+ *   xfce      xfwm4 + xfce4-panel + xfdesktop + thunar + xfce4-terminal
+ *   i3        i3 -c /etc/i3/config
+ *   mate      mate-session
+ *   lxqt      startlxqt
+ *   cinnamon  cinnamon-session
+ *   <cmd>     exec the session command (generic)
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <time.h>
+#include <X11/Xlib.h>
+#include <X11/Xutil.h>
+
+static void msleep(int ms) { struct timespec ts = { ms / 1000, (long)(ms % 1000) * 1000000L }; nanosleep(&ts, NULL); }
+static long now_ms(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return ts.tv_sec * 1000L + ts.tv_nsec / 1000000L; }
+static long g_t0;
+static int ignore_x_error(Display *d, XErrorEvent *e) { (void)d; (void)e; return 0; }
+
+static int have_class(Display *d, Window w, const char *cls, int depth) {
+  if (depth > 3) return 0;
+  Window rr, par, *kids = NULL; unsigned int nk = 0;
+  int hit = 0;
+  if (XQueryTree(d, w, &rr, &par, &kids, &nk)) {
+    for (unsigned int i = 0; i < nk && !hit; i++) {
+      XWindowAttributes wa;
+      if (XGetWindowAttributes(d, kids[i], &wa) && wa.map_state == IsViewable && wa.width > 1 && wa.height > 1) {
+        XClassHint ch;
+        if (XGetClassHint(d, kids[i], &ch)) {
+          if (ch.res_class && strcasecmp(ch.res_class, cls) == 0) hit = 1;
+          if (ch.res_class) XFree(ch.res_class);
+          if (ch.res_name) XFree(ch.res_name);
+        }
+      }
+      if (!hit && depth < 2) hit = have_class(d, kids[i], cls, depth + 1);
+    }
+    if (kids) XFree(kids);
+  }
+  return hit;
+}
+static int wait_class(Display *d, const char *cls, int timeout_s) {
+  if (!d) return 0;
+  Window root = DefaultRootWindow(d);
+  for (int i = 0; i < timeout_s * 5; i++) {
+    if (have_class(d, root, cls, 0)) return 1;
+    while (XPending(d)) { XEvent ev; XNextEvent(d, &ev); }
+    msleep(200);
+  }
+  return 0;
+}
+static pid_t spawn(const char *path, char *const argv[], const char *log) {
+  pid_t p = fork();
+  if (p == 0) {
+    int f = open(log, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    if (f >= 0) { dup2(f, 1); dup2(f, 2); close(f); }
+    execv(path, argv);
+    _exit(127);
+  }
+  return p;
+}
+static pid_t g_pids[16];
+static const char *g_names[16];
+static int g_npids = 0;
+static void add_pid_named(pid_t p, const char *n) { if (p > 0 && g_npids < 16) { g_pids[g_npids] = p; g_names[g_npids++] = n; } }
+static void cleanup_children(void) { for (int i = 0; i < g_npids; i++) if (g_pids[i] > 0) kill(g_pids[i], SIGKILL); }
+static void on_term(int sig) { (void)sig; cleanup_children(); _exit(0); }
+
+int main(void) {
+  g_t0 = now_ms();
+  setpgid(0, 0);
+  signal(SIGTERM, on_term);
+  signal(SIGINT, on_term);
+  char sess[64] = "generic";
+  { int f = open("/etc/cube/desktop", O_RDONLY); if (f >= 0) { char b[64]; ssize_t n = read(f, b, sizeof b - 1); close(f); if (n > 0) { b[n] = 0; char *nl = strchr(b, '\n'); if (nl) *nl = 0; char *sp = strchr(b, ' '); if (sp) *sp = 0; snprintf(sess, sizeof sess, "%s", b); } } }
+  mkdir("/tmp/xfcfg", 0700);
+  mkdir("/tmp/xfcfg/xfce4", 0700);
+  mkdir("/tmp/xfcfg/xfce4/xfconf", 0700);
+  mkdir("/tmp/xfcfg/xfce4/xfconf/xfce-perchannel-xml", 0700);
+  mkdir("/tmp/xfrun", 0700); chmod("/tmp/xfrun", 0700);
+  mkdir("/root", 0700);
+  setenv("XDG_RUNTIME_DIR", "/tmp/xfrun", 1);
+  setenv("XDG_CONFIG_HOME", "/tmp/xfcfg", 1);
+  setenv("XDG_CONFIG_DIRS", "/etc/xdg", 1);
+  setenv("XDG_DATA_DIRS", "/usr/share", 1);
+  setenv("XDG_CACHE_HOME", "/tmp/xfcache", 1);
+  setenv("HOME", "/root", 1);
+  setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/tmp/xf-bus", 1);
+  setenv("DISPLAY", ":0", 1);
+  setenv("XDG_SESSION_TYPE", "x11", 1);
+  setenv("XDG_CURRENT_DESKTOP", sess, 1);
+  setenv("GTK_THEME", "Adwaita", 1);
+  setenv("LIBGL_ALWAYS_SOFTWARE", "1", 1);
+  setenv("NO_AT_BRIDGE", "1", 1);
+  setenv("SNAP", "1", 1);
+
+  if (access("/usr/bin/dbus-daemon", X_OK) == 0) {
+    char *dbus_argv[] = { "/usr/bin/dbus-daemon", "--session", "--address=unix:path=/tmp/xf-bus", "--nofork", NULL };
+    pid_t sp = spawn("/usr/bin/dbus-daemon", dbus_argv, "/tmp/dbus.log");
+    add_pid_named(sp, "dbus");
+    printf("SPAWN dbus=%d t=%ld\n", (int)sp, now_ms() - g_t0); fflush(stdout);
+    msleep(400);
+  }
+  if (access("/usr/lib/x86_64-linux-gnu/xfce4/xfconf/xfconfd", X_OK) == 0 || access("/usr/lib/xfce4/xfconf/xfconfd", X_OK) == 0) {
+    const char *xp = access("/usr/lib/x86_64-linux-gnu/xfce4/xfconf/xfconfd", X_OK) == 0 ? "/usr/lib/x86_64-linux-gnu/xfce4/xfconf/xfconfd" : "/usr/lib/xfce4/xfconf/xfconfd";
+    char *xv[] = { (char *)xp, NULL };
+    pid_t sp = spawn(xp, xv, "/tmp/xfconfd.log");
+    add_pid_named(sp, "xfconfd");
+    printf("SPAWN xfconfd=%d t=%ld\n", (int)sp, now_ms() - g_t0); fflush(stdout);
+    msleep(500);
+  }
+  Display *d = NULL;
+  for (int i = 0; i < 600 && !d; i++) { d = XOpenDisplay(":0"); if (!d) msleep(200); }
+  if (d) XSetErrorHandler(ignore_x_error);
+  printf("DESK_LAUNCH_DISPLAY=%d session=%s t=%ld\n", d ? 1 : 0, sess, now_ms() - g_t0); fflush(stdout);
+
+  if (strcmp(sess, "xfce") == 0) {
+    char *wm_argv[] = { "/usr/bin/xfwm4", "--replace", "--compositor=off", NULL };
+    pid_t sp = spawn("/usr/bin/xfwm4", wm_argv, "/tmp/wm.out"); add_pid_named(sp, "xfwm4");
+    printf("SPAWN xfwm4=%d t=%ld\n", (int)sp, now_ms() - g_t0); fflush(stdout);
+    { int wc = wait_class(d, "Xfwm4", 60); printf("DESK_STAGE xfwm4=%d t=%ld\n", wc, now_ms() - g_t0); fflush(stdout); }
+    char *pa[] = { "/usr/bin/xfce4-panel", NULL };
+    sp = spawn("/usr/bin/xfce4-panel", pa, "/tmp/panel.out"); add_pid_named(sp, "panel");
+    char *da[] = { "/usr/bin/xfdesktop", NULL };
+    sp = spawn("/usr/bin/xfdesktop", da, "/tmp/desktop.out"); add_pid_named(sp, "xfdesktop");
+    char *ta[] = { "/usr/bin/thunar", "/", NULL };
+    sp = spawn("/usr/bin/thunar", ta, "/tmp/thunar.out"); add_pid_named(sp, "thunar");
+    char *te[] = { "/usr/bin/xfce4-terminal", "--title=Xfce Terminal", NULL };
+    sp = spawn("/usr/bin/xfce4-terminal", te, "/tmp/terminal.out"); add_pid_named(sp, "terminal");
+    printf("SPAWN xfce-components t=%ld\n", now_ms() - g_t0); fflush(stdout);
+  } else if (strcmp(sess, "i3") == 0) {
+    char *wm_argv[] = { "/usr/bin/i3", "-c", "/etc/i3/config", NULL };
+    pid_t sp = spawn("/usr/bin/i3", wm_argv, "/tmp/wm.out"); add_pid_named(sp, "i3");
+    printf("SPAWN i3=%d t=%ld\n", (int)sp, now_ms() - g_t0); fflush(stdout);
+    { int wc = wait_class(d, "i3bar", 60); printf("DESK_STAGE i3bar=%d t=%ld\n", wc, now_ms() - g_t0); fflush(stdout); }
+  } else if (strcmp(sess, "mate") == 0) {
+    char *sa[] = { "/usr/bin/mate-session", NULL };
+    pid_t sp = spawn("/usr/bin/mate-session", sa, "/tmp/wm.out"); add_pid_named(sp, "mate-session");
+    printf("SPAWN mate-session=%d t=%ld\n", (int)sp, now_ms() - g_t0); fflush(stdout);
+    { int wc = wait_class(d, "Marco", 90); printf("DESK_STAGE marco=%d t=%ld\n", wc, now_ms() - g_t0); fflush(stdout); }
+  } else if (strcmp(sess, "lxqt") == 0) {
+    char *sa[] = { "/usr/bin/startlxqt", NULL };
+    pid_t sp = spawn("/usr/bin/startlxqt", sa, "/tmp/wm.out"); add_pid_named(sp, "lxqt");
+    printf("SPAWN startlxqt=%d t=%ld\n", (int)sp, now_ms() - g_t0); fflush(stdout);
+    { int wc = wait_class(d, "lxqt-panel", 90); printf("DESK_STAGE lxqt-panel=%d t=%ld\n", wc, now_ms() - g_t0); fflush(stdout); }
+  } else if (strcmp(sess, "cinnamon") == 0) {
+    char *sa[] = { "/usr/bin/cinnamon-session", NULL };
+    pid_t sp = spawn("/usr/bin/cinnamon-session", sa, "/tmp/wm.out"); add_pid_named(sp, "cinnamon-session");
+    printf("SPAWN cinnamon-session=%d t=%ld\n", (int)sp, now_ms() - g_t0); fflush(stdout);
+    { int wc = wait_class(d, "Cinnamon", 90); printf("DESK_STAGE cinnamon=%d t=%ld\n", wc, now_ms() - g_t0); fflush(stdout); }
+  } else {
+    printf("DESK_LAUNCH_UNKNOWN_SESSION %s\n", sess); fflush(stdout);
+  }
+  if (d) XCloseDisplay(d);
+  { int f = open("/tmp/xfce_ready", O_WRONLY | O_CREAT | O_TRUNC, 0666); if (f >= 0) { if (write(f, "1\n", 2) < 0) {} close(f); } }
+  printf("DESK_LAUNCH_STARTED n=%d t=%ld\n", g_npids, now_ms() - g_t0); fflush(stdout);
+  const char *logs[] = { "/tmp/dbus.log", "/tmp/xfconfd.log", "/tmp/wm.out", "/tmp/panel.out", "/tmp/desktop.out", "/tmp/thunar.out", "/tmp/terminal.out" };
+  long log_off[7] = {0,0,0,0,0,0,0};
+  int tick = 0;
+  for (;;) {
+    int st = 0;
+    pid_t p = waitpid(-1, &st, WNOHANG);
+    if (p > 0) {
+      const char *nm = "?";
+      for (int i = 0; i < g_npids; i++) if (g_pids[i] == p) { nm = g_names[i]; g_pids[i] = -1; break; }
+      printf("CHILD_EXIT name=%s pid=%d st=%d\n", nm, (int)p, st); fflush(stdout);
+    }
+    if (++tick % 30 == 0) {
+      printf("DESK_ALIVE");
+      for (int i = 0; i < g_npids; i++) { if (g_pids[i] <= 0) continue; printf(" %s=%d", g_names[i], kill(g_pids[i], 0) == 0 ? 1 : 0); }
+      printf("\n");
+      for (int li = 0; li < 7; li++) {
+        int lf = open(logs[li], O_RDONLY);
+        if (lf < 0) continue;
+        off_t sz = lseek(lf, 0, SEEK_END);
+        if (sz > log_off[li]) {
+          lseek(lf, log_off[li], SEEK_SET);
+          char b[400]; ssize_t n = read(lf, b, sizeof b - 1);
+          if (n > 0) {
+            b[n] = 0;
+            for (ssize_t k = 0; k < n; k++) if (b[k] == '\n') b[k] = ' ';
+            printf("DESK_LOGNEW %s: %s\n", logs[li], b);
+            log_off[li] += n;
+          }
+        }
+        close(lf);
+      }
+      fflush(stdout);
+    }
+    msleep(500);
+  }
+}
