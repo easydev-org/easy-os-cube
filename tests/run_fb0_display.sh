@@ -106,7 +106,7 @@ fn main() -> ! {
     // 1) zone compositors paint each zone's SharedPage framebuffer.
     for z in 0..2usize {
         let letter = b'a' + z as u8;
-        let zpid = match e::spawn_suspended(ZONECOMP) { Some(p) => p, None => e::exit(1) };
+        let zpid = match e::spawn_suspended_chunks(ZONECOMP, 1) { Some(p) => p, None => e::exit(1) };
         for p in 0..3usize {
             let mut nm = [0u8; 24]; let nl = pname(letter, p, &mut nm);
             let _ = e::cap_copy_named(pages[z][p], zpid as usize, e::CAP_READ | e::CAP_WRITE | e::CAP_GRANT, &nm[..nl]);
@@ -132,7 +132,7 @@ fn main() -> ! {
         found
     };
     if gpu_dev == usize::MAX { e::console_write(b"[fbd] no virtio-gpu\n"); e::exit(1); }
-    let gpid = match e::spawn_suspended(GPUD) { Some(p) => p, None => e::exit(1) };
+    let gpid = match e::spawn_suspended_chunks(GPUD, 1) { Some(p) => p, None => e::exit(1) };
     let _ = e::cap_copy_named(gpu_dev, gpid as usize, e::CAP_READ | e::CAP_WRITE, b"gpu-device");
     if let Some(q) = e::create_shared_page(e::CAP_READ | e::CAP_WRITE | e::CAP_GRANT) {
         let _ = e::cap_copy_named(q, gpid as usize, e::CAP_READ | e::CAP_WRITE, b"gpu-queue");
@@ -153,7 +153,7 @@ fn main() -> ! {
     if let Some(sp) = e::build_startup_page(&[b"gpud"], &[], &[]) { let _ = e::map_into(gpid as usize, sp, e::STARTUP_VA); }
     let _ = e::start_task(gpid);
     e::sleep(20);
-    let dpid = match e::spawn_suspended(DISPLAYSRV) { Some(p) => p, None => e::exit(1) };
+    let dpid = match e::spawn_suspended_chunks(DISPLAYSRV, 1) { Some(p) => p, None => e::exit(1) };
     for z in 0..2usize {
         let letter = b'a' + z as u8;
         for p in 0..3usize {

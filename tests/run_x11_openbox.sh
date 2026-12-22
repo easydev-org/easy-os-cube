@@ -254,7 +254,7 @@ fn main() -> ! {
         found
     };
     if gpu_dev == usize::MAX { e::console_write(b"[ev] no virtio-gpu\n"); e::exit(1); }
-    let gpid = match e::spawn_suspended(GPUD) { Some(p) => p, None => e::exit(1) };
+    let gpid = match e::spawn_suspended_chunks(GPUD, 1) { Some(p) => p, None => e::exit(1) };
     let _ = e::cap_copy_named(gpu_dev, gpid as usize, e::CAP_READ | e::CAP_WRITE, b"gpu-device");
     if let Some(q) = e::create_shared_page(e::CAP_READ | e::CAP_WRITE | e::CAP_GRANT) {
         let _ = e::cap_copy_named(q, gpid as usize, e::CAP_READ | e::CAP_WRITE, b"gpu-queue");
@@ -270,7 +270,7 @@ fn main() -> ! {
     if let Some(sp) = e::build_startup_page(&[b"gpud"], &[], &[]) { let _ = e::map_into(gpid as usize, sp, e::STARTUP_VA); }
     let _ = e::start_task(gpid);
     e::sleep(20);
-    let dpid = match e::spawn_suspended(DISPLAYSRV) { Some(p) => p, None => e::exit(1) };
+    let dpid = match e::spawn_suspended_chunks(DISPLAYSRV, 1) { Some(p) => p, None => e::exit(1) };
     for p in 0..NPAGES {
         let mut nm = [0u8; 24]; let nl = pname(b'a', p, &mut nm);
         let _ = e::cap_copy_named(pages[p], dpid as usize, e::CAP_READ, &nm[..nl]);
@@ -291,7 +291,7 @@ fn main() -> ! {
     let va = match e::region_map(rgn) { Some(v) => v, None => e::exit(1) };
     unsafe { core::ptr::copy_nonoverlapping(ROOTFS_IMG.as_ptr(), va as *mut u8, ROOTFS_IMG.len()); }
     let fs_open = match e::create_endpoint(e::CAP_SEND | e::CAP_RECV | e::CAP_GRANT) { Some(s) => s, None => e::exit(1) };
-    let fpid = match e::spawn_suspended(IMAGEFS) { Some(p) => p, None => e::exit(1) };
+    let fpid = match e::spawn_suspended_chunks(IMAGEFS, 1) { Some(p) => p, None => e::exit(1) };
     let _ = e::cap_copy_named(rgn, fpid as usize, e::CAP_READ | e::CAP_WRITE, b"cube-image");
     let _ = e::cap_copy_named(fs_open, fpid as usize, e::CAP_SEND | e::CAP_RECV | e::CAP_GRANT, b"fs-open");
     if let Some(sp) = e::build_startup_page(&[b"imagefs"], &[], &[]) { let _ = e::map_into(fpid as usize, sp, e::STARTUP_VA); }
@@ -299,7 +299,7 @@ fn main() -> ! {
     e::sleep(10);
 
     // External input injector task (reads no devices; writes the shared ring).
-    let ipid = match e::spawn_suspended(INJECT) { Some(p) => p, None => e::exit(1) };
+    let ipid = match e::spawn_suspended_chunks(INJECT, 1) { Some(p) => p, None => e::exit(1) };
     let _ = e::cap_copy_named(ipage, ipid as usize, e::CAP_READ | e::CAP_WRITE, b"input-page");
     if let Some(sp) = e::build_startup_page(&[b"inject"], &[], &[]) { let _ = e::map_into(ipid as usize, sp, e::STARTUP_VA); }
     let _ = e::start_task(ipid);

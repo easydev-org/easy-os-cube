@@ -512,7 +512,7 @@ static mut RNG_REP: usize = usize::MAX;
 fn main() -> ! {
     e::console_write(b"[p2] launcher up\n");
     // ---- netstack ----
-    let npid = match e::spawn_suspended(NETSTACK_ELF) { Some(p) => p, None => e::exit(1) };
+    let npid = match e::spawn_suspended_chunks(NETSTACK_ELF, 1) { Some(p) => p, None => e::exit(1) };
     if let Some(sp) = e::build_startup_page(&[b"netstack"], &[], &[]) { let _ = e::map_into(npid as usize, sp, e::STARTUP_VA); }
     let mut dev_slot = usize::MAX;
     let mut i = 0u64;
@@ -544,7 +544,7 @@ fn main() -> ! {
         i += 1;
     }
     if rng_dev != usize::MAX {
-        let rpid = match e::spawn_suspended(RNGD_ELF) { Some(p) => p, None => e::exit(1) };
+        let rpid = match e::spawn_suspended_chunks(RNGD_ELF, 1) { Some(p) => p, None => e::exit(1) };
         let _ = e::cap_copy_named(rng_dev, rpid as usize, e::CAP_READ | e::CAP_WRITE, b"rng-device");
         if let Some(q) = e::create_shared_page(e::CAP_READ | e::CAP_WRITE | e::CAP_GRANT) {
             let _ = e::cap_copy_named(q, rpid as usize, e::CAP_READ | e::CAP_WRITE, b"rng-queue");
@@ -603,7 +603,7 @@ fn main() -> ! {
     if let Some(sp) = e::build_startup_page(&[b"cube"], &[BOOT_UNIX], &[]) { let _ = e::map_into(cpid as usize, sp, e::STARTUP_VA); }
     // fault supervisor for cube
     let fep = match e::create_endpoint(e::CAP_SEND | e::CAP_RECV | e::CAP_GRANT) { Some(x) => x, None => e::exit(1) };
-    let fpid = match e::spawn_suspended(FAULTMON_ELF) { Some(p) => p, None => e::exit(1) };
+    let fpid = match e::spawn_suspended_chunks(FAULTMON_ELF, 1) { Some(p) => p, None => e::exit(1) };
     let _ = e::cap_copy_named(fep, fpid as usize, e::CAP_RECV, b"cube-fault");
     if let Some(sp) = e::build_startup_page(&[b"faultmon"], &[], &[]) { let _ = e::map_into(fpid as usize, sp, e::STARTUP_VA); }
     let _ = e::start_task(fpid);

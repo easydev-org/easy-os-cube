@@ -177,7 +177,7 @@ const ROOTFS_IMG: &[u8] = &[@IMG@];
 fn putn(mut v: u64) { let mut b = [0u8; 20]; let mut n = 0usize; if v == 0 { b[0] = b'0'; n = 1; } while v > 0 { b[n] = b'0' + (v % 10) as u8; n += 1; v /= 10; } for i in 0..n { e::console_put(b[n - 1 - i]); } }
 fn run_ctl(ctl_id: u64, ctl_slot: usize, argv: &[&[u8]]) -> u64 {
     let _ = ctl_id;
-    let tid = match e::spawn_suspended(CTL_ELF) { Some(p) => p, None => return u64::MAX };
+    let tid = match e::spawn_suspended_chunks(CTL_ELF, 1) { Some(p) => p, None => return u64::MAX };
     let _ = e::cap_copy_named(ctl_slot, tid as usize, e::CAP_SEND | e::CAP_RECV | e::CAP_GRANT, b"cube-ctl");
     if let Some(sp) = e::build_startup_page(argv, &[], &[]) { let _ = e::map_into(tid as usize, sp, e::STARTUP_VA); }
     if !e::start_task(tid) { return u64::MAX; }

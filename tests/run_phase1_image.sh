@@ -78,7 +78,7 @@ fn main() -> ! {
     let va = match e::region_map(rgn) { Some(v) => v, None => e::exit(1) };
     // SAFETY: single-threaded launcher copying the compile-time image into its region.
     unsafe { core::ptr::copy_nonoverlapping(ROOTFS_IMG.as_ptr(), va as *mut u8, ROOTFS_IMG.len()); }
-    let fpid = match e::spawn_suspended(IMAGEFS_ELF) { Some(p) => p, None => e::exit(1) };
+    let fpid = match e::spawn_suspended_chunks(IMAGEFS_ELF, 1) { Some(p) => p, None => e::exit(1) };
     let _ = e::cap_copy_named(rgn, fpid as usize, e::CAP_READ | e::CAP_WRITE, b"cube-image");
     let _ = e::cap_copy_named(fs_open, fpid as usize, e::CAP_SEND | e::CAP_RECV | e::CAP_GRANT, b"fs-open");
     if let Some(sp) = e::build_startup_page(&[b"imagefs"], &[], &[]) { let _ = e::map_into(fpid as usize, sp, e::STARTUP_VA); }
