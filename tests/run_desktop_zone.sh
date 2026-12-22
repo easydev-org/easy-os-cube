@@ -49,12 +49,12 @@ fn main() -> ! {
     let fb_b = match e::region_create_scatter(PAGES) { Some(r) => r, None => e::exit(1) };
     let fb_out = match e::region_create_scatter(PAGES) { Some(r) => r, None => e::exit(1) };
     // ---- zone a: private framebuffer + its own compositor ----
-    let za = match e::spawn_suspended_chunks(ZONECOMP, 1) { Some(p) => p, None => e::exit(1) };
+    let za = match e::spawn_suspended(ZONECOMP) { Some(p) => p, None => e::exit(1) };
     let _ = e::cap_copy_named(fb_a, za as usize, e::CAP_READ | e::CAP_WRITE, b"fb-zone-a");
     if let Some(sp) = e::build_startup_page(&[b"a"], &[], &[]) { let _ = e::map_into(za as usize, sp, e::STARTUP_VA); }
     let _ = e::start_task(za);
     // ---- zone b: private framebuffer + its own compositor ----
-    let zb = match e::spawn_suspended_chunks(ZONECOMP, 1) { Some(p) => p, None => e::exit(1) };
+    let zb = match e::spawn_suspended(ZONECOMP) { Some(p) => p, None => e::exit(1) };
     let _ = e::cap_copy_named(fb_b, zb as usize, e::CAP_READ | e::CAP_WRITE, b"fb-zone-b");
     if let Some(sp) = e::build_startup_page(&[b"b"], &[], &[]) { let _ = e::map_into(zb as usize, sp, e::STARTUP_VA); }
     let _ = e::start_task(zb);
@@ -65,7 +65,7 @@ fn main() -> ! {
     // ---- display mux: shows zone a, then switches to zone b ----
     for (name, zv) in [(b"a".as_slice(), b"a"[0]), (b"b".as_slice(), b"b"[0])] {
         let _ = zv;
-        let pid = match e::spawn_suspended_chunks(DISPLAYMUX, 1) { Some(p) => p, None => e::exit(1) };
+        let pid = match e::spawn_suspended(DISPLAYMUX) { Some(p) => p, None => e::exit(1) };
         // read-only access to both zone framebuffers + output framebuffer
         let _ = e::cap_copy_named(fb_a, pid as usize, e::CAP_READ, b"fb-zone-a");
         let _ = e::cap_copy_named(fb_b, pid as usize, e::CAP_READ, b"fb-zone-b");

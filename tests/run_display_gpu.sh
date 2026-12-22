@@ -61,7 +61,7 @@ fn main() -> ! {
     let fb_b = match e::region_create_scatter(PAGES) { Some(r) => r, None => e::exit(1) };
     for i in 0..2u8 {
         let fb = if i == 0 { fb_a } else { fb_b };
-        let za = match e::spawn_suspended_chunks(ZONECOMP, 1) { Some(p) => p, None => e::exit(1) };
+        let za = match e::spawn_suspended(ZONECOMP) { Some(p) => p, None => e::exit(1) };
         let mut nm = *b"fb-zone-a"; nm[8] = b'a' + i;
         let _ = e::cap_copy_named(fb, za as usize, e::CAP_READ | e::CAP_WRITE, &nm);
         let arg = [b'a' + i];
@@ -86,7 +86,7 @@ fn main() -> ! {
         found
     };
     if gpu_dev == usize::MAX { e::console_write(b"[desk] no virtio-gpu device\n"); e::exit(1); }
-    let gpid = match e::spawn_suspended_chunks(GPUD, 1) { Some(p) => p, None => e::exit(1) };
+    let gpid = match e::spawn_suspended(GPUD) { Some(p) => p, None => e::exit(1) };
     let _ = e::cap_copy_named(gpu_dev, gpid as usize, e::CAP_READ | e::CAP_WRITE, b"gpu-device");
     if let Some(q) = e::create_shared_page(e::CAP_READ | e::CAP_WRITE | e::CAP_GRANT) {
         let _ = e::cap_copy_named(q, gpid as usize, e::CAP_READ | e::CAP_WRITE, b"gpu-queue");
@@ -99,7 +99,7 @@ fn main() -> ! {
     let _ = e::start_task(gpid);
     e::sleep(20);
     // 3) display front-end: no GPU device; registers zone fbs with gpud
-    let dpid = match e::spawn_suspended_chunks(DISPLAYSRV, 1) { Some(p) => p, None => e::exit(1) };
+    let dpid = match e::spawn_suspended(DISPLAYSRV) { Some(p) => p, None => e::exit(1) };
     // displaysrv forwards the region caps to gpud, so it needs GRANT (and only
     // READ: it can pass read-only authority, never write).
     let _ = e::cap_copy_named(fb_a, dpid as usize, e::CAP_READ | e::CAP_GRANT, b"fb-zone-a");

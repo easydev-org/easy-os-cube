@@ -143,7 +143,7 @@ fn main() -> ! {
     if gpu_dev == usize::MAX { e::console_write(b"[tty] no virtio-gpu\n"); e::exit(1); }
 
     // Per-zone private framebuffers: 768 SharedPages each (1024x768x4).
-    let gpid = match e::spawn_suspended_chunks(GPUD, 1) { Some(p) => p, None => e::exit(1) };
+    let gpid = match e::spawn_suspended(GPUD) { Some(p) => p, None => e::exit(1) };
     let _ = e::cap_copy_named(gpu_dev, gpid as usize, e::CAP_READ | e::CAP_WRITE, b"gpu-device");
     // Large control queue (SharedRegion) so a 768-entry scatter backing list
     // fits in a single virtio-gpu ATTACH_BACKING command.
@@ -156,7 +156,7 @@ fn main() -> ! {
     let _ = e::cap_copy_named(greq, gpid as usize, e::CAP_RECV, b"gpud-req-recv");
     let _ = e::cap_copy_named(grep, gpid as usize, e::CAP_SEND, b"gpud-rep-send");
 
-    let dpid = match e::spawn_suspended_chunks(DISPLAYSRV, 1) { Some(p) => p, None => e::exit(1) };
+    let dpid = match e::spawn_suspended(DISPLAYSRV) { Some(p) => p, None => e::exit(1) };
     let _ = e::cap_copy_named(greq, dpid as usize, e::CAP_SEND, b"gpud-req-send");
     let _ = e::cap_copy_named(grep, dpid as usize, e::CAP_RECV, b"gpud-rep-recv");
     let dreq = match e::create_endpoint(e::CAP_SEND | e::CAP_RECV | e::CAP_GRANT) { Some(s) => s, None => e::exit(1) };
@@ -202,7 +202,7 @@ fn main() -> ! {
     let va = match e::region_map(rgn) { Some(v) => v, None => { e::console_write(b"[tty] image map fail\n"); e::exit(1); } };
     unsafe { core::ptr::copy_nonoverlapping(ROOTFS_IMG.as_ptr(), va as *mut u8, ROOTFS_IMG.len()); }
     let fs_open = match e::create_endpoint(e::CAP_SEND | e::CAP_RECV | e::CAP_GRANT) { Some(s) => s, None => e::exit(1) };
-    let fpid = match e::spawn_suspended_chunks(IMAGEFS, 1) { Some(p) => p, None => { e::console_write(b"[tty] spawn imagefs FAIL\n"); e::exit(1); } };
+    let fpid = match e::spawn_suspended(IMAGEFS) { Some(p) => p, None => { e::console_write(b"[tty] spawn imagefs FAIL\n"); e::exit(1); } };
     let _ = e::cap_copy_named(rgn, fpid as usize, e::CAP_READ | e::CAP_WRITE, b"cube-image");
     let _ = e::cap_copy_named(fs_open, fpid as usize, e::CAP_SEND | e::CAP_RECV | e::CAP_GRANT, b"fs-open");
     if let Some(sp) = e::build_startup_page(&[b"imagefs"], &[], &[]) { let _ = e::map_into(fpid as usize, sp, e::STARTUP_VA); }
@@ -221,7 +221,7 @@ fn main() -> ! {
             b[0..4].copy_from_slice(&0x494E_5054u32.to_le_bytes());
             b[4..8].copy_from_slice(&64u32.to_le_bytes());
         }
-        let lpid = match e::spawn_suspended_chunks(LSVR, 12) { Some(p) => p, None => { e::console_write(b"[tty] spawn lsrv FAIL z="); e::console_put(letter); e::console_write(b"\n"); e::exit(1); } };
+        let lpid = match e::spawn_suspended(LSVR) { Some(p) => p, None => { e::console_write(b"[tty] spawn lsrv FAIL z="); e::console_put(letter); e::console_write(b"\n"); e::exit(1); } };
         let _ = e::cap_copy_named(fs_open, lpid as usize, e::CAP_SEND, b"fs-open-send");
         let _ = e::cap_copy_named(ipage, lpid as usize, e::CAP_READ | e::CAP_WRITE, b"input-page");
         for p in 0..NPAGES {

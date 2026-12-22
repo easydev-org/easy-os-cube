@@ -40,73 +40,107 @@ mod tls;
 // ring/rustls randomness: RDRAND-backed custom getrandom provider.
 getrandom::register_custom_getrandom!(crate::tls::fill_random);
 
-// Free-list allocator for alloc::vec in no_std. The heap is a static 64 MiB
-// array; blocks carry an 8-byte size header and freed blocks are returned to a
-// simple address-ordered free list (adjacent free blocks are coalesced). A
-// bump-only allocator exhausted memory after one TLS pull (decompressed
-// layers are several MiB and never reused).
+// Free-list allocator for alloc::vec in no_std. The static part of the heap is
+// small (2 MiB) so the task's ELF does not force the kernel to allocate a huge
+// contiguous .bss; when it is exhausted the heap grows by 16 MiB arenas carved
+// from the zone's untyped memory (via region_create_scatter / region_map, the
+// same mechanism linuxserver's common allocator uses). Blocks carry a 16-byte
+// size header and freed blocks are returned to an address-ordered free list
+// (adjacent free blocks are coalesced).
+const HEAP_SIZE: usize = 2 << 20;
+const HEAP_ARENA_PAGES: u64 = 4096; // 16 MiB growth arena
 #[repr(align(16))]
-struct Heap([u8; 64 << 20]);
+struct Heap([u8; HEAP_SIZE]);
 struct HeapAlloc;
-static mut HEAP: Heap = Heap([0; 64 << 20]);
+static mut HEAP: Heap = Heap([0; HEAP_SIZE]);
 const HDR: usize = 16;
 #[repr(C)]
 struct Blk { size: usize, next: *mut Blk }
 static mut FREE_LIST: *mut Blk = core::ptr::null_mut();
+static mut HEAP_ARENAS: Option<Vec<usize>> = None;
 static LOCK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 fn lock() { while LOCK.swap(true, core::sync::atomic::Ordering::Acquire) { core::hint::spin_loop(); } }
 fn unlock() { LOCK.store(false, core::sync::atomic::Ordering::Release); }
+/// Add a free block to the address-sorted free list, coalescing neighbours.
+unsafe fn heap_add_block(block: *mut u8, size: usize) {
+    let mut prev: *mut Blk = core::ptr::null_mut();
+    let mut cur = FREE_LIST;
+    while !cur.is_null() && (cur as usize) < (block as usize) { prev = cur; cur = (*cur).next; }
+    let nb = block as *mut Blk;
+    (*nb).size = size;
+    (*nb).next = cur;
+    if prev.is_null() { FREE_LIST = nb; } else { (*prev).next = nb; }
+    if !cur.is_null() && (nb as usize) + (*nb).size == cur as usize {
+        (*nb).size += (*cur).size;
+        (*nb).next = (*cur).next;
+    }
+    if !prev.is_null() && (prev as usize) + (*prev).size == nb as usize {
+        (*prev).size += (*nb).size;
+        (*prev).next = (*nb).next;
+    }
+}
+/// Grow the heap by one 16 MiB untyped-backed arena. Returns false if no memory.
+unsafe fn heap_grow() -> bool {
+    if HEAP_ARENAS.is_none() { HEAP_ARENAS = Some(Vec::new()); }
+    if HEAP_ARENAS.as_ref().unwrap().len() >= 64 { return false; }
+    let rgn = match e::region_create_scatter(HEAP_ARENA_PAGES) { Some(r) => r, None => return false };
+    let va = match e::region_map(rgn) { Some(v) => v, None => return false };
+    HEAP_ARENAS.as_mut().unwrap().push(rgn);
+    heap_add_block(va as *mut u8, (HEAP_ARENA_PAGES as usize) * 4096);
+    true
+}
 unsafe impl core::alloc::GlobalAlloc for HeapAlloc {
     unsafe fn alloc(&self, layout: core::alloc::Layout) -> *mut u8 {
         lock();
         let size = (layout.size().max(1) + HDR + 15) & !15;
         let align = layout.align().max(16);
-        let base = core::ptr::addr_of_mut!(HEAP) as *mut u8;
-        let heaplen = 64 << 20;
-        // First fit in free list (blocks are 16-byte aligned; over-align if needed).
-        let mut prev: *mut Blk = core::ptr::null_mut();
-        let mut cur = FREE_LIST;
-        while !cur.is_null() {
-            let ok_align = (cur as usize) % align == 0;
-            if ok_align && (*cur).size >= size {
-                let next = (*cur).next;
-                if (*cur).size >= size + HDR + 32 {
-                    let rest = (cur as *mut u8).add(size) as *mut Blk;
-                    (*rest).size = (*cur).size - size;
-                    (*rest).next = next;
-                    (*cur).size = size;
-                    if prev.is_null() { FREE_LIST = rest; } else { (*prev).next = rest; }
-                } else if prev.is_null() { FREE_LIST = next; } else { (*prev).next = next; }
-                let p = (cur as *mut u8).add(HDR);
-                unlock();
-                return p;
+        for _attempt in 0..65 {
+            // First fit in free list (blocks are 16-byte aligned; over-align if needed).
+            let mut prev: *mut Blk = core::ptr::null_mut();
+            let mut cur = FREE_LIST;
+            while !cur.is_null() {
+                let base = cur as usize;
+                let blk_size = (*cur).size;
+                let user = (base + HDR + align - 1) & !(align - 1);
+                let need_end = user + size;
+                if need_end <= base + blk_size {
+                    let next = (*cur).next;
+                    let mut used = need_end - base;
+                    let rem = base + blk_size - need_end;
+                    if rem >= 32 {
+                        let tail = need_end as *mut Blk;
+                        (*tail).size = rem;
+                        (*tail).next = next;
+                        if prev.is_null() { FREE_LIST = tail; } else { (*prev).next = tail; }
+                    } else {
+                        used = blk_size;
+                        if prev.is_null() { FREE_LIST = next; } else { (*prev).next = next; }
+                    }
+                    let hdr = (user - HDR) as *mut Blk;
+                    // Store the allocated block start/size in the 16-byte header.
+                    let h2 = (user - HDR) as *mut usize;
+                    *h2 = base;
+                    *(h2.add(1)) = used;
+                    let _ = hdr;
+                    unlock();
+                    return user as *mut u8;
+                }
+                prev = cur;
+                cur = (*cur).next;
             }
-            prev = cur;
-            cur = (*cur).next;
+            // Out of free space: grow with an untyped-backed arena and retry.
+            if !heap_grow() { break; }
         }
-        // Fresh memory from the top of the static heap (tracked by a sentinel free block).
-        let _ = (base, heaplen);
         unlock();
         core::ptr::null_mut()
     }
     unsafe fn dealloc(&self, p: *mut u8, _layout: core::alloc::Layout) {
         if p.is_null() { return; }
         lock();
-        let blk = p.sub(HDR) as *mut Blk;
-        // Insert address-ordered with coalescing.
-        let mut prev: *mut Blk = core::ptr::null_mut();
-        let mut cur = FREE_LIST;
-        while !cur.is_null() && (cur as usize) < (blk as usize) { prev = cur; cur = (*cur).next; }
-        (*blk).next = cur;
-        if prev.is_null() { FREE_LIST = blk; } else { (*prev).next = blk; }
-        if !cur.is_null() && (blk as usize) + (*blk).size == (cur as usize) {
-            (*blk).size += (*cur).size;
-            (*blk).next = (*cur).next;
-        }
-        if !prev.is_null() && (prev as usize) + (*prev).size == (blk as usize) {
-            (*prev).size += (*blk).size;
-            (*prev).next = (*blk).next;
-        }
+        let h2 = p.sub(HDR) as *mut usize;
+        let block = *h2 as *mut u8;
+        let size = *h2.add(1);
+        if size >= 16 { heap_add_block(block, size); }
         unlock();
     }
 }
@@ -778,7 +812,7 @@ fn main() -> ! {
     unsafe {
         let base = core::ptr::addr_of_mut!(HEAP) as *mut u8;
         let blk = base as *mut Blk;
-        (*blk).size = 64 << 20;
+        (*blk).size = HEAP_SIZE;
         (*blk).next = core::ptr::null_mut();
         FREE_LIST = blk;
     }

@@ -64,7 +64,7 @@ terminal endpoints granted by its launcher/zone manager.
   - `third_party/ring/build.rs` adds `-fno-stack-protector` for the no_std
     guest (no `%fs:0x28` TLS canary);
   - `third_party/ring` disables the ADX/BMI2 curve25519 path in the guest;
-  - the cube heap is a 64 MiB static free-list allocator (a bump allocator
+  - the cube heap is a 2 MiB static free-list allocator growing by 16 MiB untyped arenas (a bump allocator
     runs out after one multi-MB pull);
   - the netstack test patch uses a 16 KiB TCP buffer (8 KiB filled while TLS
     decrypts, advertising a zero window and stalling large CDN downloads).
