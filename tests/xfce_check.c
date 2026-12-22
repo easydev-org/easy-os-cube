@@ -25,8 +25,14 @@
 #include <strings.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <time.h>
 
 static int ignore_x_error(Display *d, XErrorEvent *e) { (void)d; (void)e; return 0; }
+
+static long elapsed_secs(struct timespec t0) {
+  struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
+  return (long)(t.tv_sec - t0.tv_sec);
+}
 
 struct found {
   char cls[64];
@@ -91,6 +97,8 @@ int main(void) {
   Display *d = NULL;
   for (int i = 0; i < 100 && !d; i++) { d = XOpenDisplay(NULL); if (!d) usleep(100000); }
   if (!d) { printf("XFCE_DESKTOP_FAIL XOPEN\n"); return 1; }
+  XSetErrorHandler(ignore_x_error);
+  printf("XFCE_XOPEN ok\n");
   int scr = DefaultScreen(d);
   Window root = RootWindow(d, scr);
   int SW = DisplayWidth(d, scr), SH = DisplayHeight(d, scr);
@@ -98,8 +106,16 @@ int main(void) {
   /* Give the Xfce stack time to map its windows. */
   int have_panel = 0, have_thunar = 0, have_term = 0, have_desktop = 0, have_xfwm = 0;
   /* Cold-starting four GTK apps through the Ring-3 Linux ABI takes tens of
-   * seconds each (lazy loading of all shared libraries); wait up to 150 s. */
-  for (int iter = 0; iter < 600; iter++) {
+   * seconds each (lazy loading of all shared libraries); wait up to 14 min
+   * wall-clock; each X tree walk is expensive under the ABI emulation. */
+  /* Wait until xfce_launch (running as the WM) has spawned the whole stack. */
+  for (int w = 0; w < 1200; w++) {
+    if (access("/tmp/xfce_ready", F_OK) == 0) break;
+    usleep(500000);
+  }
+  struct timespec t_start; clock_gettime(CLOCK_MONOTONIC, &t_start);
+  int iter = 0;
+  for (;;) {
     nwins = 0;
     walk(d, root, root, 0);
     have_panel = have_thunar = have_term = have_desktop = have_xfwm = 0;
@@ -111,14 +127,56 @@ int main(void) {
       else if (strcmp(wins[k].cls, "Xfwm4") == 0) have_xfwm = 1;
     }
     if (have_panel && have_thunar && have_term && have_desktop && have_xfwm) break;
-    if (iter % 50 == 0) {
-      printf("XFCE_WAIT iter=%d panel=%d desktop=%d thunar=%d terminal=%d xfwm4=%d\n",
-             iter, have_panel, have_desktop, have_thunar, have_term, have_xfwm);
+    if (iter % 20 == 0) {
+      printf("XFCE_WAIT iter=%d t=%lds panel=%d desktop=%d thunar=%d terminal=%d xfwm4=%d\n",
+             iter, elapsed_secs(t_start), have_panel, have_desktop, have_thunar, have_term, have_xfwm);
+      /* one-line dump of all classed windows (mapped or not) so the progress
+       * of each component is visible in the serial log */
+      printf("XFCE_WINS");
+      for (int k = 0; k < nwins; k++) printf(" %s:%dx%d", wins[k].cls, wins[k].w, wins[k].h);
+      printf("\n");
+      if (iter == 20 || iter == 100) {
+        const char *lfs[] = { "/tmp/desktop.out", "/tmp/thunar.out", "/tmp/terminal.out", NULL };
+        for (int li = 0; lfs[li]; li++) {
+          int lf = open(lfs[li], O_RDONLY);
+          if (lf < 0) continue;
+          char b[512]; ssize_t n = read(lf, b, sizeof b - 1); close(lf);
+          if (n > 0) { b[n] = 0; printf("XFCE_LOG %s: %.300s\n", lfs[li], b); }
+        }
+      }
     }
-    usleep(100000);
+    long limit_s = 840;
+    if (getenv("XFCE_CHECK_TIMEOUT")) limit_s = atol(getenv("XFCE_CHECK_TIMEOUT"));
+    if (elapsed_secs(t_start) > limit_s) break;
+    iter++;
+    usleep(3000000);
   }
   for (int k = 0; k < nwins; k++)
     printf("XFCE_WIN name=%s mapped=%d w=%d h=%d\n", wins[k].cls, wins[k].mapped, wins[k].w, wins[k].h);
+  /* Dump every window in the tree (including non-viewable, recursively) for
+   * diagnosis: shows whether the components created windows at all. */
+  {
+    Window todo[512]; int nth = 0, nd = 0;
+    todo[nth++] = root;
+    while (nd < nth && nd < 500) {
+      Window w0 = todo[nd++];
+      Window rr, par, *kids = NULL; unsigned int nk = 0;
+      if (!XQueryTree(d, w0, &rr, &par, &kids, &nk)) continue;
+      for (unsigned int k = 0; k < nk && nth < 512; k++) {
+        XWindowAttributes wa; char cls[64] = ""; char nm[128] = "";
+        XGetWindowAttributes(d, kids[k], &wa);
+        XClassHint ch;
+        if (XGetClassHint(d, kids[k], &ch)) {
+          if (ch.res_class) { snprintf(cls, sizeof cls, "%s", ch.res_class); XFree(ch.res_class); }
+          if (ch.res_name) XFree(ch.res_name);
+        }
+        printf("XFCE_ALLWIN w=0x%lx cls=%s map=%d w=%d h=%d\n", (unsigned long)kids[k], cls, wa.map_state, wa.width, wa.height);
+        todo[nth++] = kids[k];
+      }
+      if (kids) XFree(kids);
+    }
+    fflush(stdout);
+  }
   printf("XFCE_COMPONENTS panel=%d desktop=%d thunar=%d terminal=%d xfwm4=%d\n",
          have_panel, have_desktop, have_thunar, have_term, have_xfwm);
 
@@ -132,37 +190,58 @@ int main(void) {
   XMapWindow(d, w);
   GC gc = XCreateGC(d, w, 0, NULL);
   XEvent ev;
-  for (int i = 0; i < 30; i++) {
-    while (XPending(d)) { XNextEvent(d, &ev); }
-    if (i % 5 == 0) {
-      XSetForeground(d, gc, bg); XFillRectangle(d, w, gc, 0, 0, SW / 2, SH / 2);
-      XSetForeground(d, gc, fg); XFillRectangle(d, w, gc, SW / 8, SH / 8, SW / 6, SH / 6);
-      XFlush(d);
-    }
-    usleep(20000);
-  }
-  for (int i = 0; i < 5; i++) { XFlush(d); usleep(30000); }
-
   int fb_bg = 0, fb_fg = 0;
-  int fb = open("/dev/fb0", O_RDONLY);
-  if (fb >= 0) {
-    size_t total = (size_t)SW * SH * 4;
-    unsigned char *buf = malloc(total);
-    ssize_t r = buf ? pread(fb, buf, total, 0) : -1;
-    if (r > 0) {
-      for (ssize_t i = 0; i + 4 <= r; i += 4) {
-        unsigned int v = buf[i] | (buf[i+1] << 8) | (buf[i+2] << 16);
-        if (v == (bg & 0xffffff)) fb_bg = 1;
-        if (v == (fg & 0xffffff)) fb_fg = 1;
-        if (fb_bg && fb_fg) break;
+  static unsigned char fbuf[65536];
+  int dbg_rounds = 0;
+  /* xfwm4 may still be initialising and can take a while to manage our test
+   * window; repaint and sample /dev/fb0 in 64 KiB chunks (the ABI server caps
+   * each read at 64 KiB) until both colours are present. */
+  for (int round = 0; round < 60 && !(fb_bg && fb_fg); round++) {
+    while (XPending(d)) { XNextEvent(d, &ev); }
+    XSetForeground(d, gc, bg); XFillRectangle(d, w, gc, 0, 0, SW / 2, SH / 2);
+    XSetForeground(d, gc, fg); XFillRectangle(d, w, gc, SW / 16, SH / 16, SW / 3, SH / 3);
+    XSync(d, False);
+    usleep(150000);
+    int fb = open("/dev/fb0", O_RDONLY);
+    if (fb >= 0) {
+      size_t total = (size_t)SW * SH * 4;
+      size_t off = 0;
+      while (off < total && !(fb_bg && fb_fg)) {
+        ssize_t r = pread(fb, fbuf, sizeof fbuf, (off_t)off);
+        if (r <= 0) break;
+        off += (size_t)r;
+        for (ssize_t i = 0; i + 4 <= (ssize_t)r && !(fb_bg && fb_fg); i += 4) {
+          /* /dev/fb0 is XRGB8888 little-endian: bytes [B,G,R,X]. */
+          unsigned int v = (fbuf[i+2] << 16) | (fbuf[i+1] << 8) | fbuf[i];
+          if (v == (bg & 0xffffff)) fb_bg = 1;
+          if (v == (fg & 0xffffff)) fb_fg = 1;
+        }
       }
+      close(fb);
     }
-    free(buf);
-    close(fb);
+    dbg_rounds = round + 1;
   }
-  printf("XFCE_FB bg=%d fg=%d\n", fb_bg, fb_fg);
+  {
+    char t[128]; int n = snprintf(t, sizeof t, "XFCE_FB bg=%d fg=%d rounds=%d\n", fb_bg, fb_fg, dbg_rounds);
+    if (n > 0) write(1, t, n);
+    int rf = open("/tmp/xfce_result.txt", O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    if (rf >= 0) { if (n > 0) { if (write(rf, t, n) < 0) {} } close(rf); }
+  }
   int ok = have_panel && have_desktop && have_thunar && have_term && have_xfwm && fb_bg && fb_fg;
-  printf(ok ? "XFCE_DESKTOP_OK\n" : "XFCE_DESKTOP_FAIL\n");
-  XCloseDisplay(d);
+  if (ok) write(1, "XFCE_DESKTOP_OK\n", 16); else write(1, "XFCE_DESKTOP_FAIL\n", 18);
+  if (ok && getenv("X11_KEEP")) {
+    /* Persistent desktop mode: keep the painted window mapped and the Xfce
+     * stack alive so the zone framebuffer stays visible to the host scanout
+     * switcher (the host stops the whole VM when it is done). */
+    write(1, "KEEP_READY\n", 11);
+    for (;;) {
+      while (XPending(d)) { XNextEvent(d, &ev); }
+      XSetForeground(d, gc, bg); XFillRectangle(d, w, gc, 0, 0, SW / 2, SH / 2);
+      XSetForeground(d, gc, fg); XFillRectangle(d, w, gc, SW / 16, SH / 16, SW / 3, SH / 3);
+      XSync(d, False);
+      usleep(200000);
+    }
+  }
+  sleep(1);
   return ok ? 0 : 1;
 }

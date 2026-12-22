@@ -308,11 +308,28 @@ done
 cp -r /tmp/xfcepack/root/usr/lib/x86_64-linux-gnu/. "$OUT/rootfs/usr/lib/x86_64-linux-gnu/" 2>/dev/null || true
 cp -r /tmp/xfcepack/root/usr/share/xfce4 "$OUT/rootfs/usr/share/" 2>/dev/null || true
 cp -r /tmp/xfcepack/root/usr/share/icons/hicolor "$OUT/rootfs/usr/share/icons/" 2>/dev/null || true
+# hicolor's index.theme is what GTK reads to resolve fallback icons such as
+# org.xfce.panel.applicationsmenu; without it "the hicolor theme was not found".
+cp /usr/share/icons/hicolor/index.theme "$OUT/rootfs/usr/share/icons/hicolor/index.theme" 2>/dev/null || true
 # Full Adwaita PNG icon theme (converted from the host theme; glycin decodes PNG
 # in-process because the zone runs with SNAP=1 and no bwrap sandbox).
 if [ -d /tmp/xfcehost/share/icons/Adwaita ]; then
   mkdir -p "$OUT/rootfs/usr/share/icons"
   cp -r /tmp/xfcehost/share/icons/Adwaita "$OUT/rootfs/usr/share/icons/" 2>/dev/null || true
+fi
+# Adwaita's index.theme declares Hidden=true / Inherits=AdwaitaLegacy,hicolor;
+# GTK's lookup then walks the declared subdirectories only. Keep the standard
+# theme available and also copy the host's hicolor icon files for apps that
+# ask for hicolor-named icons (panel menu / terminal).
+if [ -d /usr/share/icons/hicolor ]; then
+  cp -r /usr/share/icons/hicolor "$OUT/rootfs/usr/share/icons/" 2>/dev/null || true
+fi
+mkdir -p "$OUT/rootfs/usr/share/icons/hicolor/16x16/apps" "$OUT/rootfs/usr/share/icons/hicolor/22x22/apps" "$OUT/rootfs/usr/share/icons/hicolor/24x24/apps" "$OUT/rootfs/usr/share/icons/hicolor/32x32/apps" "$OUT/rootfs/usr/share/icons/hicolor/48x48/apps"
+# xfce4-panel's menu icon + common Xfce app icons also ship in /usr/share/pixmaps.
+if [ -d /usr/share/pixmaps ]; then
+  mkdir -p "$OUT/rootfs/usr/share/pixmaps"
+  cp /usr/share/pixmaps/*.png "$OUT/rootfs/usr/share/pixmaps/" 2>/dev/null || true
+  cp /usr/share/pixmaps/*.svg "$OUT/rootfs/usr/share/pixmaps/" 2>/dev/null || true
 fi
 # shared-mime-info: gdk-pixbuf's glycin loader selects its decoder by MIME type,
 # which needs the compiled mime.cache (image/png, image/svg+xml, ...).
@@ -350,6 +367,22 @@ done
 # the host's ubuntu gdk-pixbuf loaders dir exists in the guest too.
 [ -d /tmp/xfcepack/root/usr/lib/x86_64-linux-gnu/gdk-pixbuf-2.0 ] && \
   cp -r /tmp/xfcepack/root/usr/lib/x86_64-linux-gnu/gdk-pixbuf-2.0 "$OUT/rootfs/usr/lib/x86_64-linux-gnu/" 2>/dev/null || true
+# Prefer gdk-pixbuf 2.42 (built-in PNG/JPEG/ICO/TIFF decoders, no glycin sandbox
+# threads): the Ubuntu 26.04 2.44 build routes PNG through glycin, whose Rust
+# runtime spawns worker threads and hides in its Once/mutex logic under the
+# Ring-3 ABI. 2.42 decodes PNG directly in-process.
+if [ -d /tmp/gpk242/usr/lib/x86_64-linux-gnu ]; then
+  mkdir -p "$OUT/rootfs/usr/lib/x86_64-linux-gnu/gdk-pixbuf-2.0/2.10.0/loaders"
+  cp -a /tmp/gpk242/usr/lib/x86_64-linux-gnu/libgdk_pixbuf-2.0.so.0* "$OUT/rootfs/usr/lib/x86_64-linux-gnu/"
+  cp -a /tmp/gpk242/usr/lib/x86_64-linux-gnu/gdk-pixbuf-2.0/2.10.0/loaders/*.so "$OUT/rootfs/usr/lib/x86_64-linux-gnu/gdk-pixbuf-2.0/2.10.0/loaders/"
+  LD_LIBRARY_PATH="/tmp/gpk242/usr/lib/x86_64-linux-gnu:$OUT/rootfs/usr/lib/x86_64-linux-gnu" \
+    /tmp/gpk242/usr/lib/x86_64-linux-gnu/gdk-pixbuf-2.0/gdk-pixbuf-query-loaders \
+    "$OUT"/rootfs/usr/lib/x86_64-linux-gnu/gdk-pixbuf-2.0/2.10.0/loaders/*.so \
+    > "$OUT/rootfs/usr/lib/x86_64-linux-gnu/gdk-pixbuf-2.0/2.10.0/loaders.cache" 2>/dev/null || true
+  for l in libjpeg.so.8 libtiff.so.6 libwebp.so.7 libgif.so.7 libjpeg.so.8.2.2 libtiff.so.6.1.0 libwebp.so.7.1.10 libgif.so.7.2.0; do
+    [ -e "/usr/lib/x86_64-linux-gnu/$l" ] && cp -aL "/usr/lib/x86_64-linux-gnu/$l" "$OUT/rootfs/usr/lib/x86_64-linux-gnu/" 2>/dev/null || true
+  done
+else
 # gdk-pixbuf (Ubuntu 26.04) decodes PNG/JPEG/SVG via glycin: include the glycin
 # library, its loader binaries + config, and the host loaders.cache. The zone
 # sets SNAP=1 so glycin runs its loader in-process (no bwrap sandbox needed).
@@ -364,8 +397,21 @@ for b in /usr/libexec/glycin-loaders/2+/glycin-image-rs /usr/libexec/glycin-load
   copy_deps "$b" >/dev/null
 done
 for b in /usr/lib/x86_64-linux-gnu/libglycin-2.so.0; do copy_deps "$b" >/dev/null; done
-gcc -O2 -o "$OUT/rootfs/tmp/xfce_launch" "$S/tests/xfce_launch.c"
+fi
+gcc -O2 -o "$OUT/rootfs/tmp/xfce_launch" "$S/tests/xfce_launch.c" -lX11
 chmod 755 "$OUT/rootfs/tmp/xfce_launch"
+# Xfce component data: application .desktop entries and xdg menu definitions
+# (xfce4-terminal/xfce4-appfinder look for them in the standard search path).
+mkdir -p "$OUT/rootfs/usr/share/applications" "$OUT/rootfs/etc/xdg/menus"
+cp /tmp/xfcepack/root/usr/share/applications/*.desktop "$OUT/rootfs/usr/share/applications/" 2>/dev/null || true
+cp /tmp/xfwm4root/usr/share/applications/*.desktop "$OUT/rootfs/usr/share/applications/" 2>/dev/null || true
+cp /tmp/xfcepack/root/etc/xdg/menus/*.menu "$OUT/rootfs/etc/xdg/menus/" 2>/dev/null || true
+cp /tmp/xfwm4root/etc/xdg/menus/*.menu "$OUT/rootfs/etc/xdg/menus/" 2>/dev/null || true
+cp -r /tmp/xfcepack/root/usr/share/desktop-directories "$OUT/rootfs/usr/share/" 2>/dev/null || true
+cp -r /tmp/xfcepack/root/etc/xdg/xfce4 "$OUT/rootfs/etc/xdg/" 2>/dev/null || true
+# xfce4-panel's plugins live in /usr/lib/x86_64-linux-gnu/xfce4/panel
+mkdir -p "$OUT/rootfs/usr/lib/x86_64-linux-gnu/xfce4"
+cp -r /tmp/xfcepack/root/usr/lib/x86_64-linux-gnu/xfce4/panel "$OUT/rootfs/usr/lib/x86_64-linux-gnu/xfce4/" 2>/dev/null || true
 gcc -O2 -o "$OUT/xfce_check" "$S/tests/xfce_check.c" -lX11
 cp "$OUT/xfce_check" "$OUT/rootfs/tmp/xfce_check"
 chmod 755 "$OUT/rootfs/tmp/xfce_check"
@@ -561,7 +607,12 @@ for f in files:
             return all(abs(((a >> (8 * i)) & 0xff) - ((b >> (8 * i)) & 0xff)) <= tol for i in range(3))
         bgc = sum(1 for p in px if close((p[0] << 16) | (p[1] << 8) | p[2], bg)) / n
         fgc = sum(1 for p in px if close((p[0] << 16) | (p[1] << 8) | p[2], fg)) / n
-        if bgc > 0.30 and fgc > 0.05:
+        # The Xfce desktop zone paints a real desktop/panel/windows over the
+        # zone canvas, so its two colours only cover the desktop/test window
+        # (still both clearly present). Plain zones are almost entirely solid.
+        xfce_zone = "XFCE_COMPONENTS" in open(log, "rb").read().decode("latin1", "ignore")
+        min_bg, min_fg = (0.005, 0.005) if (xfce_zone and z == "f") else (0.30, 0.05)
+        if bgc > min_bg and fgc > min_fg:
             if cand is None or bgc + fgc > cand[1]:
                 cand = (z, bgc + fgc, bgc, fgc)
     sig = None

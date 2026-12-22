@@ -341,11 +341,53 @@ int main(int argc, char **argv) {
      * dbus/xfconfd/xfwm4/panel/xfdesktop/thunar/terminal; xfce_check is the
      * client and verifies the mapped Xfce windows + zone framebuffer itself. */
     int xst = 0;
-    for (int wi = 0; wi < 2000; wi++) {
+    int xfce_ready = 0;
+    long dbase = 0;
+    for (int wi = 0; wi < 4500; wi++) {
       if (waitpid(cp, &xst, WNOHANG) == cp) break;
+      int df = open("/tmp/demo.out", O_RDONLY);
+      if (df >= 0) {
+        char db[8192]; ssize_t dn = pread(df, db, sizeof db - 1, dbase); close(df);
+        if (dn > 0) {
+          db[dn] = 0;
+          printf("XLAUNCH_DEMOOUT %s", db);
+          fflush(stdout);
+          dbase += dn;
+          if (strstr(db, "KEEP_READY")) { xfce_ready = 1; break; }
+        }
+      }
       msleep(200);
     }
+    if (xfce_ready && getenv("X11_KEEP")) {
+      /* Keep the verified Xfce desktop (and the painted test window) mapped
+       * for the host scanout switcher; echo the check log and stay until the
+       * VM is stopped by the host. */
+      {
+        int df = open("/tmp/demo.out", O_RDONLY);
+        if (df >= 0) { char b[512]; ssize_t n; printf("XLAUNCH_DEMOOUT_BEGIN\n"); while ((n = read(df, b, sizeof b)) > 0) { if (write(1, b, n) < 0) break; } close(df); printf("\nXLAUNCH_DEMOOUT_END\n"); }
+      }
+      if (getenv("XLAUNCH_ECHO_LOGS")) {
+        const char *lfs[] = { "/tmp/panel.out", "/tmp/desktop.out", "/tmp/thunar.out", "/tmp/terminal.out", "/tmp/wm.out", "/tmp/xfconfd.log", NULL };
+        for (int li = 0; lfs[li]; li++) {
+          int lf = open(lfs[li], O_RDONLY);
+          if (lf < 0) continue;
+          char b[512]; ssize_t n; int tot = 0;
+          printf("XLAUNCH_LOG %s BEGIN\n", lfs[li]);
+          while ((n = read(lf, b, sizeof b)) > 0 && tot < 800) { if (write(1, b, n) < 0) break; tot += (int)n; }
+          close(lf);
+          printf("\nXLAUNCH_LOG %s END\n", lfs[li]);
+        }
+      }
+      printf("XLAUNCH_KEEP_READY z=%s\n", getenv("ZONE_ID") ? getenv("ZONE_ID") : "?");
+      fflush(stdout);
+      for (;;) msleep(1000);
+    }
     printf("XLAUNCH_XFCE_CLIENT_DONE st=%d\n", xst);
+    {
+      int rf = open("/tmp/xfce_result.txt", O_RDONLY);
+      if (rf >= 0) { char b[256]; ssize_t n = read(rf, b, sizeof b - 1); close(rf); if (n > 0) { b[n] = 0; printf("XLAUNCH_XFCE_RESULT %s", b); } }
+      else printf("XLAUNCH_XFCE_RESULT (missing)\n");
+    }
     {
       int df = open("/tmp/demo.out", O_RDONLY);
       if (df >= 0) { char b[4096]; ssize_t n; printf("XLAUNCH_DEMOOUT_BEGIN\n"); while ((n = read(df, b, sizeof b)) > 0) { if (write(1, b, n) < 0) break; } close(df); printf("\nXLAUNCH_DEMOOUT_END\n"); }
