@@ -145,20 +145,46 @@ int main(void) {
     printf("SPAWN i3=%d t=%ld\n", (int)sp, now_ms() - g_t0); fflush(stdout);
     { int wc = wait_class(d, "i3bar", 60); printf("DESK_STAGE i3bar=%d t=%ld\n", wc, now_ms() - g_t0); fflush(stdout); }
   } else if (strcmp(sess, "mate") == 0) {
-    char *sa[] = { "/usr/bin/mate-session", NULL };
-    pid_t sp = spawn("/usr/bin/mate-session", sa, "/tmp/wm.out"); add_pid_named(sp, "mate-session");
-    printf("SPAWN mate-session=%d t=%ld\n", (int)sp, now_ms() - g_t0); fflush(stdout);
-    { int wc = wait_class(d, "Marco", 90); printf("DESK_STAGE marco=%d t=%ld\n", wc, now_ms() - g_t0); fflush(stdout); }
+    /* Start the real MATE components directly (mate-session itself refuses to
+     * run without logind/ConsoleKit/GSettings): marco (WM) + mate-panel +
+     * caja (file manager) + mate-terminal. */
+    char *wm_argv[] = { "/usr/bin/marco", "--replace", NULL };
+    pid_t sp = spawn("/usr/bin/marco", wm_argv, "/tmp/wm.out"); add_pid_named(sp, "marco");
+    printf("SPAWN marco=%d t=%ld\n", (int)sp, now_ms() - g_t0); fflush(stdout);
+    { int wc = wait_class(d, "Marco", 60); printf("DESK_STAGE marco=%d t=%ld\n", wc, now_ms() - g_t0); fflush(stdout); }
+    char *pa[] = { "/usr/bin/mate-panel", NULL };
+    sp = spawn("/usr/bin/mate-panel", pa, "/tmp/panel.out"); add_pid_named(sp, "panel");
+    char *ca[] = { "/usr/bin/caja", "/", NULL };
+    sp = spawn("/usr/bin/caja", ca, "/tmp/desktop.out"); add_pid_named(sp, "caja");
+    char *ta[] = { "/usr/bin/mate-terminal", NULL };
+    sp = spawn("/usr/bin/mate-terminal", ta, "/tmp/terminal.out"); add_pid_named(sp, "terminal");
+    printf("SPAWN mate-components t=%ld\n", now_ms() - g_t0); fflush(stdout);
   } else if (strcmp(sess, "lxqt") == 0) {
-    char *sa[] = { "/usr/bin/startlxqt", NULL };
-    pid_t sp = spawn("/usr/bin/startlxqt", sa, "/tmp/wm.out"); add_pid_named(sp, "lxqt");
-    printf("SPAWN startlxqt=%d t=%ld\n", (int)sp, now_ms() - g_t0); fflush(stdout);
-    { int wc = wait_class(d, "lxqt-panel", 90); printf("DESK_STAGE lxqt-panel=%d t=%ld\n", wc, now_ms() - g_t0); fflush(stdout); }
+    /* LXQt components directly: openbox (WM) + lxqt-panel + pcmanfm-qt +
+     * qterminal (lxqt-session waits on session-manager services). */
+    char *wm_argv[] = { "/usr/bin/openbox", "--sm-disable", NULL };
+    pid_t sp = spawn("/usr/bin/openbox", wm_argv, "/tmp/wm.out"); add_pid_named(sp, "openbox");
+    printf("SPAWN openbox=%d t=%ld\n", (int)sp, now_ms() - g_t0); fflush(stdout);
+    { int wc = wait_class(d, "openbox", 30); printf("DESK_STAGE openbox=%d t=%ld\n", wc, now_ms() - g_t0); fflush(stdout); }
+    char *pa[] = { "/usr/bin/lxqt-panel", NULL };
+    sp = spawn("/usr/bin/lxqt-panel", pa, "/tmp/panel.out"); add_pid_named(sp, "panel");
+    char *ca[] = { "/usr/bin/pcmanfm-qt", "/", NULL };
+    sp = spawn("/usr/bin/pcmanfm-qt", ca, "/tmp/desktop.out"); add_pid_named(sp, "pcmanfm-qt");
+    char *ta[] = { "/usr/bin/qterminal", NULL };
+    sp = spawn("/usr/bin/qterminal", ta, "/tmp/terminal.out"); add_pid_named(sp, "qterminal");
+    printf("SPAWN lxqt-components t=%ld\n", now_ms() - g_t0); fflush(stdout);
   } else if (strcmp(sess, "cinnamon") == 0) {
-    char *sa[] = { "/usr/bin/cinnamon-session", NULL };
-    pid_t sp = spawn("/usr/bin/cinnamon-session", sa, "/tmp/wm.out"); add_pid_named(sp, "cinnamon-session");
-    printf("SPAWN cinnamon-session=%d t=%ld\n", (int)sp, now_ms() - g_t0); fflush(stdout);
-    { int wc = wait_class(d, "Cinnamon", 90); printf("DESK_STAGE cinnamon=%d t=%ld\n", wc, now_ms() - g_t0); fflush(stdout); }
+    /* Cinnamon components directly: muffin (WM) + cinnamon (panel/desktop) +
+     * nemo (file manager). */
+    char *wm_argv[] = { "/usr/bin/muffin", "--replace", NULL };
+    pid_t sp = spawn("/usr/bin/muffin", wm_argv, "/tmp/wm.out"); add_pid_named(sp, "muffin");
+    printf("SPAWN muffin=%d t=%ld\n", (int)sp, now_ms() - g_t0); fflush(stdout);
+    { int wc = wait_class(d, "Muffin", 60); printf("DESK_STAGE muffin=%d t=%ld\n", wc, now_ms() - g_t0); fflush(stdout); }
+    char *ca[] = { "/usr/bin/cinnamon", "--replace", NULL };
+    sp = spawn("/usr/bin/cinnamon", ca, "/tmp/panel.out"); add_pid_named(sp, "cinnamon");
+    char *na[] = { "/usr/bin/nemo", "/", NULL };
+    sp = spawn("/usr/bin/nemo", na, "/tmp/desktop.out"); add_pid_named(sp, "nemo");
+    printf("SPAWN cinnamon-components t=%ld\n", now_ms() - g_t0); fflush(stdout);
   } else {
     printf("DESK_LAUNCH_UNKNOWN_SESSION %s\n", sess); fflush(stdout);
   }

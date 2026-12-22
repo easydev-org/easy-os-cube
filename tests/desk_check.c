@@ -80,9 +80,9 @@ int main(void) {
   const char *need[5]; int nneed = 0;
   if (strcmp(sess, "xfce") == 0) { need[0]="xfce4-panel"; need[1]="Xfdesktop"; need[2]="Thunar"; need[3]="Xfce4-terminal"; need[4]="Xfwm4"; nneed = 5; }
   else if (strcmp(sess, "i3") == 0) { need[0]="i3bar"; nneed = 1; }
-  else if (strcmp(sess, "mate") == 0) { need[0]="mate-panel"; need[1]="Marco"; nneed = 2; }
-  else if (strcmp(sess, "lxqt") == 0) { need[0]="lxqt-panel"; nneed = 1; }
-  else if (strcmp(sess, "cinnamon") == 0) { need[0]="Cinnamon"; need[1]="Muffin"; nneed = 2; }
+  else if (strcmp(sess, "mate") == 0) { need[0]="mate-panel"; need[1]="Caja"; need[2]="Mate-terminal"; nneed = 3; }
+  else if (strcmp(sess, "lxqt") == 0) { need[0]="lxqt-panel"; need[1]="pcmanfm-qt"; need[2]="qterminal"; nneed = 3; }
+  else if (strcmp(sess, "cinnamon") == 0) { need[0]="cinnamon"; need[1]="Muffin"; need[2]="nemo"; nneed = 3; }
   else { need[0]="Xfwm4"; nneed = 1; }
   int got[5] = {0,0,0,0,0};
   int iter = 0;

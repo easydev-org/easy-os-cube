@@ -75,6 +75,7 @@ DESKTOPS = {
                  "usr/share/mime", "usr/share/glib-2.0/schemas", "usr/share/dbus-1",
                  "usr/share/X11/xkb", "usr/share/X11/locale", "usr/share/xkeyboard-config-2",
                  "usr/lib/locale", "usr/lib/gio/modules", "usr/share/zoneinfo/UTC"],
+        "etc": ["etc/labwc", "usr/share/doc/labwc"],
         "session": "labwc",
     },
     "mate": {
@@ -84,16 +85,17 @@ DESKTOPS = {
         "data": ["etc/fonts", "etc/xdg", "etc/dbus-1", "etc/passwd", "etc/group", "etc/machine-id",
                  "etc/os-release", "etc/nsswitch.conf", "etc/ld.so.conf", "etc/ld.so.conf.d",
                  "usr/share/xsessions", "usr/share/applications", "usr/share/icons/Adwaita",
-                 "usr/share/icons/hicolor", "usr/share/fonts", "usr/share/themes/Default",
-                 "usr/share/themes/Adwaita", "usr/share/mime", "usr/share/glib-2.0/schemas",
+                 "usr/share/icons/hicolor", "usr/share/fonts", "usr/share/themes",
+                 "usr/share/mime", "usr/share/glib-2.0/schemas",
                  "usr/share/dbus-1", "usr/share/X11/xkb", "usr/share/X11/locale",
                  "usr/share/xkeyboard-config-2", "usr/lib/locale", "usr/lib/gio/modules",
-                 "usr/lib/mate-settings-daemon", "usr/share/zoneinfo/UTC"],
+                 "usr/lib/mate-settings-daemon", "usr/share/zoneinfo/UTC",
+                 "usr/share/mate-panel", "usr/share/caja", "usr/share/marco", "usr/share/mate"],
         "session": "mate",
     },
     "lxqt": {
         "bins": ["usr/lib/Xorg", "usr/bin/startlxqt", "usr/bin/lxqt-session", "usr/bin/openbox",
-                 "usr/bin/pcmanfm-qt", "usr/bin/qterminal", "usr/bin/lxqt-panel",
+                 "usr/bin/pcmanfm-qt", "usr/bin/qterminal", "usr/bin/lxqt-panel", "usr/bin/mkdir",
                  "usr/bin/dbus-daemon", "usr/bin/dbus-run-session", "usr/bin/dbus-launch",
                  "usr/bin/xkbcomp", "usr/bin/bash", "usr/bin/env", "usr/bin/true"],
         "data": ["etc/fonts", "etc/xdg", "etc/dbus-1", "etc/passwd", "etc/group", "etc/machine-id",
@@ -107,6 +109,7 @@ DESKTOPS = {
     },
     "cinnamon": {
         "bins": ["usr/lib/Xorg", "usr/bin/cinnamon-session", "usr/bin/cinnamon", "usr/bin/cinnamon-settings-daemon",
+                 "usr/lib/cinnamon-session/cinnamon-session-binary",
                  "usr/bin/muffin", "usr/bin/nemo", "usr/bin/cinnamon-launcher",
                  "usr/bin/dbus-daemon", "usr/bin/dbus-run-session", "usr/bin/dbus-launch",
                  "usr/bin/xkbcomp", "usr/bin/bash", "usr/bin/env", "usr/bin/true"],
@@ -302,6 +305,28 @@ while True:
     if not new:
         break
 
+# gvfs daemons (dbus-activated by gio modules): /usr/lib/gvfsd* + libs
+for n in os.listdir(os.path.join(src, "usr/lib")):
+    if n.startswith("gvfsd") and os.path.isfile(os.path.join(src, "usr/lib", n)):
+        copy_file(os.path.realpath(os.path.join(src, "usr/lib", n)))
+        libs |= ldd_libs("/usr/lib/" + n)
+
+# Qt6 plugin tree (the xcb platform plugin is dlopen()ed by Qt apps; without
+# it Qt aborts in QGuiApplication). Also libqtxdg/qt6 data dirs.
+qt6 = os.path.join(src, "usr/lib/qt6")
+if os.path.isdir(qt6):
+    for root, dirs, files in os.walk(qt6):
+        rel = os.path.relpath(root, src)
+        for n in files:
+            p = os.path.join(root, n)
+            out = os.path.join(dst, rel, n)
+            os.makedirs(os.path.dirname(out), exist_ok=True)
+            if os.path.islink(p):
+                if not os.path.lexists(out):
+                    os.symlink(os.readlink(p), out)
+            elif os.path.isfile(p) and not os.path.exists(out):
+                shutil.copy2(p, out)
+
 # data trees
 for vp in cfg["data"]:
     copy_tree(vp)
@@ -358,18 +383,34 @@ for _round in range(12):
         break
     progress = False
     for lib in sorted(missing_libs):
-        for base in [src, "/tmp/archroot", gpk, os.path.join(src, "usr/lib")]:
-            for cand in [os.path.join(base, "usr/lib", lib), os.path.join(base, "usr/lib/x86_64-linux-gnu", lib), os.path.join(base, lib)]:
-                if os.path.exists(cand):
-                    real = os.path.realpath(cand)
-                    out = os.path.join(dst, "usr/lib", os.path.basename(lib))
-                    if not os.path.exists(out):
-                        shutil.copy2(real, out)
-                        progress = True
+        # search every lib dir of the source tree (usr/lib, usr/lib/gvfs, ...)
+        found = None
+        for root, dirs, files in os.walk(os.path.join(src, "usr")):
+            for cand_name in (lib, lib + ".so"):
+                cand = os.path.join(root, cand_name)
+                if os.path.isfile(cand):
+                    found = cand
                     break
-            else:
-                continue
-            break
+            if found:
+                break
+        if not found:
+            for base in ["/tmp/archroot", gpk]:
+                for cand in [os.path.join(base, "usr/lib", lib), os.path.join(base, "usr/lib/x86_64-linux-gnu", lib)]:
+                    if os.path.exists(cand):
+                        found = cand
+                        break
+                if found:
+                    break
+        if found:
+            real = os.path.realpath(found)
+            # keep the same relative lib subdir (e.g. usr/lib/gvfs/) so a module's
+            # $ORIGIN-relative dependency resolves.
+            rel = os.path.relpath(os.path.dirname(real), src)
+            out = os.path.join(dst, rel, os.path.basename(lib))
+            os.makedirs(os.path.dirname(out), exist_ok=True)
+            if not os.path.exists(out):
+                shutil.copy2(real, out)
+                progress = True
     if not progress:
         break
 
