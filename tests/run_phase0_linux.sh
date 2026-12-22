@@ -1,9 +1,15 @@
 #!/usr/bin/env bash
-# run_phase0_linux.sh — Phase 0 E2E on base-linux (native, no VM):
+# run_phase0_linux.sh — Phase 0 E2E on base-linux (native, no VM) [WIP, disabled]:
 #   builds imagefs_rs + a no-embed linuxserver for linux-gnu, packs an external
 #   Debian rootfs into CUBEIMG1, builds the launcher embedding both + the image,
 #   runs it and checks the guest command output.
 set -eu
+# WIP: base-linux is not a regression gate yet (see easy-os-easyrt issue #4).
+# Require an explicit opt-in so the native test is never used for regression.
+if [ "${EASY_BASELINUX_ALLOW_WIP:-0}" != "1" ]; then
+  echo "[phase0-linux] WIP: base-linux native test disabled (set EASY_BASELINUX_ALLOW_WIP=1 to run deliberately); use the VM regressions instead."
+  exit 0
+fi
 HERE="$(cd "$(dirname "$0")" && pwd)"
 S="$(cd "$HERE/.." && pwd)"
 # linuxserver lives in the unixulator repository (developed in parallel).
