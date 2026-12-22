@@ -101,13 +101,19 @@ wayland-scanner client-header "$S/tests/wlr-screencopy-unstable-v1.xml" "$OUT/wl
 wayland-scanner private-code "$S/tests/wlr-screencopy-unstable-v1.xml" "$OUT/wlr-screencopy-protocol.c"
 gcc -O2 -o "$OUT/wlscreencopy" "$S/tests/wlscreencopy.c" "$OUT/xdg-shell-protocol.c" "$OUT/wlr-screencopy-protocol.c" -I"$OUT" -lwayland-client
 gcc -O2 -o "$OUT/x11demo" "$S/tests/x11demo.c" -lXtst -lX11
-gcc -O2 -o "$OUT/x11_launcher" "$S/tests/x11_launcher.c"
+gcc -O2 -o "$OUT/x11_launcher" "$S/tests/x11_launcher.c" -Wl,--dynamic-linker=/lib64/ld-linux-x86-64.so.2
 
 echo "== packing the Arch rootfs (ARCH_ROOTFS)"
 ARCH_ROOTFS="${ARCH_ROOTFS:-/tmp/archtrim}"
 [ -d "$ARCH_ROOTFS" ] || { echo "ARCH_ROOTFS missing: $ARCH_ROOTFS"; exit 1; }
 ( cd "$ARCH_ROOTFS" && tar cf - --exclude=./sys --exclude=./proc --exclude=./dev --exclude=./tmp/.X11-unix --exclude=./tmp/xorg.log* . ) | ( cd "$OUT/rootfs" && tar xf - )
 mkdir -p "$OUT/rootfs/tmp" "$OUT/rootfs/etc/cube" "$OUT/rootfs/var/lib/xkb" "$OUT/rootfs/tmp/.X11-unix" "$OUT/rootfs/var/lib/dbus"
+cp "$OUT/x11_launcher" "$OUT/rootfs/tmp/x11_launcher"
+cp /tmp/archbin/desk_launch "$OUT/rootfs/tmp/desk_launch"
+cp /tmp/archbin/desk_check "$OUT/rootfs/tmp/desk_check"
+cp "$OUT/rootfs/tmp/desk_launch" "$OUT/rootfs/tmp/xfce_launch"
+cp "$OUT/rootfs/tmp/desk_check" "$OUT/rootfs/tmp/xfce_check"
+chmod 755 "$OUT/rootfs/tmp/x11_launcher" "$OUT/rootfs/tmp/desk_launch" "$OUT/rootfs/tmp/desk_check" "$OUT/rootfs/tmp/xfce_launch" "$OUT/rootfs/tmp/xfce_check"
 printf "/tmp/x11_launcher\0/tmp/xfce_check\0" > "$OUT/rootfs/etc/cube/cmd"
 printf "/\n" > "$OUT/rootfs/etc/cube/workdir"
 python3 "$S/tools/cubepack.py" "$OUT/rootfs" "$OUT/rootfs.img" | tail -1
@@ -119,6 +125,8 @@ out, s = sys.argv[1], sys.argv[2]
 src = open(os.path.join(s, "tests", "desktop_tty.rs")).read()
 import os as _os
 src = src.replace("@ZONES@", _os.environ.get("DESKTOP_ZONES", "abcde")).replace("@NZ@", str(len(_os.environ.get("DESKTOP_ZONES", "abcde"))))
+src = src.replace('b"X11_WM=/tmp/xfce_launch"', 'b"X11_WM=/tmp/desk_launch"')
+src = src.replace('b"XFCE_CHECK_TIMEOUT=420"', 'b"DESK_CHECK_TIMEOUT=420"')
 open(os.path.join(out, "launch.rs"), "w").write(src)
 PY
 # The launcher embeds its payloads via include_bytes!; point them at the build dir.

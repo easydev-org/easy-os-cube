@@ -337,7 +337,7 @@ int main(int argc, char **argv) {
     msleep(600);
   }
   char *cli_argv[] = { (char *)client, NULL };
-  if (getenv("X11_XFCE")) cli_argv[0] = "/tmp/xfce_check";
+  if (getenv("X11_XFCE")) cli_argv[0] = getenv("X11_CHECK") ? getenv("X11_CHECK") : "/tmp/xfce_check";
   pid_t cp = run(cli_argv);
   if (getenv("X11_XFCE")) {
     /* Real Xfce desktop stack E2E: xfce_launch (passed as X11_WM) started

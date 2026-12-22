@@ -1,0 +1,440 @@
+#!/usr/bin/env python3
+"""Prepare a trimmed Arch rootfs for easy-os-cube zone boot.
+
+Usage: arch_trim.py <src_rootfs> <dst_rootfs> <desktop>
+The source rootfs is a full Arch desktop image extracted with debugfs rdump.
+We keep: the real desktop binaries + all their shared-library closure, the Xorg
+server + fbdev/evdev drivers, the session's config/data (xkb, fonts, icons,
+themes, dbus, xfce/lxqt/mate/etc. data), and our zone helpers (x11_launcher,
+xfce_launch/xfce_check or the desktop's own session). Development headers, docs,
+man pages, locales other than C/C.utf8, and unrelated packages are dropped.
+"""
+import os, re, shutil, subprocess, sys
+
+src, dst, desktop = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2]), sys.argv[3]
+
+# Desktop-specific binaries and session command
+DESKTOPS = {
+    "xfce": {
+        "bins": ["usr/lib/Xorg", "usr/bin/xfwm4", "usr/bin/xfce4-panel", "usr/bin/xfdesktop",
+                 "usr/bin/thunar", "usr/bin/xfce4-terminal", "usr/bin/xfce4-session",
+                 "usr/bin/xfsettingsd", "usr/lib/xfce4/xfconf/xfconfd",
+                 "usr/lib/xfce4/panel/wrapper-2.0", "usr/bin/dbus-daemon", "usr/bin/dbus-run-session",
+                 "usr/bin/dbus-launch", "usr/bin/xkbcomp", "usr/bin/bash", "usr/bin/env", "usr/bin/true"],
+        "plugins": "usr/lib/xfce4/panel/plugins",
+        "data": ["etc/fonts", "etc/xdg/xfce4", "etc/xdg/menus", "etc/xdg/autostart", "etc/dbus-1",
+                 "etc/passwd", "etc/group", "etc/machine-id", "etc/os-release", "etc/nsswitch.conf",
+                 "etc/ld.so.conf", "etc/ld.so.conf.d", "etc/profile.d",
+                 "usr/share/xfce4", "usr/share/xsessions", "usr/share/applications",
+                 "usr/share/icons/Adwaita", "usr/share/icons/hicolor", "usr/share/icons/AdwaitaLegacy",
+                 "usr/share/fonts", "usr/share/themes/Default", "usr/share/themes/Adwaita",
+                 "usr/share/mime", "usr/share/glib-2.0/schemas", "usr/share/dbus-1",
+                 "usr/share/X11/xkb", "usr/share/X11/locale", "usr/share/xkeyboard-config-2",
+                 "usr/lib/locale", "usr/lib/gio/modules", "usr/lib/gtk-3.0", "usr/share/gtk-3.0",
+                 "usr/share/desktop-directories", "usr/lib/xfce4/panel", "usr/lib/xfce4/session",
+                 "usr/lib/xfce4/xfconf", "usr/lib/xfce4/notifyd", "usr/share/zoneinfo/UTC",
+                 "usr/share/xfwm4"],
+        "session": "xfce",
+    },
+    "i3": {
+        "bins": ["usr/lib/Xorg", "usr/bin/i3", "usr/bin/i3-msg", "usr/bin/i3bar", "usr/bin/i3status", "usr/bin/xterm",
+                 "usr/bin/dbus-daemon", "usr/bin/dbus-run-session", "usr/bin/dbus-launch",
+                 "usr/bin/xkbcomp", "usr/bin/bash", "usr/bin/env", "usr/bin/true"],
+        "data": ["etc/fonts", "etc/xdg", "etc/dbus-1", "etc/passwd", "etc/group", "etc/machine-id",
+                 "etc/os-release", "etc/nsswitch.conf", "etc/ld.so.conf", "etc/ld.so.conf.d",
+                 "usr/share/xsessions", "usr/share/applications", "usr/share/icons/Adwaita",
+                 "usr/share/icons/hicolor", "usr/share/fonts", "usr/share/themes/Default",
+                 "usr/share/mime", "usr/share/glib-2.0/schemas", "usr/share/dbus-1",
+                 "usr/share/X11/xkb", "usr/share/X11/locale", "usr/share/xkeyboard-config-2",
+                 "usr/lib/locale", "usr/lib/gio/modules", "usr/share/zoneinfo/UTC"],
+        "etc": ["etc/i3"],
+        "session": "i3",
+    },
+    "sway": {
+        "bins": ["usr/bin/sway", "usr/bin/swaymsg", "usr/bin/swaybar", "usr/bin/swaybg", "usr/bin/foot",
+                 "usr/bin/Xwayland", "usr/bin/dbus-daemon", "usr/bin/dbus-run-session", "usr/bin/dbus-launch",
+                 "usr/bin/bash", "usr/bin/env", "usr/bin/true"],
+        "data": ["etc/fonts", "etc/xdg", "etc/dbus-1", "etc/passwd", "etc/group", "etc/machine-id",
+                 "etc/os-release", "etc/nsswitch.conf", "etc/ld.so.conf", "etc/ld.so.conf.d",
+                 "usr/share/wayland-sessions", "usr/share/applications", "usr/share/icons/Adwaita",
+                 "usr/share/icons/hicolor", "usr/share/fonts", "usr/share/themes/Default",
+                 "usr/share/mime", "usr/share/glib-2.0/schemas", "usr/share/dbus-1",
+                 "usr/share/X11/xkb", "usr/share/X11/locale", "usr/share/xkeyboard-config-2",
+                 "usr/lib/locale", "usr/lib/gio/modules", "usr/share/zoneinfo/UTC"],
+        "etc": ["etc/sway"],
+        "session": "sway",
+    },
+    "labwc": {
+        "bins": ["usr/bin/labwc", "usr/bin/Xwayland", "usr/bin/foot", "usr/bin/swaybg",
+                 "usr/bin/dbus-daemon", "usr/bin/dbus-run-session", "usr/bin/dbus-launch",
+                 "usr/bin/bash", "usr/bin/env", "usr/bin/true"],
+        "data": ["etc/fonts", "etc/xdg", "etc/dbus-1", "etc/passwd", "etc/group", "etc/machine-id",
+                 "etc/os-release", "etc/nsswitch.conf", "etc/ld.so.conf", "etc/ld.so.conf.d",
+                 "usr/share/wayland-sessions", "usr/share/applications", "usr/share/icons/Adwaita",
+                 "usr/share/icons/hicolor", "usr/share/fonts", "usr/share/themes/Default",
+                 "usr/share/mime", "usr/share/glib-2.0/schemas", "usr/share/dbus-1",
+                 "usr/share/X11/xkb", "usr/share/X11/locale", "usr/share/xkeyboard-config-2",
+                 "usr/lib/locale", "usr/lib/gio/modules", "usr/share/zoneinfo/UTC"],
+        "session": "labwc",
+    },
+    "mate": {
+        "bins": ["usr/lib/Xorg", "usr/bin/mate-session", "usr/bin/marco", "usr/bin/mate-panel",
+                 "usr/bin/caja", "usr/bin/mate-terminal", "usr/bin/dbus-daemon", "usr/bin/dbus-run-session",
+                 "usr/bin/dbus-launch", "usr/bin/xkbcomp", "usr/bin/bash", "usr/bin/env", "usr/bin/true"],
+        "data": ["etc/fonts", "etc/xdg", "etc/dbus-1", "etc/passwd", "etc/group", "etc/machine-id",
+                 "etc/os-release", "etc/nsswitch.conf", "etc/ld.so.conf", "etc/ld.so.conf.d",
+                 "usr/share/xsessions", "usr/share/applications", "usr/share/icons/Adwaita",
+                 "usr/share/icons/hicolor", "usr/share/fonts", "usr/share/themes/Default",
+                 "usr/share/themes/Adwaita", "usr/share/mime", "usr/share/glib-2.0/schemas",
+                 "usr/share/dbus-1", "usr/share/X11/xkb", "usr/share/X11/locale",
+                 "usr/share/xkeyboard-config-2", "usr/lib/locale", "usr/lib/gio/modules",
+                 "usr/lib/mate-settings-daemon", "usr/share/zoneinfo/UTC"],
+        "session": "mate",
+    },
+    "lxqt": {
+        "bins": ["usr/lib/Xorg", "usr/bin/startlxqt", "usr/bin/lxqt-session", "usr/bin/openbox",
+                 "usr/bin/pcmanfm-qt", "usr/bin/qterminal", "usr/bin/lxqt-panel",
+                 "usr/bin/dbus-daemon", "usr/bin/dbus-run-session", "usr/bin/dbus-launch",
+                 "usr/bin/xkbcomp", "usr/bin/bash", "usr/bin/env", "usr/bin/true"],
+        "data": ["etc/fonts", "etc/xdg", "etc/dbus-1", "etc/passwd", "etc/group", "etc/machine-id",
+                 "etc/os-release", "etc/nsswitch.conf", "etc/ld.so.conf", "etc/ld.so.conf.d",
+                 "usr/share/xsessions", "usr/share/applications", "usr/share/icons/Adwaita",
+                 "usr/share/icons/hicolor", "usr/share/fonts", "usr/share/themes/Default",
+                 "usr/share/mime", "usr/share/glib-2.0/schemas", "usr/share/dbus-1",
+                 "usr/share/X11/xkb", "usr/share/X11/locale", "usr/share/xkeyboard-config-2",
+                 "usr/lib/locale", "usr/lib/gio/modules", "usr/share/zoneinfo/UTC"],
+        "session": "lxqt",
+    },
+    "cinnamon": {
+        "bins": ["usr/lib/Xorg", "usr/bin/cinnamon-session", "usr/bin/cinnamon", "usr/bin/cinnamon-settings-daemon",
+                 "usr/bin/muffin", "usr/bin/nemo", "usr/bin/cinnamon-launcher",
+                 "usr/bin/dbus-daemon", "usr/bin/dbus-run-session", "usr/bin/dbus-launch",
+                 "usr/bin/xkbcomp", "usr/bin/bash", "usr/bin/env", "usr/bin/true"],
+        "data": ["etc/fonts", "etc/xdg", "etc/dbus-1", "etc/passwd", "etc/group", "etc/machine-id",
+                 "etc/os-release", "etc/nsswitch.conf", "etc/ld.so.conf", "etc/ld.so.conf.d",
+                 "usr/share/xsessions", "usr/share/applications", "usr/share/icons/Adwaita",
+                 "usr/share/icons/hicolor", "usr/share/fonts", "usr/share/themes/Default",
+                 "usr/share/themes/Adwaita", "usr/share/mime", "usr/share/glib-2.0/schemas",
+                 "usr/share/dbus-1", "usr/share/X11/xkb", "usr/share/X11/locale",
+                 "usr/share/xkeyboard-config-2", "usr/lib/locale", "usr/lib/gio/modules",
+                 "usr/share/zoneinfo/UTC"],
+        "session": "cinnamon",
+    },
+}
+DEFAULT = {
+    "bins": ["usr/lib/Xorg", "usr/bin/dbus-daemon", "usr/bin/dbus-run-session", "usr/bin/dbus-launch",
+             "usr/bin/xkbcomp", "usr/bin/bash", "usr/bin/env", "usr/bin/true"],
+    "data": ["etc/fonts", "etc/xdg", "etc/dbus-1", "etc/passwd", "etc/group", "etc/machine-id",
+             "etc/os-release", "etc/nsswitch.conf", "etc/ld.so.conf", "etc/ld.so.conf.d",
+             "usr/share/xsessions", "usr/share/wayland-sessions", "usr/share/applications",
+             "usr/share/icons/Adwaita", "usr/share/icons/hicolor", "usr/share/fonts",
+             "usr/share/themes/Default", "usr/share/mime", "usr/share/glib-2.0/schemas",
+             "usr/share/dbus-1", "usr/share/X11/xkb", "usr/share/X11/locale",
+             "usr/share/xkeyboard-config-2", "usr/lib/locale", "usr/lib/gio/modules",
+             "usr/share/zoneinfo/UTC"],
+    "session": "generic",
+}
+cfg = DESKTOPS.get(desktop, DEFAULT)
+
+if os.path.exists(dst):
+    shutil.rmtree(dst)
+os.makedirs(dst)
+
+# Extra Arch packages fetched for Xorg fbdev/evdev drivers (must match xorg-server ABI)
+EXTRA_PKGS = os.environ.get("ARCH_EXTRA_PKGS", "/tmp/archpkgs")
+
+def resolve(vpath):
+    p = os.path.join(src, vpath.lstrip("/"))
+    if os.path.exists(p):
+        return os.path.realpath(p)
+    return None
+
+def copy_file(real):
+    if not real:
+        return
+    rel = os.path.relpath(real, src)
+    if rel.startswith(".."):
+        return
+    out = os.path.join(dst, rel)
+    os.makedirs(os.path.dirname(out), exist_ok=True)
+    if not os.path.exists(out):
+        shutil.copy2(real, out)
+
+def copy_tree(vpath):
+    sp = os.path.join(src, vpath.lstrip("/"))
+    if not os.path.lexists(sp):
+        return
+    dp = os.path.join(dst, vpath.lstrip("/"))
+    if os.path.islink(sp):
+        os.makedirs(os.path.dirname(dp), exist_ok=True)
+        if not os.path.lexists(dp):
+            os.symlink(os.readlink(sp), dp)
+        return
+    if os.path.isfile(sp):
+        copy_file(sp)
+        return
+    for root, dirs, files in os.walk(sp):
+        rel = os.path.relpath(root, src)
+        droot = os.path.join(dst, rel)
+        os.makedirs(droot, exist_ok=True)
+        for n in files:
+            p = os.path.join(root, n)
+            q = os.path.join(droot, n)
+            if os.path.islink(p):
+                if not os.path.lexists(q):
+                    os.symlink(os.readlink(p), q)
+            elif os.path.isfile(p):
+                if not os.path.exists(q):
+                    shutil.copy2(p, q)
+
+# symlink skeleton
+for lnk, tgt in [("bin", "usr/bin"), ("sbin", "usr/bin"), ("lib", "usr/lib"), ("lib64", "usr/lib")]:
+    os.symlink(tgt, os.path.join(dst, lnk))
+for d in ["etc", "tmp", "root", "var/lib/dbus", "var/lib/xkb", "var/tmp", "proc", "sys", "dev", "run",
+          "usr/bin", "usr/sbin", "usr/lib", "usr/lib/xorg/modules/drivers", "usr/lib/xorg/modules/input",
+          "usr/lib/xorg/modules/extensions", "usr/share", "opt", "home/vmuser"]:
+    os.makedirs(os.path.join(dst, d), exist_ok=True)
+
+# Xorg server and modules (Arch xorg-server 26.1 + ABI-matched fbdev/evdev drivers)
+for vp in ["usr/lib/Xorg", "usr/lib/xorg/protocol.txt"]:
+    real = resolve(vp)
+    if real:
+        copy_file(real)
+        if vp == "usr/lib/Xorg":
+            # the zone launcher execs /usr/lib/xorg/Xorg
+            out = os.path.join(dst, "usr/lib/xorg/Xorg")
+            os.makedirs(os.path.dirname(out), exist_ok=True)
+            shutil.copy2(real, out)
+        sp = os.path.join(src, vp.lstrip("/"))
+        dp = os.path.join(dst, vp.lstrip("/"))
+        if os.path.islink(sp) and not os.path.lexists(dp):
+            os.symlink(os.readlink(sp), dp)
+for moddir in ["usr/lib/xorg/modules", "usr/lib/xorg/modules/drivers", "usr/lib/xorg/modules/input",
+               "usr/lib/xorg/modules/extensions"]:
+    sp = os.path.join(src, moddir)
+    if os.path.isdir(sp):
+        for n in os.listdir(sp):
+            p = os.path.join(sp, n)
+            if os.path.isfile(p) and (n.endswith(".so") or n.endswith(".conf")):
+                copy_file(p)
+# The fetched xorg-server (xs) is the same release as the fetched fbdev/evdev
+# drivers; use its Xorg binary so the module ABI versions match the image.
+xs_xorg = os.path.join(EXTRA_PKGS, "xs/usr/lib/Xorg")
+if os.path.exists(xs_xorg):
+    for rel in ["usr/lib/Xorg", "usr/lib/xorg/Xorg"]:
+        out = os.path.join(dst, rel)
+        os.makedirs(os.path.dirname(out), exist_ok=True)
+        shutil.copy2(xs_xorg, out)
+
+# ABI-matched fbdev/evdev drivers from fetched Arch packages
+for pkgdir in [EXTRA_PKGS + "/x", EXTRA_PKGS + "/xs"]:
+    md = os.path.join(pkgdir, "usr/lib/xorg/modules")
+    if os.path.isdir(md):
+        for root, dirs, files in os.walk(md):
+            rel = os.path.relpath(root, pkgdir)
+            for n in files:
+                if n.endswith(".so"):
+                    out = os.path.join(dst, rel, n)
+                    os.makedirs(os.path.dirname(out), exist_ok=True)
+                    shutil.copy2(os.path.join(root, n), out)
+
+# needed binaries
+libs = set()
+missing = []
+def ldd_libs(rel_in_src):
+    try:
+        out = subprocess.check_output(["chroot", src, "/usr/bin/bash", "-c",
+                                       "LD_LIBRARY_PATH=/usr/lib ldd %s 2>&1 || true" % rel_in_src],
+                                      text=True, stderr=subprocess.DEVNULL)
+    except Exception:
+        return set()
+    s = set()
+    for line in out.splitlines():
+        m = re.search(r"=>\s+(/\S+)", line) or re.match(r"\s*(/\S+\.so\S*)", line)
+        if m and m.group(1).startswith("/"):
+            s.add(m.group(1))
+    return s
+
+for vp in cfg["bins"]:
+    real = resolve(vp)
+    if not real:
+        missing.append(vp)
+        continue
+    copy_file(real)
+    sp = os.path.join(src, vp.lstrip("/"))
+    dp = os.path.join(dst, vp.lstrip("/"))
+    if os.path.islink(sp) and not os.path.lexists(dp):
+        os.makedirs(os.path.dirname(dp), exist_ok=True)
+        os.symlink(os.readlink(sp), dp)
+    libs |= ldd_libs("/" + os.path.relpath(real, src))
+
+# desktop plugins (all .so in plugin dir)
+if cfg.get("plugins"):
+    sp = os.path.join(src, cfg["plugins"])
+    if os.path.isdir(sp):
+        for n in os.listdir(sp):
+            p = os.path.join(sp, n)
+            if os.path.isfile(p) and n.endswith(".so"):
+                copy_file(p)
+                libs |= ldd_libs("/" + os.path.relpath(os.path.realpath(p), src))
+
+# lib closure
+seen = set()
+while True:
+    new = set()
+    for l in libs:
+        if l in seen:
+            continue
+        seen.add(l)
+        real = resolve(l)
+        if not real:
+            real = resolve("/usr/lib/" + os.path.basename(l))
+        if not real:
+            continue
+        copy_file(real)
+        sp = os.path.join(src, l.lstrip("/"))
+        dp = os.path.join(dst, l.lstrip("/"))
+        if os.path.islink(sp) and not os.path.lexists(dp):
+            os.makedirs(os.path.dirname(dp), exist_ok=True)
+            os.symlink(os.readlink(sp), dp)
+        libs |= ldd_libs("/" + os.path.relpath(real, src))
+    libs |= new
+    if not new:
+        break
+
+# data trees
+for vp in cfg["data"]:
+    copy_tree(vp)
+# desktop config files under /etc (i3 config etc.)
+for vp in cfg.get("etc", []):
+    copy_tree(vp)
+
+# gdk-pixbuf 2.42 with built-in PNG/JPEG decoders (the Arch 2.44 routes PNG
+# through glycin, whose async-io worker threads fail under the zone ABI).
+gpk = os.environ.get("GPK242", "/tmp/gpk242/usr/lib/x86_64-linux-gnu")
+if os.path.isdir(gpk):
+    os.makedirs(os.path.join(dst, "usr/lib/gdk-pixbuf-2.0/2.10.0/loaders"), exist_ok=True)
+    for n in os.listdir(gpk):
+        if n.startswith("libgdk_pixbuf-2.0.so"):
+            shutil.copy2(os.path.join(gpk, n), os.path.join(dst, "usr/lib", n))
+    ld = os.path.join(gpk, "gdk-pixbuf-2.0/2.10.0/loaders")
+    for n in os.listdir(ld):
+        if n.endswith(".so"):
+            shutil.copy2(os.path.join(ld, n), os.path.join(dst, "usr/lib/gdk-pixbuf-2.0/2.10.0/loaders", n))
+    cache = os.path.join(gpk, "gdk-pixbuf-2.0/2.10.0/loaders.cache")
+    if os.path.exists(cache):
+        txt = open(cache).read().replace(gpk, "/usr/lib")
+        open(os.path.join(dst, "usr/lib/gdk-pixbuf-2.0/2.10.0/loaders.cache"), "w").write(txt)
+    # libjpeg8/tiff6/webp/gif needed by the 2.42 pixbuf
+    for n in ["libjpeg.so.8", "libjpeg.so.8.3.2", "libtiff.so.6", "libtiff.so.6.3.0",
+              "libwebp.so.7", "libwebp.so.7.2.0", "libgif.so.7", "libgif.so.7.2.0"]:
+        for base in [gpk, os.path.join(src, "usr/lib")]:
+            p = os.path.join(base, n)
+            if os.path.exists(p):
+                shutil.copy2(os.path.realpath(p), os.path.join(dst, "usr/lib", n))
+                break
+
+# Resolve dynamic-library dependencies of every shared object we shipped
+# (Xorg modules, gdk-pixbuf loaders, plugins): the bin closure above only
+# covers the executables, while dlopen()ed modules have their own NEEDED set.
+def dst_ldd_missing(so_rel):
+    # NOTE: ld.so --list exits non-zero when a library is missing, so do NOT use
+    # check_output (it would raise and hide the missing-library diagnostic).
+    out2 = subprocess.run(["chroot", dst, "/usr/lib/ld-linux-x86-64.so.2", "--list", "/" + so_rel],
+                          text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT).stdout
+    miss = [m.group(1) for m in re.finditer(r"^\s*(\S+)\s+=> not found", out2, re.M)]
+    miss += re.findall(r"error while loading shared libraries: ([^:]+):", out2)
+    return miss
+
+for _round in range(12):
+    missing_libs = set()
+    for root, dirs, files in os.walk(os.path.join(dst, "usr")):
+        for n in files:
+            if n.endswith(".so") or ".so." in n:
+                rel = os.path.relpath(os.path.join(root, n), dst)
+                for lib in dst_ldd_missing(rel):
+                    missing_libs.add(lib)
+    if not missing_libs:
+        break
+    progress = False
+    for lib in sorted(missing_libs):
+        for base in [src, "/tmp/archroot", gpk, os.path.join(src, "usr/lib")]:
+            for cand in [os.path.join(base, "usr/lib", lib), os.path.join(base, "usr/lib/x86_64-linux-gnu", lib), os.path.join(base, lib)]:
+                if os.path.exists(cand):
+                    real = os.path.realpath(cand)
+                    out = os.path.join(dst, "usr/lib", os.path.basename(lib))
+                    if not os.path.exists(out):
+                        shutil.copy2(real, out)
+                        progress = True
+                    break
+            else:
+                continue
+            break
+    if not progress:
+        break
+
+# /bin/sh -> bash (the Xorg xkbcomp/evdev helpers and session scripts use sh)
+shp = os.path.join(dst, "usr/bin/sh")
+if not os.path.lexists(shp) and os.path.exists(os.path.join(dst, "usr/bin/bash")):
+    os.symlink("bash", shp)
+
+# zone runtime helpers are added by the test (x11_launcher, xfce_launch/xfce_check)
+os.makedirs(os.path.join(dst, "etc/cube"), exist_ok=True)
+os.makedirs(os.path.join(dst, "var/lib/dbus"), exist_ok=True)
+os.makedirs(os.path.join(dst, "var/lib/xkb"), exist_ok=True)
+os.makedirs(os.path.join(dst, "tmp/.X11-unix"), exist_ok=True)
+os.makedirs(os.path.join(dst, "etc/fonts"), exist_ok=True)
+os.makedirs(os.path.join(dst, "etc/X11"), exist_ok=True)
+open(os.path.join(dst, "etc/fonts/fonts.conf"), "w").write(
+    '<?xml version="1.0"?>\n<!DOCTYPE fontconfig SYSTEM "fonts.dtd">\n<fontconfig>\n'
+    '  <dir>/usr/share/fonts</dir>\n  <cachedir>/tmp/fontcache</cachedir>\n</fontconfig>\n')
+open(os.path.join(dst, "etc/X11/xorg.conf"), "w").write('''Section "Device"
+    Identifier "fb0"
+    Driver "fbdev"
+    Option "fbdev" "/dev/fb0"
+EndSection
+Section "Screen"
+    Identifier "screen0"
+    Device "fb0"
+    Monitor "mon0"
+    DefaultDepth 24
+    SubSection "Display"
+        Depth 24
+        Modes "1024x768"
+    EndSubSection
+EndSection
+Section "Monitor"
+    Identifier "mon0"
+    HorizSync 1-100
+    VertRefresh 1-100
+EndSection
+Section "InputDevice"
+    Identifier "kbd0"
+    Driver "evdev"
+    Option "Device" "/dev/input/event0"
+EndSection
+Section "InputDevice"
+    Identifier "mouse0"
+    Driver "evdev"
+    Option "Device" "/dev/input/event1"
+    Option "AccelerationScheme" "none"
+EndSection
+Section "ServerFlags"
+    Option "AutoAddDevices" "false"
+    Option "AutoEnableDevices" "false"
+EndSection
+Section "ServerLayout"
+    Identifier "layout0"
+    Screen "screen0"
+    InputDevice "mouse0" "CorePointer"
+    InputDevice "kbd0" "CoreKeyboard"
+EndSection
+''')
+import uuid
+mid = uuid.uuid4().hex + "\n"
+open(os.path.join(dst, "var/lib/dbus/machine-id"), "w").write(mid)
+open(os.path.join(dst, "etc/machine-id"), "w").write(mid)
+# desktop session command for our launcher
+open(os.path.join(dst, "etc/cube/desktop"), "w").write(cfg["session"] + "\n")
+print("missing:", missing)
+print("trimmed rootfs:", dst, "files:", sum(len(f) for _, _, f in os.walk(dst)))
