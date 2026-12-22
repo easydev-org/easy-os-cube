@@ -481,7 +481,80 @@ ls -la "$OUT/launch" "$OUT/rootfs.img" | awk '{print $5, $9}'
 
 echo "== running QEMU/KVM 1024x768 with 5 zones and capturing scanouts"
 LOG="$OUT/serial.log"
-if [ -n "$QEMU_HOST" ]; then
+if [ -z "$QEMU_HOST" ]; then
+  # Local (in-pod) run: the script already executes inside the QEMU host pod,
+  # so drive QEMU/QMP directly without kubectl round-trips.
+  QDIR="/tmp/qtest_$QTEST_ID"
+  mkdir -p "$QDIR" "$OUT/shots"
+  for p in $(pgrep -f "qemu-system-x86_64 .*$QDIR/" 2>/dev/null || true); do kill -9 "$p" 2>/dev/null || true; done
+  rm -f "$QDIR"/shot*.ppm "$QDIR"/serial.log "$QDIR"/qmp.sock
+  cp "$OUT/launch" "$QDIR/initrd"
+  cp "$KERNEL" "$QDIR/kernel"
+  cat > "$OUT/pod_run.sh" <<'POD'
+#!/bin/bash
+set -u
+QDIR="$1"; NSHOTS="$2"; EVERY="$3"; INNER="$4"; READY_WAIT="${5:-480}"
+cd "$QDIR"
+python3 - "$NSHOTS" "$EVERY" "$QDIR" "$READY_WAIT" > "$QDIR/qmp_driver.log" 2>&1 <<'PY' &
+import socket, time, os, sys, json
+nshots, every, qdir = int(sys.argv[1]), float(sys.argv[2]), sys.argv[3]
+sock = qdir + "/qmp.sock"
+for _ in range(300):
+    if os.path.exists(sock): break
+    time.sleep(0.2)
+s = socket.socket(socket.AF_UNIX); s.connect(sock)
+f = s.makefile("r")
+line = f.readline()
+def cmd(obj):
+    s.sendall((json.dumps(obj) + "\n").encode())
+    while True:
+        l = f.readline()
+        if not l: return {"error": "eof"}
+        try: o = json.loads(l)
+        except Exception: continue
+        if "return" in o or "error" in o: return o
+cmd({"execute": "qmp_capabilities"})
+t0 = time.time()
+READY_WAIT = int(sys.argv[4]) if len(sys.argv) > 4 else 480
+while time.time() - t0 < READY_WAIT:
+    try:
+        txt = open(qdir + "/serial.log", "rb").read().replace(b"\x00", b"")
+    except Exception:
+        txt = b""
+    if b"all_ready" in txt: break
+    time.sleep(1.0)
+print("capture start ready=%s t=%.1f" % (b"all_ready" in txt, time.time() - t0), flush=True)
+for i in range(nshots):
+    fn = "%s/shot%02d.ppm" % (qdir, i)
+    r = cmd({"execute": "screendump", "arguments": {"filename": fn, "format": "ppm"}})
+    print("shot", i, r, os.path.getsize(fn) if os.path.exists(fn) else -1, flush=True)
+    time.sleep(every)
+PY
+DRV=$!
+rm -f qmp.sock serial.log
+timeout "$INNER" qemu-system-x86_64 -machine microvm,accel=kvm -cpu host -smp 2 -m 3072M \
+  -display none -no-reboot -global virtio-mmio.force-legacy=false \
+  -device virtio-gpu-device,xres=1024,yres=768 \
+  -kernel "$QDIR/kernel" -initrd "$QDIR/initrd" \
+  -serial file:"$QDIR/serial.log" \
+  -qmp unix:"$QDIR/qmp.sock",server,nowait > "$QDIR/qemu.log" 2>&1 &
+QP=$!
+wait $DRV 2>/dev/null || true
+kill -9 $QP 2>/dev/null || true
+wait $QP 2>/dev/null || true
+POD
+  chmod +x "$OUT/pod_run.sh"
+  READY_WAIT="${READY_WAIT:-480}"
+  TOTAL=$(( READY_WAIT + 40 + SHOTS * 4 + 60 ))
+  timeout $(( TOTAL + 40 )) bash "$OUT/pod_run.sh" "$QDIR" "$SHOTS" "$SHOT_EVERY" "$TOTAL" "$READY_WAIT" > "$OUT/qmp_driver.log" 2>&1 || true
+  cp "$QDIR/qmp_driver.log" "$OUT/qmp_driver.pod.log" 2>/dev/null || true
+  cp "$QDIR/serial.log" "$LOG" 2>/dev/null || true
+  for i in $(seq 0 $((SHOTS - 1))); do
+    n=$(printf "shot%02d.ppm" "$i")
+    cp "$QDIR/$n" "$OUT/shots/$n" 2>/dev/null || true
+  done
+  tail -20 "$OUT/qmp_driver.pod.log" 2>/dev/null || true
+elif [ -n "$QEMU_HOST" ]; then
   # Direct pod run so QMP can be driven inside the pod.
   QDIR="/tmp/qtest_$QTEST_ID"
   timeout 30 kubectl -n sandbox exec "$QEMU_HOST" -- bash -c 'mkdir -p "$1"; for p in $(pgrep -f "qemu-system-x86_64 .*$1/" 2>/dev/null); do kill -9 "$p" 2>/dev/null; done; rm -f "$1"/shot*.ppm "$1"/serial.log "$1"/qmp.sock; true' -- "$QDIR" >/dev/null 2>&1 || true
