@@ -111,7 +111,7 @@ int main(void) {
   /* Wait until xfce_launch (running as the WM) has spawned the whole stack. */
   for (int w = 0; w < 1200; w++) {
     if (access("/tmp/xfce_ready", F_OK) == 0) break;
-    usleep(500000);
+    usleep(100000);
   }
   struct timespec t_start; clock_gettime(CLOCK_MONOTONIC, &t_start);
   int iter = 0;
@@ -127,7 +127,7 @@ int main(void) {
       else if (strcmp(wins[k].cls, "Xfwm4") == 0) have_xfwm = 1;
     }
     if (have_panel && have_thunar && have_term && have_desktop && have_xfwm) break;
-    if (iter % 20 == 0) {
+    if (iter % 10 == 0) {
       printf("XFCE_WAIT iter=%d t=%lds panel=%d desktop=%d thunar=%d terminal=%d xfwm4=%d\n",
              iter, elapsed_secs(t_start), have_panel, have_desktop, have_thunar, have_term, have_xfwm);
       /* one-line dump of all classed windows (mapped or not) so the progress
@@ -135,7 +135,7 @@ int main(void) {
       printf("XFCE_WINS");
       for (int k = 0; k < nwins; k++) printf(" %s:%dx%d", wins[k].cls, wins[k].w, wins[k].h);
       printf("\n");
-      if (iter == 20 || iter == 100) {
+      if (iter == 10 || iter == 100) {
         const char *lfs[] = { "/tmp/desktop.out", "/tmp/thunar.out", "/tmp/terminal.out", NULL };
         for (int li = 0; lfs[li]; li++) {
           int lf = open(lfs[li], O_RDONLY);
@@ -149,7 +149,7 @@ int main(void) {
     if (getenv("XFCE_CHECK_TIMEOUT")) limit_s = atol(getenv("XFCE_CHECK_TIMEOUT"));
     if (elapsed_secs(t_start) > limit_s) break;
     iter++;
-    usleep(3000000);
+    usleep(300000);
   }
   for (int k = 0; k < nwins; k++)
     printf("XFCE_WIN name=%s mapped=%d w=%d h=%d\n", wins[k].cls, wins[k].mapped, wins[k].w, wins[k].h);

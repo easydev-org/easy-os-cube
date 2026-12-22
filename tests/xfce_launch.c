@@ -19,6 +19,8 @@
 #include <X11/Xutil.h>
 
 static void msleep(int ms) { struct timespec ts = { ms / 1000, (long)(ms % 1000) * 1000000L }; nanosleep(&ts, NULL); }
+static long now_ms(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return ts.tv_sec * 1000L + ts.tv_nsec / 1000000L; }
+static long g_t0;
 
 static int ignore_x_error(Display *d, XErrorEvent *e) { (void)d; (void)e; return 0; }
 
@@ -50,12 +52,12 @@ static int have_class(Display *d, Window w, const char *cls, int depth) {
 static int wait_class(Display *d, const char *cls, int timeout_s) {
   if (!d) return 0;
   Window root = DefaultRootWindow(d);
-  /* Poll gently: the guest CPU is emulated and a tight X query loop would
-   * steal cycles from the GTK application we are waiting for. */
-  for (int i = 0; i < timeout_s / 3; i++) {
+  /* Poll at 200 ms so a component that is already mapped is not held back by
+   * a coarse sleep (the earlier 3 s poll added seconds to every cold start). */
+  for (int i = 0; i < timeout_s * 5; i++) {
     if (have_class(d, root, cls, 0)) return 1;
     while (XPending(d)) { XEvent ev; XNextEvent(d, &ev); }
-    sleep(3);
+    msleep(200);
   }
   return 0;
 }
@@ -82,6 +84,7 @@ static void cleanup_children(void) {
 static void on_term(int sig) { (void)sig; cleanup_children(); _exit(0); }
 
 int main(void) {
+  g_t0 = now_ms();
   setpgid(0, 0);
   signal(SIGTERM, on_term);
   signal(SIGINT, on_term);
@@ -107,34 +110,34 @@ int main(void) {
   setenv("GTK_THEME", "Adwaita", 1);
 
   char *dbus_argv[] = { "/usr/bin/dbus-daemon", "--session", "--address=unix:path=/tmp/xf-bus", "--nofork", NULL };
-  pid_t sp; sp = spawn("/usr/bin/dbus-daemon", dbus_argv, "/tmp/dbus.log"); add_pid_named(sp, "dbus"); printf("SPAWN dbus=%d\n", (int)sp);
+  pid_t sp; sp = spawn("/usr/bin/dbus-daemon", dbus_argv, "/tmp/dbus.log"); add_pid_named(sp, "dbus"); printf("SPAWN dbus=%d t=%ld\n", (int)sp, now_ms()-g_t0);
   msleep(500);
   char *xfconf_argv[] = { "/usr/lib/x86_64-linux-gnu/xfce4/xfconf/xfconfd", NULL };
-  sp = spawn("/usr/lib/x86_64-linux-gnu/xfce4/xfconf/xfconfd", xfconf_argv, "/tmp/xfconfd.log"); add_pid_named(sp, "xfconfd"); printf("SPAWN xfconfd=%d\n", (int)sp);
+  sp = spawn("/usr/lib/x86_64-linux-gnu/xfce4/xfconf/xfconfd", xfconf_argv, "/tmp/xfconfd.log"); add_pid_named(sp, "xfconfd"); printf("SPAWN xfconfd=%d t=%ld\n", (int)sp, now_ms()-g_t0);
   msleep(700);
   Display *d = NULL;
   for (int i = 0; i < 600 && !d; i++) { d = XOpenDisplay(":0"); if (!d) msleep(200); }
   if (d) XSetErrorHandler(ignore_x_error);
-  printf("XFCE_LAUNCH_DISPLAY=%d\n", d ? 1 : 0); fflush(stdout);
+  printf("XFCE_LAUNCH_DISPLAY=%d t=%ld\n", d ? 1 : 0, now_ms()-g_t0); fflush(stdout);
   /* Start each component and wait for its mapped window (bounded) so that a
    * slow-cold-start component never races the ones after it. */
   char *wm_argv[] = { "/usr/bin/xfwm4", "--replace", "--compositor=off", NULL };
-  sp = spawn("/usr/bin/xfwm4", wm_argv, "/tmp/wm.out"); add_pid_named(sp, "xfwm4"); printf("SPAWN xfwm4=%d\n", (int)sp); fflush(stdout);
-  printf("XFCE_STAGE xfwm4=%d\n", wait_class(d, "Xfwm4", 300)); fflush(stdout);
+  sp = spawn("/usr/bin/xfwm4", wm_argv, "/tmp/wm.out"); add_pid_named(sp, "xfwm4"); printf("SPAWN xfwm4=%d t=%ld\n", (int)sp, now_ms()-g_t0); fflush(stdout);
+  { int wc = wait_class(d, "Xfwm4", 300); printf("XFCE_STAGE xfwm4=%d t=%ld\n", wc, now_ms()-g_t0); fflush(stdout); }
   char *panel_argv[] = { "/usr/bin/xfce4-panel", NULL };
-  sp = spawn("/usr/bin/xfce4-panel", panel_argv, "/tmp/panel.out"); add_pid_named(sp, "panel"); printf("SPAWN panel=%d\n", (int)sp); fflush(stdout);
+  sp = spawn("/usr/bin/xfce4-panel", panel_argv, "/tmp/panel.out"); add_pid_named(sp, "panel"); printf("SPAWN panel=%d t=%ld\n", (int)sp, now_ms()-g_t0); fflush(stdout);
   char *desk_argv[] = { "/usr/bin/xfdesktop", NULL };
-  sp = spawn("/usr/bin/xfdesktop", desk_argv, "/tmp/desktop.out"); add_pid_named(sp, "xfdesktop"); printf("SPAWN xfdesktop=%d\n", (int)sp); fflush(stdout);
+  sp = spawn("/usr/bin/xfdesktop", desk_argv, "/tmp/desktop.out"); add_pid_named(sp, "xfdesktop"); printf("SPAWN xfdesktop=%d t=%ld\n", (int)sp, now_ms()-g_t0); fflush(stdout);
   char *thunar_argv[] = { "/usr/bin/thunar", "/", NULL };
-  sp = spawn("/usr/bin/thunar", thunar_argv, "/tmp/thunar.out"); add_pid_named(sp, "thunar"); printf("SPAWN thunar=%d\n", (int)sp); fflush(stdout);
+  sp = spawn("/usr/bin/thunar", thunar_argv, "/tmp/thunar.out"); add_pid_named(sp, "thunar"); printf("SPAWN thunar=%d t=%ld\n", (int)sp, now_ms()-g_t0); fflush(stdout);
   char *term_argv[] = { "/usr/bin/xfce4-terminal", "--title=Xfce Terminal", NULL };
-  sp = spawn("/usr/bin/xfce4-terminal", term_argv, "/tmp/terminal.out"); add_pid_named(sp, "terminal"); printf("SPAWN terminal=%d\n", (int)sp); fflush(stdout);
+  sp = spawn("/usr/bin/xfce4-terminal", term_argv, "/tmp/terminal.out"); add_pid_named(sp, "terminal"); printf("SPAWN terminal=%d t=%ld\n", (int)sp, now_ms()-g_t0); fflush(stdout);
   if (d) XCloseDisplay(d);
   /* Tell xfce_check the stack is launched (it waits for this file before
    * polling the X tree, so the two helpers do not compete for the emulated
    * CPU while the GTK apps cold-start). */
   { int f = open("/tmp/xfce_ready", O_WRONLY | O_CREAT | O_TRUNC, 0666); if (f >= 0) { if (write(f, "1\n", 2) < 0) {} close(f); } }
-  printf("XFCE_LAUNCH_STARTED n=%d\n", g_npids);
+  printf("XFCE_LAUNCH_STARTED n=%d t=%ld\n", g_npids, now_ms()-g_t0);
   fflush(stdout);
   /* Stay alive supervising the stack until killed (the zone launcher freezes
    * / terminates the whole process group). Report any child that exits so
