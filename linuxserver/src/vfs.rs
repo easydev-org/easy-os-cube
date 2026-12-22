@@ -73,14 +73,17 @@ impl FsClient {
     }
     fn stat(&self, path: &[u8]) -> Result<(u8, u64), i64> { self.stat_raw(path) }
     fn read(&self, path: &[u8], size: u64) -> Result<Vec<u8>, i64> {
+        self.read_at(path, 0, size as usize)
+    }
+    fn read_at(&self, path: &[u8], off: u64, len: usize) -> Result<Vec<u8>, i64> {
         let buf = fs_buf(e::fs::SESS_HDR + FS_CHUNK).ok_or(-28i64)?;
         let chunk = FS_CHUNK;
-        let mut out = alloc::vec![0u8; size as usize];
+        let mut out = alloc::vec![0u8; len];
         let mut done = 0usize;
-        while done < size as usize {
-            let want = core::cmp::min(chunk, size as usize - done);
+        while done < len {
+            let want = core::cmp::min(chunk, len - done);
             e::wr_cstr(buf.as_mut_slice(), 0, path);
-            let r = vfs_err(self.sess.call_buffer(OP_READ_AT, &[0, done as u64], buf));
+            let r = vfs_err(self.sess.call_buffer(OP_READ_AT, &[0, off + done as u64], buf));
             let n = r? as usize;
             if n == 0 { break; }
             let n = core::cmp::min(n, want);
@@ -123,6 +126,11 @@ struct NodeEnt {
     mode: u32,
     data: Vec<u8>,
     upper: bool,
+    /// Lower-layer file not yet loaded into `data` (static Linux binaries and
+    /// shared libraries are 1-50 MB each; loading them into the 64 MB heap on
+    /// first open exhausts it). `lazy_size` is the lower file size; reads go
+    /// straight to the fs server session, and the first write materialises.
+    lazy_size: u64,
 }
 
 enum Lower {
@@ -277,7 +285,9 @@ impl Vfs {
     fn lstat(&self, path: &[u8]) -> Result<(u8, u64, u32), i64> {
         if let Some(&i) = self.idx.get(path) {
             let n = &self.nodes[i];
-            return Ok((n.kind, if n.kind == KIND_FILE || n.kind == KIND_SYMLINK { n.data.len() as u64 } else { 0 }, n.mode));
+            let sz = if n.kind == KIND_FILE { if n.lazy_size != 0 { n.lazy_size } else { n.data.len() as u64 } }
+                     else if n.kind == KIND_SYMLINK { n.data.len() as u64 } else { 0 };
+            return Ok((n.kind, sz, n.mode));
         }
         let (k, sz) = self.lower_stat(path)?;
         let mode = match k {
@@ -353,16 +363,63 @@ impl Vfs {
 
     fn node_for_lower(&mut self, path: &[u8], kind: u8, size: u64) -> Result<usize, i64> {
         if let Some(&i) = self.idx.get(path) { return Ok(i); }
-        let data = if kind == KIND_FILE {
-            self.lower_read(path, size)?
+        let (data, lazy_size) = if kind == KIND_FILE {
+            if self.lower_is_session() {
+                // Defer the read: keep the lower session as backing. `data`
+                // stays empty and `lazy_size` records the lower file length.
+                (Vec::new(), size)
+            } else {
+                // Embedded (compile-time) lower: load eagerly as before.
+                (self.lower_read(path, size)?, 0)
+            }
         } else if kind == KIND_SYMLINK {
-            self.lower_readlink(path).unwrap_or_default()
-        } else { Vec::new() };
+            (self.lower_readlink(path).unwrap_or_default(), 0)
+        } else { (Vec::new(), 0) };
         let mode = match kind { KIND_DIR => 0o040755, KIND_SYMLINK => 0o120777, _ => 0o100755 };
         let i = self.nodes.len();
-        self.nodes.push(NodeEnt { path: path.to_vec(), kind, mode, data, upper: false });
+        self.nodes.push(NodeEnt { path: path.to_vec(), kind, mode, data, upper: false, lazy_size });
         self.idx.insert(path.to_vec(), i);
         Ok(i)
+    }
+    fn lower_is_session(&self) -> bool { matches!(self.lower, Lower::Session(_)) }
+    /// Read up to `len` bytes at `off` from node `i` (upper data or lazy lower).
+    fn read_at(&self, i: usize, off: usize, len: usize) -> Result<Vec<u8>, i64> {
+        let n = &self.nodes[i];
+        if n.kind != KIND_FILE { return Err(-21); }
+        if n.lazy_size == 0 && !n.data.is_empty() || n.upper {
+            let d = &n.data;
+            if off >= d.len() { return Ok(Vec::new()); }
+            let end = core::cmp::min(d.len(), off.saturating_add(len));
+            return Ok(d[off..end].to_vec());
+        }
+        // lazy lower file: read the requested chunk from the fs session
+        let size = n.lazy_size as usize;
+        if off >= size { return Ok(Vec::new()); }
+        let want = core::cmp::min(len, size - off);
+        match &self.lower {
+            Lower::Session(c) => c.read_at(&n.path, off as u64, want as usize),
+            _ => {
+                // Embedded lower was already loaded eagerly; fall back to data.
+                let d = &n.data;
+                if off >= d.len() { return Ok(Vec::new()); }
+                let end = core::cmp::min(d.len(), off.saturating_add(len));
+                Ok(d[off..end].to_vec())
+            }
+        }
+    }
+    /// Materialise a lazy lower file into `data` (e.g. before a write or when
+    /// the caller needs the whole content, such as loading an ELF image).
+    fn materialise(&mut self, i: usize) -> Result<(), i64> {
+        if self.nodes[i].lazy_size == 0 { return Ok(()); }
+        let size = self.nodes[i].lazy_size as usize;
+        let path = self.nodes[i].path.clone();
+        let data = match &self.lower {
+            Lower::Session(c) => c.read(&path, size as u64)?,
+            _ => Vec::new(),
+        };
+        self.nodes[i].data = data;
+        self.nodes[i].lazy_size = 0;
+        Ok(())
     }
     /// Materialise a loaded lower file node so that afterwards the server no
     /// longer needs its fs-server session for reads: the content lives in the
@@ -373,9 +430,21 @@ impl Vfs {
     fn ensure_upper(&mut self, i: usize) -> usize {
         if !self.nodes[i].upper {
             self.nodes[i].upper = true;
-            // A lower node promoted to upper shadows the lower entry.
         }
         i
+    }
+    /// Promote a node to the upper layer AND materialise its lower content so
+    /// callers can modify `nodes[i].data` in place.
+    fn upper_materialised(&mut self, i: usize) -> Result<usize, i64> {
+        self.ensure_upper(i);
+        if self.nodes[i].lazy_size != 0 { self.materialise(i)?; }
+        Ok(i)
+    }
+    /// Replace the node's content with `data` (promoting to upper).
+    fn set_upper_data(&mut self, i: usize, data: Vec<u8>) {
+        self.nodes[i].upper = true;
+        self.nodes[i].lazy_size = 0;
+        self.nodes[i].data = data;
     }
     fn create_upper(&mut self, path: &[u8], kind: u8, data: Vec<u8>, mode: u32) -> usize {
         self.whiteout.remove(path);
@@ -384,7 +453,7 @@ impl Vfs {
             return i;
         }
         let i = self.nodes.len();
-        self.nodes.push(NodeEnt { path: path.to_vec(), kind, mode, data, upper: true });
+        self.nodes.push(NodeEnt { path: path.to_vec(), kind, mode, data, upper: true, lazy_size: 0 });
         self.idx.insert(path.to_vec(), i);
         i
     }
@@ -468,9 +537,13 @@ impl Vfs {
         o
     }
     fn data_of(&self, idx: usize) -> &[u8] { &self.nodes[idx].data }
-    fn size_of(&self, idx: usize) -> u64 { self.nodes[idx].data.len() as u64 }
+    fn size_of(&self, idx: usize) -> u64 {
+        let n = &self.nodes[idx];
+        if n.lazy_size != 0 { n.lazy_size } else { n.data.len() as u64 }
+    }
     fn path_of(&self, idx: usize) -> &[u8] { &self.nodes[idx].path }
     fn kind_of(&self, idx: usize) -> u8 { self.nodes[idx].kind }
+    fn is_lazy(&self, idx: usize) -> bool { self.nodes[idx].lazy_size != 0 }
 }
 
 fn node_data(idx: usize) -> &'static [u8] {
@@ -523,6 +596,7 @@ fn fs_open(path: &[u8], flags: i32) -> Result<usize, i64> {
             if trunc && kind == KIND_FILE {
                 v.ensure_upper(i);
                 v.nodes[i].data.clear();
+                v.nodes[i].lazy_size = 0;
             } else if kind == KIND_FILE && (flags & 3) != 0 {
                 // Opening for write promotes a lower file into the upper layer.
                 v.ensure_upper(i);
@@ -741,6 +815,7 @@ fn fs_fstat(idx: usize, out: &mut [u8; 144]) -> Result<(), i64> {
     if idx >= v.nodes.len() { return Err(-9); }
     let n = &v.nodes[idx];
     let ino = path_ino(&n.path);
-    fill_stat_from(out, n.kind, n.data.len() as u64, ino, Some(n.mode));
+    let sz = if n.kind == KIND_FILE { if n.lazy_size != 0 { n.lazy_size } else { n.data.len() as u64 } } else { n.data.len() as u64 };
+    fill_stat_from(out, n.kind, sz, ino, Some(n.mode));
     Ok(())
 }

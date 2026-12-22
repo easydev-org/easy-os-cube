@@ -45,7 +45,7 @@ static int log_has(const char *needle, int *size_out) {
 static pid_t run(char *const argv[]) {
   pid_t p = fork();
   if (p == 0) {
-    if (strstr(argv[0], "x11demo") || strstr(argv[0], "x11multi") || strstr(argv[0], "wlscreencopy")) {
+    if (strstr(argv[0], "x11demo") || strstr(argv[0], "x11multi") || strstr(argv[0], "wlscreencopy") || strstr(argv[0], "xfce_check")) {
       int f = open("/tmp/demo.out", O_WRONLY|O_CREAT|O_TRUNC, 0666);
       if (f >= 0) { dup2(f, 1); dup2(f, 2); close(f); }
     }
@@ -334,12 +334,52 @@ int main(int argc, char **argv) {
     msleep(600);
   }
   char *cli_argv[] = { (char *)client, NULL };
+  if (getenv("X11_XFCE")) cli_argv[0] = "/tmp/xfce_check";
   pid_t cp = run(cli_argv);
+  if (getenv("X11_XFCE")) {
+    /* Real Xfce desktop stack E2E: xfce_launch (passed as X11_WM) started
+     * dbus/xfconfd/xfwm4/panel/xfdesktop/thunar/terminal; xfce_check is the
+     * client and verifies the mapped Xfce windows + zone framebuffer itself. */
+    int xst = 0;
+    for (int wi = 0; wi < 2000; wi++) {
+      if (waitpid(cp, &xst, WNOHANG) == cp) break;
+      msleep(200);
+    }
+    printf("XLAUNCH_XFCE_CLIENT_DONE st=%d\n", xst);
+    {
+      int df = open("/tmp/demo.out", O_RDONLY);
+      if (df >= 0) { char b[4096]; ssize_t n; printf("XLAUNCH_DEMOOUT_BEGIN\n"); while ((n = read(df, b, sizeof b)) > 0) { if (write(1, b, n) < 0) break; } close(df); printf("\nXLAUNCH_DEMOOUT_END\n"); }
+    }
+    if (getenv("XLAUNCH_ECHO_LOGS")) {
+      const char *lfs[] = { "/tmp/panel.out", "/tmp/desktop.out", "/tmp/thunar.out", "/tmp/terminal.out", "/tmp/wm.out", "/tmp/xfconfd.log", NULL };
+      for (int li = 0; lfs[li]; li++) {
+        int lf = open(lfs[li], O_RDONLY);
+        if (lf < 0) continue;
+        char b[512]; ssize_t n; int tot = 0;
+        printf("XLAUNCH_LOG %s BEGIN\n", lfs[li]);
+        while ((n = read(lf, b, sizeof b)) > 0 && tot < 800) { if (write(1, b, n) < 0) break; tot += (int)n; }
+        close(lf);
+        printf("\nXLAUNCH_LOG %s END\n", lfs[li]);
+      }
+    }
+    if (wmp > 0) {
+      int wst = 0;
+      int w_alive = waitpid(wmp, &wst, WNOHANG) == 0;
+      printf("XLAUNCH_WM_ALIVE=%d\n", w_alive);
+      if (w_alive) { kill(-wmp, SIGKILL); waitpid(wmp, &wst, 0); }
+      printf("XLAUNCH_WM_STATUS=%d\n", WIFEXITED(wst) ? WEXITSTATUS(wst) : -WTERMSIG(wst));
+    }
+    kill(xp, SIGKILL); waitpid(xp, NULL, 0);
+    printf("XLAUNCH_CLIENT_STATUS=%d t=%ldms\n", WIFEXITED(xst) ? WEXITSTATUS(xst) : -1, now_ms() - t0);
+    printf("XLAUNCH_DONE\n");
+    return (WIFEXITED(xst) && WEXITSTATUS(xst) == 0) ? 0 : 1;
+  }
   if (getenv("X11_KEEP")) {
     /* Persistent desktop mode: the client paints a full-screen zone colour and
      * stays mapped; the launcher keeps Xorg + WM + client alive for the host
      * scanout switcher (the host stops the whole VM when it is done). */
     int ready_printed = 0;
+    int keep_client_exit = 0;
     static char seen_demo[4096]; int seen_n = 0;
     int loop_n = 0;
     for (;;) {
@@ -371,6 +411,7 @@ int main(int argc, char **argv) {
       }
       if (waitpid(cp, &st0, WNOHANG) == cp) {
         printf("XLAUNCH_KEEP_CLIENT_EXIT z=%s st=%d\n", getenv("ZONE_ID") ? getenv("ZONE_ID") : "?", st0);
+        keep_client_exit = st0;
         break;
       }
       if (wmp > 0 && waitpid(wmp, &st0, WNOHANG) == wmp) {
@@ -389,6 +430,8 @@ int main(int argc, char **argv) {
     if (wmp > 0) { kill(wmp, SIGTERM); msleep(200); kill(wmp, SIGKILL); waitpid(wmp, NULL, 0); }
     kill(xp, SIGKILL); waitpid(xp, NULL, 0);
     printf("XLAUNCH_DONE\n");
+    if (getenv("X11_KEEP_EXIT_STATUS") && WIFEXITED(keep_client_exit))
+      return WEXITSTATUS(keep_client_exit);
     return 1;
   }
   if (getenv("X11_MULTI")) {
@@ -517,7 +560,7 @@ int main(int argc, char **argv) {
       }
       int pre_bg = fb_bg, pre_fg = fb_fg;
       if (wmp > 0) {
-        if (strstr(getenv("X11_WM") ? getenv("X11_WM") : "", "xfwm_launch")) kill(-wmp, SIGSTOP);
+        if ((strstr(getenv("X11_WM") ? getenv("X11_WM") : "", "xfwm_launch") || strstr(getenv("X11_WM") ? getenv("X11_WM") : "", "xfce_launch"))) kill(-wmp, SIGSTOP);
         else kill(wmp, SIGSTOP);
       }
       kill(xp, SIGSTOP);
@@ -562,7 +605,7 @@ int main(int argc, char **argv) {
     int w_alive = waitpid(wmp, &wst, WNOHANG) == 0;
     printf("XLAUNCH_WM_ALIVE=%d\n", w_alive);
     if (w_alive) {
-      if (strstr(wm, "xfwm_launch")) kill(-wmp, SIGKILL); else kill(wmp, SIGKILL);
+      if (strstr(wm, "xfwm_launch") || strstr(wm, "xfce_launch")) kill(-wmp, SIGKILL); else kill(wmp, SIGKILL);
       waitpid(wmp, &wst, 0);
     }
     printf("XLAUNCH_WM_STATUS=%d\n", WIFEXITED(wst) ? WEXITSTATUS(wst) : -WTERMSIG(wst));

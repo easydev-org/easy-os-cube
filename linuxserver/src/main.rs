@@ -949,14 +949,9 @@ fn ensure_pages(p: &mut Proc, va: u64, len: usize) {
                 let lo = core::cmp::max(qv, vaddr);
                 let hi = core::cmp::min(poff, vaddr + filesz);
                 if hi > lo {
-                    let fpos = off + (lo - vaddr);
+                    let fpos = (off + (lo - vaddr)) as usize;
                     let want = (hi - lo) as usize;
-                    let data: &[u8] = match idx { Some(i) => node_data(i), None => INIT_GUEST_ELF };
-                    let start = fpos as usize;
-                    if start < data.len() {
-                        let cnt = core::cmp::min(want, data.len() - start);
-                        frame_write(slots[k], (lo - qv) as usize, &data[start..start + cnt]);
-                    }
+                    copy_node_chunk_to_frame(idx, fpos, want, slots[k], (lo - qv) as usize);
                 }
             }
             p.pages.insert(qv, Page { slot: slots[k], objid: 0, cow: false, fb: false, shm: false });
@@ -1319,14 +1314,9 @@ fn populate_page(p: &mut Proc, page: u64) -> Option<usize> {
             let lo = core::cmp::max(page, vaddr);
             let hi = core::cmp::min(poff, vaddr + filesz);
             if hi > lo {
-                let fpos = off + (lo - vaddr);
+                let fpos = (off + (lo - vaddr)) as usize;
                 let want = (hi - lo) as usize;
-                let data: &[u8] = match idx { Some(i) => node_data(i), None => INIT_GUEST_ELF };
-                let start = fpos as usize;
-                if start < data.len() {
-                    let n = core::cmp::min(want, data.len() - start);
-                    frame_write(slot, (lo - page) as usize, &data[start..start + n]);
-                }
+                copy_node_chunk_to_frame(idx, fpos, want, slot, (lo - page) as usize);
             }
         }
     }
@@ -1741,8 +1731,41 @@ fn find_executable(path: &[u8]) -> Option<Option<usize>> {
 /// execve leaked megabytes and cost ~3-4 M cycles per exec.
 fn executable_slice(which: Option<usize>) -> &'static [u8] {
     match which {
-        Some(i) => node_data(i),
+        Some(i) => {
+            let v = vfs();
+            if v.is_lazy(i) { let _ = v.materialise(i); }
+            node_data(i)
+        }
         None => INIT_GUEST_ELF,
+    }
+}
+
+/// Read `want` bytes at file offset `fpos` from VFS node `idx` (lazy-safe) and
+/// write them to frame `slot` starting at frame offset `dst_off`. Keeps the
+/// ELF page paths from loading a whole lazily-backed rootfs file into the heap.
+fn copy_node_chunk_to_frame(idx: Option<usize>, fpos: usize, want: usize, slot: usize, dst_off: usize) {
+    match idx {
+        Some(i) => {
+            let v = vfs();
+            let mut done = 0usize;
+            while done < want {
+                let n = core::cmp::min(want - done, 65536);
+                match v.read_at(i, fpos + done, n) {
+                    Ok(chunk) if !chunk.is_empty() => {
+                        frame_write(slot, dst_off + done, &chunk);
+                        done += chunk.len();
+                        if chunk.len() < n { break; }
+                    }
+                    _ => break,
+                }
+            }
+        }
+        None => {
+            if fpos < INIT_GUEST_ELF.len() {
+                let cnt = core::cmp::min(want, INIT_GUEST_ELF.len() - fpos);
+                frame_write(slot, dst_off, &INIT_GUEST_ELF[fpos..fpos + cnt]);
+            }
+        }
     }
 }
 
@@ -2358,22 +2381,17 @@ fn proc_read(p: &mut Proc, fd: i32, ptr: u64, len: usize) -> i64 {
         let size = v.size_of(fdinfo.file);
         if fdinfo.pos as u64 >= size { return 0; }
         let n = core::cmp::min(len as u64, size - fdinfo.pos as u64) as usize;
-        // Copy in chunks through the VFS node's bytes (no whole-file clone).
+        // Copy in chunks through the VFS node's bytes (lazy lower files read
+        // straight from the fs session; no whole-file clone).
         let mut done = 0usize;
         while done < n {
-            let want = core::cmp::min(n - done, 8192);
-            let mut tmp = alloc::vec![0u8; want];
-            {
-                let v = vfs();
-                let d = v.data_of(fdinfo.file);
-                let start = fdinfo.pos + done;
-                if start >= d.len() { break; }
-                let c = core::cmp::min(want, d.len() - start);
-                tmp[..c].copy_from_slice(&d[start..start + c]);
-            }
-            let got = gwrite(p, ptr + done as u64, &tmp[..want]);
+            let want = core::cmp::min(n - done, 65536);
+            let start = fdinfo.pos + done;
+            let chunk = match vfs().read_at(fdinfo.file, start, want) { Ok(c) => c, Err(_) => break };
+            if chunk.is_empty() { break; }
+            let got = gwrite(p, ptr + done as u64, &chunk);
             done += got;
-            if got < want { break; }
+            if got < chunk.len() { break; }
         }
         if let Some(f) = p.fds.get_mut(&fd) { f.pos += done; }
         return done as i64;
@@ -2485,7 +2503,7 @@ fn proc_write(p: &mut Proc, fd: i32, ptr: u64, len: usize) -> i64 {
         let got = gread(p, ptr, &mut tmp);
         if got == 0 { return 0; }
         let v = vfs();
-        let i = v.ensure_upper(fdinfo.file);
+        let i = match v.upper_materialised(fdinfo.file) { Ok(i) => i, Err(_) => return -5 };
         let d = &mut v.nodes[i].data;
         let end = fdinfo.pos + got;
         if end > d.len() { d.resize(end, 0); }
@@ -2593,14 +2611,10 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                 else if off as u64 >= v.size_of(f.file) { ret = 0; }
                 else {
                     let n = core::cmp::min(len as u64, v.size_of(f.file) - off as u64) as usize;
-                    let mut tmp = alloc::vec![0u8; n];
-                    {
-                        let v = vfs();
-                        let data = v.data_of(f.file);
-                        let avail = core::cmp::min(n, data.len().saturating_sub(off));
-                        tmp[..avail].copy_from_slice(&data[off..off + avail]);
-                    }
-                    let written = gwrite(p, ptr, &tmp[..n]) as i64;
+                    let written = match vfs().read_at(f.file, off as usize, n) {
+                        Ok(tmp) => gwrite(p, ptr, &tmp) as i64,
+                        Err(_) => 0,
+                    };
                     ret = written;
                 }
             } else { ret = -9; }
@@ -2616,7 +2630,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                 let mut tmp = alloc::vec![0u8; len];
                 let got = gread(p, ptr, &mut tmp);
                 let v = vfs();
-                let i = v.ensure_upper(f.file);
+                let i = match v.upper_materialised(f.file) { Ok(i) => i, Err(e) => { ret = e; return Some(ret); } };
                 let d = &mut v.nodes[i].data;
                 let end = off + got;
                 if end > d.len() { d.resize(end, 0); }
@@ -3165,6 +3179,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             match v.resolve(&ap, false) {
                 Ok((arp, kind, sz, mode)) => {
                     let i = if let Some(&i) = v.idx.get(&arp) { i } else { match v.node_for_lower(&arp, kind, sz) { Ok(i) => i, Err(e) => { ret = e; return Some(ret); } } };
+                    let _ = v.materialise(i);
                     v.ensure_upper(i);
                     let data = v.nodes[i].data.clone();
                     let oldpath = v.nodes[i].path.clone();
@@ -3195,7 +3210,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             match v.resolve(&path, true) {
                 Ok((rp, KIND_FILE, sz, _)) => {
                     let i = match v.node_for_lower(&rp, KIND_FILE, sz) { Ok(i) => i, Err(e) => { ret = e; return Some(ret); } };
-                    let i = v.ensure_upper(i);
+                    let i = match v.upper_materialised(i) { Ok(i) => i, Err(e) => { ret = e; return Some(ret); } };
                     let n = a[1] as usize;
                     v.nodes[i].data.resize(n, 0);
                     ret = 0;
@@ -3216,7 +3231,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                     }
                 } else {
                     let v = vfs();
-                    let i = v.ensure_upper(f.file);
+                    let i = match v.upper_materialised(f.file) { Ok(i) => i, Err(e) => { ret = e; return Some(ret); } };
                     if n > (8 << 20) { ret = -27; }
                     else { v.nodes[i].data.resize(n, 0); ret = 0; }
                 }
@@ -3719,6 +3734,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             match v.resolve(&ap, false) {
                 Ok((arp, kind, sz, mode)) => {
                     let i = if let Some(&i) = v.idx.get(&arp) { i } else { match v.node_for_lower(&arp, kind, sz) { Ok(i) => i, Err(e) => { ret = e; return Some(ret); } } };
+                    let _ = v.materialise(i);
                     v.ensure_upper(i);
                     let data = v.nodes[i].data.clone();
                     let oldpath = v.nodes[i].path.clone();
@@ -3749,7 +3765,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             match v.resolve(&path, true) {
                 Ok((rp, KIND_FILE, sz, _)) => {
                     let i = match v.node_for_lower(&rp, KIND_FILE, sz) { Ok(i) => i, Err(e) => { ret = e; return Some(ret); } };
-                    let i = v.ensure_upper(i);
+                    let i = match v.upper_materialised(i) { Ok(i) => i, Err(e) => { ret = e; return Some(ret); } };
                     let n = a[1] as usize;
                     v.nodes[i].data.resize(n, 0);
                     ret = 0;
@@ -3762,7 +3778,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
             let fd = a[0] as i32;
             if let Some(f) = p.fds.get(&fd).copied() {
                 let v = vfs();
-                let i = v.ensure_upper(f.file);
+                let i = match v.upper_materialised(f.file) { Ok(i) => i, Err(e) => { ret = e; return Some(ret); } };
                 let n = a[1] as usize;
                 if n > (8 << 20) { ret = -27; }
                 else { v.nodes[i].data.resize(n, 0); ret = 0; }
@@ -4431,7 +4447,7 @@ fn do_syscall(procs: &mut Vec<Proc>, pi: usize, nr: u64, a: [u64; 6], w: &mut [u
                         Ok((rp, kind, sz, mode)) => {
                             if v.lstat(&np).is_ok() { ret = -17; }
                             else {
-                                let data = if kind == KIND_FILE { v.node_for_lower(&rp, kind, sz).ok().map(|i| v.data_of(i).to_vec()).unwrap_or_default() } else { Vec::new() };
+                                let data = if kind == KIND_FILE { v.node_for_lower(&rp, kind, sz).ok().map(|i| { let _ = v.materialise(i); v.data_of(i).to_vec() }).unwrap_or_default() } else { Vec::new() };
                                 v.create_upper(&np, kind, data, mode);
                                 ret = 0;
                             }
@@ -4650,6 +4666,7 @@ fn main() -> ! {
     }
     if let Some(i) = vfs_lookup_file(b"/etc/cube/cmd") {
         let v = vfs();
+        if v.is_lazy(i) { let _ = v.materialise(i); }
         let mut cur = Vec::new();
         let mut cfg_argv: Vec<Vec<u8>> = Vec::new();
         for &c in v.data_of(i) {
@@ -4661,6 +4678,7 @@ fn main() -> ! {
     }
     if let Some(i) = vfs_lookup_file(b"/etc/cube/env") {
         let v = vfs();
+        if v.is_lazy(i) { let _ = v.materialise(i); }
         let mut cur = Vec::new();
         for &c in v.data_of(i) {
             if c == 0 { if !cur.is_empty() { ev.push(core::mem::take(&mut cur)); } } else { cur.push(c); }
@@ -4732,6 +4750,7 @@ fn main() -> ! {
     let mut initial_cwd: Vec<u8> = b"/".to_vec();
     if let Some(i) = vfs_lookup_file(b"/etc/cube/workdir") {
         let v = vfs();
+        if v.is_lazy(i) { let _ = v.materialise(i); }
         let d = v.data_of(i).to_vec();
         let d: Vec<u8> = d.into_iter().take_while(|&c| c != 0 && c != b'\n').collect();
         if !d.is_empty() { initial_cwd = norm_path(b"/", &d); }
@@ -5737,14 +5756,9 @@ fn populate_window(p: &mut Proc, page: u64, win_pages: u64, vma: &Vma) -> bool {
                 let lo = core::cmp::max(va, vaddr);
                 let hi = core::cmp::min(poff, vaddr + filesz);
                 if hi > lo {
-                    let fpos = off + (lo - vaddr);
+                    let fpos = (off + (lo - vaddr)) as usize;
                     let want = (hi - lo) as usize;
-                    let data: &[u8] = match idx { Some(i) => node_data(i), None => INIT_GUEST_ELF };
-                    let start = fpos as usize;
-                    if start < data.len() {
-                        let cnt = core::cmp::min(want, data.len() - start);
-                        frame_write(slots[k], (lo - va) as usize, &data[start..start + cnt]);
-                    }
+                    copy_node_chunk_to_frame(idx, fpos, want, slots[k], (lo - va) as usize);
                 }
             }
             p.pages.insert(va, Page { slot: slots[k], objid: 0, cow: false, fb: false, shm: false });

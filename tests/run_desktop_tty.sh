@@ -192,7 +192,7 @@ for b in bins:
         ed.append(cand)
     env["LD_LIBRARY_PATH"] = ":".join(ed)
     try:
-        s = subprocess.check_output(["ldd", b], text=True, env=env)
+        s = subprocess.run(["ldd", b], text=True, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT).stdout
     except Exception:
         continue
     for l in s.splitlines():
@@ -280,6 +280,90 @@ cp -r /tmp/xfwm4root/usr/share/xfwm4/* "$OUT/rootfs/usr/share/xfwm4/" 2>/dev/nul
 copy_deps /tmp/xfwm4root/usr/bin/xfwm4 /tmp/xfwm4root/usr/lib/x86_64-linux-gnu/xfce4/xfconf/xfconfd /usr/bin/dbus-daemon >/dev/null
 gcc -O2 -o "$OUT/rootfs/tmp/xfwm_launch" "$S/tests/xfwm_launch.c"
 chmod 755 "$OUT/rootfs/tmp/xfwm_launch"
+
+# --- real Xfce desktop components (xfce4-panel, xfdesktop, thunar, terminal) ---
+# Packages are unpacked once into /tmp/xfcepack/root (apt: xfce4-panel,
+# xfce4-terminal, thunar, xfdesktop4, xfce4-settings, xfce4-appfinder and their
+# -so dependencies).
+if [ ! -x /tmp/xfcepack/root/usr/bin/xfce4-panel ]; then
+  mkdir -p /tmp/xfcepack/root && ( cd /tmp && mkdir -p xfce-debs && cd xfce-debs && \
+    apt-get download xfce4-panel xfce4-terminal thunar xfdesktop4 xfce4-settings xfce4-appfinder \
+      xfce4-power-manager xfce4-notifyd xfce4-screenshooter \
+      libxfce4panel-2.0-4 libxfce4util7 libxfce4ui-2-0 libxfce4windowing-0-0 libxfconf-0-3 \
+      libgtk-layer-shell0 libexo-2-0 libgarcon-1-0 libgarcon-gtk3-1-0 libnotify4 libthunarx-3-0 \
+      libutempter0 libxklavier16 libwnck-3-0 libdisplay-info3 \
+      libvte-2.91-0 libyaml-0-2 libexif12 libstartup-notification0 libpango-1.0-0 >/dev/null 2>&1; \
+    for d in *.deb; do dpkg-deb -x "$d" /tmp/xfcepack/root; done )
+fi
+[ -x /tmp/xfcepack/root/usr/bin/xfce4-panel ] || { echo "xfce packages not available"; exit 1; }
+mkdir -p "$OUT/rootfs/usr/bin" "$OUT/rootfs/usr/lib/x86_64-linux-gnu" "$OUT/rootfs/usr/share"
+for b in xfce4-panel thunar xfce4-terminal xfdesktop; do
+  cp "/tmp/xfcepack/root/usr/bin/$b" "$OUT/rootfs/usr/bin/$b"
+done
+cp -r /tmp/xfcepack/root/usr/lib/x86_64-linux-gnu/. "$OUT/rootfs/usr/lib/x86_64-linux-gnu/" 2>/dev/null || true
+cp -r /tmp/xfcepack/root/usr/share/xfce4 "$OUT/rootfs/usr/share/" 2>/dev/null || true
+cp -r /tmp/xfcepack/root/usr/share/icons/hicolor "$OUT/rootfs/usr/share/icons/" 2>/dev/null || true
+# Full Adwaita PNG icon theme (converted from the host theme; glycin decodes PNG
+# in-process because the zone runs with SNAP=1 and no bwrap sandbox).
+if [ -d /tmp/xfcehost/share/icons/Adwaita ]; then
+  mkdir -p "$OUT/rootfs/usr/share/icons"
+  cp -r /tmp/xfcehost/share/icons/Adwaita "$OUT/rootfs/usr/share/icons/" 2>/dev/null || true
+fi
+# shared-mime-info: gdk-pixbuf's glycin loader selects its decoder by MIME type,
+# which needs the compiled mime.cache (image/png, image/svg+xml, ...).
+mkdir -p "$OUT/rootfs/usr/share/mime"
+cp -r /usr/share/mime/* "$OUT/rootfs/usr/share/mime/" 2>/dev/null || true
+for b in xfce4-panel thunar xfce4-terminal xfdesktop; do
+  LD_LIBRARY_PATH="/tmp/xfcepack/root/usr/lib/x86_64-linux-gnu:/tmp/xfwm4root/usr/lib/x86_64-linux-gnu" \
+  python3 - "$OUT/rootfs" "/tmp/xfcepack/root/usr/bin/$b" <<'PYXF'
+import subprocess, re, os, shutil, sys
+dst, b = sys.argv[1], sys.argv[2]
+env = dict(os.environ)
+env["LD_LIBRARY_PATH"] = "/tmp/xfcepack/root/usr/lib/x86_64-linux-gnu:/tmp/xfwm4root/usr/lib/x86_64-linux-gnu"
+s = subprocess.run(["ldd", b], text=True, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT).stdout
+for l in s.splitlines():
+    m = re.search(r"=>\s+(/\S+)", l) or re.match(r"\s*(/\S+)", l)
+    if not m: continue
+    f = m.group(1)
+    # A path that names a library already copied into the guest is fine by
+    # basename (the guest layout differs from the host's). For libs the host
+    # resolves inside /tmp/xfcepack/root keep that path; otherwise look for the
+    # soname in /tmp/xfcepack/root first (so Arch-packaged libs win).
+    if f.startswith("/usr/lib/x86_64-linux-gnu/") and os.path.exists("/tmp/xfcepack/root" + f):
+        f = "/tmp/xfcepack/root" + f
+    if not os.path.exists(f): continue
+    f2 = f[len("/tmp/xfcepack/root"):] if f.startswith("/tmp/xfcepack/root/") else f
+    if f2.startswith("/lib64/"): out2 = os.path.join(dst, "usr/lib/x86_64-linux-gnu", os.path.basename(f2))
+    else: out2 = os.path.join(dst, f2.lstrip("/"))
+    if not os.path.exists(out2):
+        os.makedirs(os.path.dirname(out2), exist_ok=True)
+        try: shutil.copy2(f, out2)
+        except OSError: pass
+PYXF
+done
+# gdk-pixbuf loaders/PNG/SVG are already in XROOT's Ubuntu userland; make sure
+# the host's ubuntu gdk-pixbuf loaders dir exists in the guest too.
+[ -d /tmp/xfcepack/root/usr/lib/x86_64-linux-gnu/gdk-pixbuf-2.0 ] && \
+  cp -r /tmp/xfcepack/root/usr/lib/x86_64-linux-gnu/gdk-pixbuf-2.0 "$OUT/rootfs/usr/lib/x86_64-linux-gnu/" 2>/dev/null || true
+# gdk-pixbuf (Ubuntu 26.04) decodes PNG/JPEG/SVG via glycin: include the glycin
+# library, its loader binaries + config, and the host loaders.cache. The zone
+# sets SNAP=1 so glycin runs its loader in-process (no bwrap sandbox needed).
+mkdir -p "$OUT/rootfs/usr/libexec/glycin-loaders/2+" "$OUT/rootfs/usr/share/glycin-loaders/2+/conf.d" \
+         "$OUT/rootfs/usr/lib/x86_64-linux-gnu/gdk-pixbuf-2.0/2.10.0/loaders"
+cp /usr/lib/x86_64-linux-gnu/libglycin-2.so.0* "$OUT/rootfs/usr/lib/x86_64-linux-gnu/" 2>/dev/null || true
+cp /usr/libexec/glycin-loaders/2+/glycin-* "$OUT/rootfs/usr/libexec/glycin-loaders/2+/" 2>/dev/null || true
+cp /usr/share/glycin-loaders/2+/conf.d/*.conf "$OUT/rootfs/usr/share/glycin-loaders/2+/conf.d/" 2>/dev/null || true
+cp /usr/lib/x86_64-linux-gnu/gdk-pixbuf-2.0/2.10.0/loaders/*.so "$OUT/rootfs/usr/lib/x86_64-linux-gnu/gdk-pixbuf-2.0/2.10.0/loaders/" 2>/dev/null || true
+cp /usr/lib/x86_64-linux-gnu/gdk-pixbuf-2.0/2.10.0/loaders.cache "$OUT/rootfs/usr/lib/x86_64-linux-gnu/gdk-pixbuf-2.0/2.10.0/loaders.cache" 2>/dev/null || true
+for b in /usr/libexec/glycin-loaders/2+/glycin-image-rs /usr/libexec/glycin-loaders/2+/glycin-svg; do
+  copy_deps "$b" >/dev/null
+done
+for b in /usr/lib/x86_64-linux-gnu/libglycin-2.so.0; do copy_deps "$b" >/dev/null; done
+gcc -O2 -o "$OUT/rootfs/tmp/xfce_launch" "$S/tests/xfce_launch.c"
+chmod 755 "$OUT/rootfs/tmp/xfce_launch"
+gcc -O2 -o "$OUT/xfce_check" "$S/tests/xfce_check.c" -lX11
+cp "$OUT/xfce_check" "$OUT/rootfs/tmp/xfce_check"
+chmod 755 "$OUT/rootfs/tmp/xfce_check"
 
 # --- sway ---
 mkdir -p "$OUT/rootfs/etc/sway"
@@ -439,6 +523,7 @@ cols = {
     "c": (0xff00ff, 0x00ffff),
     "d": (0x00ffff, 0xffff00),
     "e": (0xffff00, 0x0000ff),
+    "f": (0xff8000, 0x0040ff),
 }
 files = sorted(glob.glob(os.path.join(shots_dir, "shot*.ppm")))
 if not files:

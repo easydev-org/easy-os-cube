@@ -49,6 +49,7 @@ fn zone_colors(z: u8) -> (u32, u32) {
         b'c' => (0xff00ff, 0x00ffff),
         b'd' => (0x00ffff, 0xffff00),
         b'e' => (0xffff00, 0x0000ff),
+        b'f' => (0xff8000, 0x0040ff),
         _ => (0xffffff, 0x000000),
     }
 }
@@ -88,6 +89,11 @@ fn zone_env(z: u8) -> &'static [&'static [u8]] {
             b"WAYLAND_CLIENT=/tmp/wlscreencopy", b"WAYLAND_KEEP=1",
             b"WAYLAND_SETMODE=--output HEADLESS-1 --custom-mode 1024x768",
             b"WL_BG=ffff00", b"WL_FG=0000ff",
+        ],
+        b'f' => &[
+            b"FB0_W=1024", b"FB0_H=768", b"ZONE_ID=f", b"X11_EVDEV=1",
+            b"X11_WM=/tmp/xfce_launch", b"X11_WM_ARGS=",
+            b"X11_XFCE=1", b"X11_BG=ff8000", b"X11_FG=0040ff", b"XLAUNCH_ECHO_LOGS=1",
         ],
         _ => &[],
     }
