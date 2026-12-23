@@ -22,7 +22,8 @@ def main():
     os.makedirs(work, exist_ok=True)
     zst = os.path.join(work, "arch.raw.zst")
     raw = os.path.join(work, "arch.raw")
-    if not os.path.exists(zst) or os.path.getsize(zst) < 1000000:
+    tok = None
+    if not os.path.exists(zst) or os.path.getsize(zst) < 1000000 or True:
         tok = json.load(get("https://ghcr.io/token?scope=repository:easydev-org/easyvm-microvm:pull&service=ghcr.io"))["token"]
         hdr = {"Authorization": "Bearer " + tok,
                "Accept": "application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json"}
@@ -31,17 +32,34 @@ def main():
             man = json.load(get("https://ghcr.io/v2/easydev-org/easyvm-microvm/manifests/" + man["manifests"][0]["digest"], hdr))
         layer = man["layers"][0]
         size = layer["size"]
-        print("downloading", tag, layer["digest"], size, flush=True)
-        with get("https://ghcr.io/v2/easydev-org/easyvm-microvm/blobs/" + layer["digest"], {"Authorization": "Bearer " + tok}, timeout=1800) as r, open(zst, "wb") as f:
-            n = 0
-            while True:
-                b = r.read(1 << 20)
-                if not b:
-                    break
-                f.write(b); n += len(b)
-                if n % (64 << 20) < (1 << 20):
-                    print("  %d/%d MiB" % (n >> 20, size >> 20), flush=True)
-        print("downloaded", n, flush=True)
+        # Resume a truncated download: if the partial blob is smaller than the
+        # manifest size, request the remaining bytes with an HTTP Range header.
+        for _try in range(120):
+            have = os.path.getsize(zst) if os.path.exists(zst) else 0
+            if have >= size:
+                break
+            hdr2 = {"Authorization": "Bearer " + tok}
+            if have > 0:
+                hdr2["Range"] = "bytes=%d-" % have
+                print("resuming", tag, "at", have, "/", size, flush=True)
+            else:
+                print("downloading", tag, layer["digest"], size, flush=True)
+            got = 0
+            try:
+                with get("https://ghcr.io/v2/easydev-org/easyvm-microvm/blobs/" + layer["digest"], hdr2, timeout=1800) as r, open(zst, "ab" if have > 0 else "wb") as f:
+                    while True:
+                        b = r.read(1 << 20)
+                        if not b:
+                            break
+                        f.write(b); got += len(b)
+                        n = have + got
+                        if n // (64 << 20) != (n - len(b)) // (64 << 20):
+                            print("  %d/%d MiB" % (n >> 20, size >> 20), flush=True)
+            except Exception as e:
+                print("download interrupted:", e, flush=True)
+            if os.path.getsize(zst) >= size:
+                break
+        print("downloaded", os.path.getsize(zst) if os.path.exists(zst) else 0, flush=True)
     if not os.path.exists(raw) or os.path.getsize(raw) < (1 << 30):
         print("decompressing", flush=True)
         subprocess.check_call(["/tmp/zstd/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2",

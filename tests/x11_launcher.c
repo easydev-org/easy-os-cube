@@ -100,7 +100,7 @@ int main(int argc, char **argv) {
      * labwc) and the Wayland client; no Xorg, no WM. */
     printf("XLAUNCH_START\n");
     const char *comp = getenv("WAYLAND_COMPOSITOR");
-    char *comp_argv[8]; int cn = 0;
+    char *comp_argv[32]; int cn = 0;
     /* A compositor whose path is a Python script (e.g. the qtile-wayland
      * wrapper) must be run through python3: script-path execs are not handled
      * correctly under the zone ABI. */
@@ -121,7 +121,7 @@ int main(int argc, char **argv) {
       static char cargs[256];
       strncpy(cargs, ca, sizeof cargs - 1); cargs[sizeof cargs - 1] = 0;
       char *tok = strtok(cargs, " ");
-      while (tok && cn < 7) { comp_argv[cn++] = tok; tok = strtok(NULL, " "); }
+      while (tok && cn < 31) { comp_argv[cn++] = tok; tok = strtok(NULL, " "); }
     }
     comp_argv[cn] = NULL;
     /* Create the runtime dir BEFORE starting the compositor (sway binds its
