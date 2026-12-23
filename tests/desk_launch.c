@@ -184,8 +184,10 @@ int main(void) {
     sp = spawn("/usr/bin/gnome-panel", pa, "/tmp/panel.out"); add_pid_named(sp, "gnome-panel");
     printf("SPAWN flashback-components t=%ld\n", now_ms() - g_t0); fflush(stdout);
   } else if (strcmp(sess, "enlightenment") == 0) {
-    char *ea[] = { "/usr/bin/enlightenment", NULL };
-    pid_t sp = spawn("/usr/bin/enlightenment", ea, "/tmp/wm.out"); add_pid_named(sp, "enlightenment");
+    /* enlightenment refuses to run directly: use the enlightenment_start
+     * launcher which sets up paths/env and execs the real binary. */
+    char *ea[] = { "/usr/bin/enlightenment_start", NULL };
+    pid_t sp = spawn("/usr/bin/enlightenment_start", ea, "/tmp/wm.out"); add_pid_named(sp, "enlightenment");
     printf("SPAWN enlightenment=%d t=%ld\n", (int)sp, now_ms() - g_t0); fflush(stdout);
     { int wc = wait_class(d, "Enlightenment", 60); printf("DESK_STAGE enlightenment=%d t=%ld\n", wc, now_ms() - g_t0); fflush(stdout); }
   } else if (strcmp(sess, "wayfire") == 0) {
@@ -201,8 +203,11 @@ int main(void) {
     mkdir("/root/.config", 0700); mkdir("/root/.config/qtile", 0700);
     { int f = open("/root/.config/qtile/config.py", O_WRONLY | O_CREAT | O_TRUNC, 0666);
       if (f >= 0) { const char *cfg = "from libqtile import bar, layout\nfrom libqtile.config import Screen\nfrom libqtile import qtile\nscreens = [Screen(top=bar.Bar([], 24))]\n"; if (write(f, cfg, strlen(cfg)) < 0) {} close(f); } }
-    /* /usr/bin/qtile is a python script wrapper: run it through python3. */
-    char *sa[] = { "/usr/bin/python3", "/usr/bin/qtile", "start", NULL };
+    /* /usr/bin/qtile is a python script wrapper. Run it through python3 via
+     * runpy with sys.argv set explicitly (running the script by path can
+     * corrupt argv under the zone ABI). */
+    char *sa[] = { "/usr/bin/python3", "-c",
+      "import sys, runpy; sys.argv=[\"/usr/bin/qtile\",\"start\"]; runpy.run_path(\"/usr/bin/qtile\", run_name=\"__main__\")", NULL };
     pid_t sp = spawn("/usr/bin/python3", sa, "/tmp/wm.out"); add_pid_named(sp, "qtile");
     printf("SPAWN qtile=%d t=%ld\n", (int)sp, now_ms() - g_t0); fflush(stdout);
     { int wc = wait_class(d, "qtile", 8); printf("DESK_STAGE qtile=%d t=%ld\n", wc, now_ms() - g_t0); fflush(stdout); }
