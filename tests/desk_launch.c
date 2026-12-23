@@ -64,8 +64,10 @@ static int wait_class(Display *d, const char *cls, int timeout_s) {
 static pid_t spawn(const char *path, char *const argv[], const char *log) {
   pid_t p = fork();
   if (p == 0) {
-    int f = open(log, O_WRONLY | O_CREAT | O_TRUNC, 0666);
-    if (f >= 0) { dup2(f, 1); dup2(f, 2); close(f); }
+    if (log) {
+      int f = open(log, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+      if (f >= 0) { dup2(f, 1); dup2(f, 2); close(f); }
+    }
     execv(path, argv);
     _exit(127);
   }
