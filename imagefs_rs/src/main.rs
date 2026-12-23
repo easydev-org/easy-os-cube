@@ -27,23 +27,96 @@ extern crate alloc;
 use easyrt as e;
 
 // ---- bump allocator over a static heap (imagefs only uses small path/symlink Vecs) ----
-// Many concurrent zones share one imagefs: each path lookup allocates a small
-// Vec that the bump allocator never reclaims, so keep a generous lazy BSS heap
-// (only touched pages are materialised).
+// A free-list allocator over a small static heap that grows on demand with
+// untyped-backed SharedRegion arenas (the same shape as linuxserver's common
+// allocator). A bump-only heap exhausted after enough path lookups from a
+// full desktop session (each walk allocates Vecs that are never reclaimed).
+const HEAP_SIZE: usize = 2 << 20;
+const HEAP_ARENA_PAGES: u64 = 4096; // 16 MiB growth arena
+#[repr(align(16))]
+struct HeapMem([u8; HEAP_SIZE]);
+static mut HEAP: HeapMem = HeapMem([0; HEAP_SIZE]);
+const HDR: usize = 16;
+#[repr(C)]
+struct Blk { size: usize, next: *mut Blk }
+static mut FREE_LIST: *mut Blk = core::ptr::null_mut();
+const MAX_ARENAS: usize = 64;
+static mut ARENAS: [usize; MAX_ARENAS] = [0; MAX_ARENAS];
+static mut ARENA_N: usize = 0;
+static LOCK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+fn lock() { while LOCK.swap(true, core::sync::atomic::Ordering::Acquire) { core::hint::spin_loop(); } }
+fn unlock() { LOCK.store(false, core::sync::atomic::Ordering::Release); }
+unsafe fn add_block(block: *mut u8, size: usize) {
+    let mut prev: *mut Blk = core::ptr::null_mut();
+    let mut cur = FREE_LIST;
+    while !cur.is_null() && (cur as usize) < (block as usize) { prev = cur; cur = (*cur).next; }
+    let nb = block as *mut Blk;
+    (*nb).size = size; (*nb).next = cur;
+    if prev.is_null() { FREE_LIST = nb; } else { (*prev).next = nb; }
+    if !cur.is_null() && (nb as usize) + (*nb).size == cur as usize {
+        (*nb).size += (*cur).size; (*nb).next = (*cur).next;
+    }
+    if !prev.is_null() && (prev as usize) + (*prev).size == nb as usize {
+        (*prev).size += (*nb).size; (*prev).next = (*nb).next;
+    }
+}
+unsafe fn grow() -> bool {
+    if ARENA_N >= MAX_ARENAS { return false; }
+    let rgn = match e::region_create_scatter(HEAP_ARENA_PAGES) { Some(r) => r, None => return false };
+    let va = match e::region_map(rgn) { Some(v) => v, None => return false };
+    ARENAS[ARENA_N] = rgn; ARENA_N += 1;
+    add_block(va as *mut u8, (HEAP_ARENA_PAGES as usize) * 4096);
+    true
+}
 struct Bump;
-static mut HEAP: [u8; 2 << 20] = [0; 2 << 20];
-static NEXT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 unsafe impl core::alloc::GlobalAlloc for Bump {
     unsafe fn alloc(&self, layout: core::alloc::Layout) -> *mut u8 {
         let base = core::ptr::addr_of_mut!(HEAP) as *mut u8;
-        let cur = NEXT.load(core::sync::atomic::Ordering::Relaxed);
-        let aligned = (cur + layout.align() - 1) & !(layout.align() - 1);
-        let end = aligned + layout.size();
-        if end > (2 << 20) { return core::ptr::null_mut(); }
-        NEXT.store(end, core::sync::atomic::Ordering::Relaxed);
-        base.add(aligned)
+        if FREE_LIST.is_null() { add_block(base, HEAP_SIZE); }
+        lock();
+        let size = (layout.size().max(1) + 15) & !15;
+        let align = if layout.align() < 16 { 16 } else { layout.align() };
+        for _ in 0..65 {
+            let mut prev: *mut Blk = core::ptr::null_mut();
+            let mut cur = FREE_LIST;
+            while !cur.is_null() {
+                let b = cur as usize;
+                let blk_size = (*cur).size;
+                let user = (b + HDR + align - 1) & !(align - 1);
+                let need_end = user + size;
+                if need_end <= b + blk_size {
+                    let next = (*cur).next;
+                    let rem = b + blk_size - need_end;
+                    let mut used = need_end - b;
+                    if rem >= 32 {
+                        let tail = need_end as *mut Blk;
+                        (*tail).size = rem; (*tail).next = next;
+                        if prev.is_null() { FREE_LIST = tail; } else { (*prev).next = tail; }
+                    } else {
+                        used = blk_size;
+                        if prev.is_null() { FREE_LIST = next; } else { (*prev).next = next; }
+                    }
+                    let h2 = (user - HDR) as *mut usize;
+                    *h2 = b; *(h2.add(1)) = used;
+                    unlock();
+                    return user as *mut u8;
+                }
+                prev = cur; cur = (*cur).next;
+            }
+            if !grow() { break; }
+        }
+        unlock();
+        core::ptr::null_mut()
     }
-    unsafe fn dealloc(&self, _p: *mut u8, _l: core::alloc::Layout) {}
+    unsafe fn dealloc(&self, p: *mut u8, _l: core::alloc::Layout) {
+        if p.is_null() { return; }
+        lock();
+        let h2 = p.sub(HDR) as *mut usize;
+        let block = *h2 as *mut u8;
+        let size = *h2.add(1);
+        if size >= 16 { add_block(block, size); }
+        unlock();
+    }
 }
 #[global_allocator]
 static ALLOC: Bump = Bump;

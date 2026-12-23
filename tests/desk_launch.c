@@ -173,6 +173,20 @@ int main(void) {
     char *ta[] = { "/usr/bin/qterminal", NULL };
     sp = spawn("/usr/bin/qterminal", ta, "/tmp/terminal.out"); add_pid_named(sp, "qterminal");
     printf("SPAWN lxqt-components t=%ld\n", now_ms() - g_t0); fflush(stdout);
+  } else if (strcmp(sess, "flashback") == 0) {
+    /* GNOME Flashback (X11): metacity (WM) + gnome-panel + nautilus. */
+    char *wm_argv[] = { "/usr/bin/metacity", "--replace", NULL };
+    pid_t sp = spawn("/usr/bin/metacity", wm_argv, "/tmp/wm.out"); add_pid_named(sp, "metacity");
+    printf("SPAWN metacity=%d t=%ld\n", (int)sp, now_ms() - g_t0); fflush(stdout);
+    { int wc = wait_class(d, "Metacity", 60); printf("DESK_STAGE metacity=%d t=%ld\n", wc, now_ms() - g_t0); fflush(stdout); }
+    char *pa[] = { "/usr/bin/gnome-panel", NULL };
+    sp = spawn("/usr/bin/gnome-panel", pa, "/tmp/panel.out"); add_pid_named(sp, "gnome-panel");
+    printf("SPAWN flashback-components t=%ld\n", now_ms() - g_t0); fflush(stdout);
+  } else if (strcmp(sess, "enlightenment") == 0) {
+    char *ea[] = { "/usr/bin/enlightenment", NULL };
+    pid_t sp = spawn("/usr/bin/enlightenment", ea, "/tmp/wm.out"); add_pid_named(sp, "enlightenment");
+    printf("SPAWN enlightenment=%d t=%ld\n", (int)sp, now_ms() - g_t0); fflush(stdout);
+    { int wc = wait_class(d, "Enlightenment", 60); printf("DESK_STAGE enlightenment=%d t=%ld\n", wc, now_ms() - g_t0); fflush(stdout); }
   } else if (strcmp(sess, "wayfire") == 0) {
     /* Wayfire refuses to run as root: drop to uid/gid 1000 first. */
     setgid(1000); setuid(1000);
@@ -215,11 +229,14 @@ int main(void) {
   for (;;) {
     int st = 0;
     pid_t p = waitpid(-1, &st, WNOHANG);
+    if (p < 0 && errno != ECHILD) { }
     if (p > 0) {
       const char *nm = "?";
       for (int i = 0; i < g_npids; i++) if (g_pids[i] == p) { nm = g_names[i]; g_pids[i] = -1; break; }
       printf("CHILD_EXIT name=%s pid=%d st=%d\n", nm, (int)p, st); fflush(stdout);
     }
+    /* keep the launcher (and thus the session) alive even if every child
+     * exited: the zone launcher kills this process group when it stops. */
     if (++tick % 30 == 0) {
       printf("DESK_ALIVE");
       for (int i = 0; i < g_npids; i++) { if (g_pids[i] <= 0) continue; printf(" %s=%d", g_names[i], kill(g_pids[i], 0) == 0 ? 1 : 0); }
