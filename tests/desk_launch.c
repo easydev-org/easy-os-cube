@@ -222,7 +222,8 @@ int main(void) {
     { int wc = wait_class(d, "qtile", 8); printf("DESK_STAGE qtile=%d t=%ld\n", wc, now_ms() - g_t0); fflush(stdout); }
   } else if (strcmp(sess, "cinnamon") == 0) {
     /* Cinnamon components directly: muffin (WM) + cinnamon (panel/desktop) +
-     * nemo (file manager). */
+     * nemo (file manager). (cinnamon-session needs the full session bus and
+     * helper services; direct startup is enough to bring up a real desktop.) */
     char *wm_argv[] = { "/usr/bin/muffin", "--replace", NULL };
     pid_t sp = spawn("/usr/bin/muffin", wm_argv, "/tmp/wm.out"); add_pid_named(sp, "muffin");
     printf("SPAWN muffin=%d t=%ld\n", (int)sp, now_ms() - g_t0); fflush(stdout);

@@ -112,6 +112,8 @@ DESKTOPS = {
         "bins": ["usr/lib/Xorg", "usr/bin/cinnamon-session", "usr/bin/cinnamon", "usr/bin/cinnamon-settings-daemon",
                  "usr/lib/cinnamon-session/cinnamon-session-binary",
                  "usr/bin/muffin", "usr/bin/nemo", "usr/bin/cinnamon-launcher",
+                 "usr/lib/dri/swrast_dri.so", "usr/lib/dri/kms_swrast_dri.so",
+                 "usr/lib/dri/libdril_dri.so",
                  "usr/bin/dbus-daemon", "usr/bin/dbus-run-session", "usr/bin/dbus-launch",
                  "usr/bin/xkbcomp", "usr/bin/bash", "usr/bin/env", "usr/bin/true"],
         "data": ["etc/fonts", "etc/xdg", "etc/dbus-1", "etc/passwd", "etc/group", "etc/machine-id",
@@ -122,6 +124,9 @@ DESKTOPS = {
                  "usr/share/dbus-1", "usr/share/X11/xkb", "usr/share/X11/locale",
                  "usr/share/xkeyboard-config-2", "usr/lib/locale", "usr/lib/gio/modules",
                  "usr/share/cinnamon", "usr/share/nemo", "usr/share/zoneinfo/UTC"],
+        "extra_libs": ["libEGL.so.1", "libEGL_mesa.so.0", "libGL.so.1", "libGLX.so.0",
+                       "libGLX_mesa.so.0", "libGLESv2.so.2", "libGLdispatch.so.0",
+                       "libgbm.so.1", "libdrm.so.2", "libglapi.so.0"],
         "session": "cinnamon",
     },
 }
@@ -436,6 +441,33 @@ if cfg.get("plugins"):
             if os.path.isfile(p) and n.endswith(".so"):
                 copy_file(p)
                 libs |= ldd_libs("/" + os.path.relpath(os.path.realpath(p), src))
+
+# Mesa software rasterizer: dri/swrast_dri.so is dlopen()ed by libEGL/libGLX_mesa
+# and links libgallium-*.so + libLLVM; copy them and let the closure below pull
+# in their dependencies.
+if cfg.get("session") in ("cinnamon", "cinnamon-wayland"):
+    dri_src = os.path.join(src, "usr/lib/dri")
+    dri_dst = os.path.join(dst, "usr/lib/dri")
+    if os.path.isdir(dri_src):
+        os.makedirs(dri_dst, exist_ok=True)
+        for n in ("swrast_dri.so", "kms_swrast_dri.so", "libdril_dri.so"):
+            sp2 = os.path.join(dri_src, n)
+            if os.path.exists(sp2):
+                real = os.path.realpath(sp2)
+                shutil.copy2(real, os.path.join(dri_dst, n))
+                libs |= ldd_libs("/" + os.path.relpath(real, src))
+    for n in os.listdir(os.path.join(src, "usr/lib")):
+        if n.startswith("libgallium-") and n.endswith(".so"):
+            libs.add("/usr/lib/" + n)
+    gbm_src = os.path.join(src, "usr/lib/gbm")
+    if os.path.isdir(gbm_src):
+        gbm_dst = os.path.join(dst, "usr/lib/gbm")
+        os.makedirs(gbm_dst, exist_ok=True)
+        for n in os.listdir(gbm_src):
+            sp2 = os.path.join(gbm_src, n)
+            if os.path.isfile(sp2):
+                shutil.copy2(sp2, os.path.join(gbm_dst, n))
+                libs |= ldd_libs("/" + os.path.relpath(sp2, src))
 
 # extra dlopen()ed libraries per session (ctypes/cffi load these by soname, so
 # they are not DT_NEEDED of any shipped binary)

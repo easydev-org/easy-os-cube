@@ -148,6 +148,8 @@ if _sess == "wayland":
     src = src.replace('b"X11_KEEP=1"', 'b"WAYLAND_KEEP=1"')
 else:
     src = src.replace('b"X11_WM=/tmp/xfce_launch"', 'b"X11_WM=/tmp/desk_launch"')
+    if _sess in ("cinnamon", "cinnamon-wayland"):
+        src = src.replace('b"X11_WM=/tmp/desk_launch"', 'b"X11_WM=/tmp/desk_launch", b"LIBGL_ALWAYS_SOFTWARE=1", b"MESA_LOADER_DRIVER_OVERRIDE=swrast"')
     src = src.replace('b"XFCE_CHECK_TIMEOUT=420"', 'b"DESK_CHECK_TIMEOUT=420"')
 open(os.path.join(out, "launch.rs"), "w").write(src)
 PY
