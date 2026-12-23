@@ -114,6 +114,7 @@ DESKTOPS = {
                  "usr/bin/muffin", "usr/bin/nemo", "usr/bin/cinnamon-launcher",
                  "usr/lib/dri/swrast_dri.so", "usr/lib/dri/kms_swrast_dri.so",
                  "usr/lib/dri/libdril_dri.so",
+                 "usr/bin/cjs", "usr/lib/gvfsd", "usr/bin/pkill",
                  "usr/bin/dbus-daemon", "usr/bin/dbus-run-session", "usr/bin/dbus-launch",
                  "usr/bin/xkbcomp", "usr/bin/bash", "usr/bin/env", "usr/bin/true"],
         "data": ["etc/fonts", "etc/xdg", "etc/dbus-1", "etc/passwd", "etc/group", "etc/machine-id",
@@ -123,10 +124,15 @@ DESKTOPS = {
                  "usr/share/mime", "usr/share/glib-2.0/schemas",
                  "usr/share/dbus-1", "usr/share/X11/xkb", "usr/share/X11/locale",
                  "usr/share/xkeyboard-config-2", "usr/lib/locale", "usr/lib/gio/modules",
-                 "usr/share/cinnamon", "usr/share/nemo", "usr/share/zoneinfo/UTC"],
+                 "usr/share/cinnamon", "usr/share/nemo", "usr/share/zoneinfo/UTC",
+                 "usr/lib/girepository-1.0", "usr/lib/cjs/girepository-1.0",
+                 "usr/lib/gvfs", "usr/share/xml/iso-codes"],
         "extra_libs": ["libEGL.so.1", "libEGL_mesa.so.0", "libGL.so.1", "libGLX.so.0",
                        "libGLX_mesa.so.0", "libGLESv2.so.2", "libGLdispatch.so.0",
-                       "libgbm.so.1", "libdrm.so.2", "libglapi.so.0"],
+                       "libgbm.so.1", "libdrm.so.2", "libglapi.so.0",
+                       "libibus-1.0.so.5", "libfuse3.so.4", "libaccountsservice.so.1",
+                       "libupower-glib.so.3", "libgnome-desktop-3.so.20", "libcinnamon-desktop.so.4",
+                       "libgweather-4.so.0", "libpolkit-agent-1.so.0", "libpolkit-gobject-1.so.0"],
         "session": "cinnamon",
     },
 }
@@ -504,7 +510,7 @@ while True:
 
 # Desktop compositor plugin dirs (muffin/cinnamon load libs by path, not as
 # DT_NEEDED): copy /usr/lib/muffin, /usr/lib/cinnamon and their deps.
-for plugdir in ["usr/lib/muffin", "usr/lib/cinnamon", "usr/lib/cinnamon-session", "usr/lib/wayfire"]:
+for plugdir in ["usr/lib/muffin", "usr/lib/cinnamon", "usr/lib/cinnamon-session", "usr/lib/wayfire", "usr/lib/gvfs", "usr/lib/cjs"]:
     sp = os.path.join(src, plugdir)
     if os.path.isdir(sp):
         for root, dirs, files in os.walk(sp):

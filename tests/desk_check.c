@@ -83,7 +83,12 @@ int main(void) {
   else if (strcmp(sess, "mate") == 0) { need[0]="mate-panel"; need[1]="Caja"; need[2]="Mate-terminal"; nneed = 3; }
   else if (strcmp(sess, "lxqt") == 0) { need[0]="lxqt-panel"; need[1]="qterminal"; nneed = 2; }
   else if (strcmp(sess, "qtile") == 0) { need[0]="_NET_SUPPORTING_WM_CHECK"; nneed = 1; }
-  else if (strcmp(sess, "cinnamon") == 0) { need[0]="cinnamon"; need[1]="Muffin"; need[2]="nemo"; nneed = 3; }
+  else if (strcmp(sess, "cinnamon") == 0) {
+    /* Cinnamon 6.x embeds libmuffin (it is the WM itself): the window manager
+     * shows up as the EWMH _NET_SUPPORTING_WM_CHECK/_NET_WM_NAME (Muffin),
+     * the shell creates a "muffin guard window", and nemo is the file manager. */
+    need[0]="_NET_SUPPORTING_WM_CHECK"; need[1]="nemo"; nneed = 2;
+  }
   else if (strcmp(sess, "flashback") == 0) { need[0]="gnome-panel"; need[1]="Metacity"; nneed = 2; }
   else if (strcmp(sess, "enlightenment") == 0) { need[0]="Enlightenment"; nneed = 1; }
   else { need[0]="Xfwm4"; nneed = 1; }
@@ -97,10 +102,11 @@ int main(void) {
     for (int k = 0; k < nwins; k++) {
       for (int n = 0; n < nneed; n++) if (strcasecmp(wins[k].cls, need[n]) == 0) got[n] = 1;
     }
-    /* qtile is a reparenting WM with no WM_CLASS on its bar: it advertises
-     * itself via the EWMH root property _NET_SUPPORTING_WM_CHECK pointing to a
-     * window whose _NET_WM_NAME is "qtile". Treat that as the component. */
-    if (strcmp(sess, "qtile") == 0) {
+    /* WMs without a WM_CLASS toplevel advertise themselves via the EWMH root
+     * property _NET_SUPPORTING_WM_CHECK pointing to a window whose
+     * _NET_WM_NAME names the WM ("qtile", "Muffin"). Treat that as the
+     * component. */
+    if (strcmp(sess, "qtile") == 0 || strcmp(sess, "cinnamon") == 0) {
       Atom a = XInternAtom(d, "_NET_SUPPORTING_WM_CHECK", False);
       Atom t; int fmt; unsigned long n = 0, after; unsigned char *data = NULL;
       got[0] = 0;
@@ -109,7 +115,9 @@ int main(void) {
         Atom an = XInternAtom(d, "_NET_WM_NAME", False);
         unsigned char *nd = NULL; unsigned long nn = 0;
         if (XGetWindowProperty(d, chk, an, 0, 64, False, AnyPropertyType, &t, &fmt, &nn, &after, &nd) == Success && nd && nn > 0) {
-          if (strncasecmp((char *)nd, "qtile", 5) == 0) got[0] = 1;
+          /* qtile names itself "qtile"; muffin reports "Mutter (Muffin)". */
+          if (strcmp(sess, "qtile") == 0) { if (strncasecmp((char *)nd, "qtile", 5) == 0) got[0] = 1; }
+          else if (strstr((char *)nd, "Muffin") || strstr((char *)nd, "Mutter")) got[0] = 1;
         }
         if (nd) XFree(nd);
       }

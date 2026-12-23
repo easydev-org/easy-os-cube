@@ -115,6 +115,30 @@ int main(void) {
     printf("SPAWN dbus=%d t=%ld\n", (int)sp, now_ms() - g_t0); fflush(stdout);
     msleep(400);
   }
+  /* Cinnamon's keyboard/locale/etc. code talks to the SYSTEM bus
+   * (org.freedesktop.locale1 over DBus); in the zone there is no system bus,
+   * so start a private permissive one and point DBUS_SYSTEM_BUS_ADDRESS at it.
+   * Without this cinnamon's JS main.js throws and exits right after startup. */
+  if (strcmp(sess, "cinnamon") == 0 || strcmp(sess, "cinnamon-wayland") == 0) {
+    FILE *bf = fopen("/tmp/sysbus.conf", "w");
+    if (bf) {
+      fputs("<busconfig><type>system</type>"
+            "<listen>unix:path=/tmp/xf-sysbus</listen>"
+            "<auth>EXTERNAL</auth>"
+            "<policy context=\"default\">"
+            "<allow user=\"*\"/><allow own=\"*\"/>"
+            "<allow send_destination=\"*\" eavesdrop=\"true\"/>"
+            "<allow eavesdrop=\"true\"/>"
+            "</policy></busconfig>\n", bf);
+      fclose(bf);
+      char *sb[] = { "/usr/bin/dbus-daemon", "--config-file=/tmp/sysbus.conf", "--nofork", "--nopidfile", NULL };
+      pid_t sp = spawn("/usr/bin/dbus-daemon", sb, "/tmp/sysbus.log");
+      add_pid_named(sp, "dbus-sys");
+      setenv("DBUS_SYSTEM_BUS_ADDRESS", "unix:path=/tmp/xf-sysbus", 1);
+      printf("SPAWN dbus-sys=%d t=%ld\n", (int)sp, now_ms() - g_t0); fflush(stdout);
+      msleep(300);
+    }
+  }
   if (access("/usr/lib/x86_64-linux-gnu/xfce4/xfconf/xfconfd", X_OK) == 0 || access("/usr/lib/xfce4/xfconf/xfconfd", X_OK) == 0) {
     const char *xp = access("/usr/lib/x86_64-linux-gnu/xfce4/xfconf/xfconfd", X_OK) == 0 ? "/usr/lib/x86_64-linux-gnu/xfce4/xfconf/xfconfd" : "/usr/lib/xfce4/xfconf/xfconfd";
     char *xv[] = { (char *)xp, NULL };
@@ -221,15 +245,13 @@ int main(void) {
     printf("SPAWN qtile=%d t=%ld\n", (int)sp, now_ms() - g_t0); fflush(stdout);
     { int wc = wait_class(d, "qtile", 8); printf("DESK_STAGE qtile=%d t=%ld\n", wc, now_ms() - g_t0); fflush(stdout); }
   } else if (strcmp(sess, "cinnamon") == 0) {
-    /* Cinnamon components directly: muffin (WM) + cinnamon (panel/desktop) +
-     * nemo (file manager). (cinnamon-session needs the full session bus and
-     * helper services; direct startup is enough to bring up a real desktop.) */
-    char *wm_argv[] = { "/usr/bin/muffin", "--replace", NULL };
-    pid_t sp = spawn("/usr/bin/muffin", wm_argv, "/tmp/wm.out"); add_pid_named(sp, "muffin");
-    printf("SPAWN muffin=%d t=%ld\n", (int)sp, now_ms() - g_t0); fflush(stdout);
-    { int wc = wait_class(d, "Muffin", 60); printf("DESK_STAGE muffin=%d t=%ld\n", wc, now_ms() - g_t0); fflush(stdout); }
+    /* Cinnamon 6.x is both the window manager and the desktop shell (it embeds
+     * libmuffin); a separate muffin process would fight it for the WM selection
+     * and crash when replaced. Start cinnamon --replace plus nemo (file manager). */
     char *ca[] = { "/usr/bin/cinnamon", "--replace", NULL };
-    sp = spawn("/usr/bin/cinnamon", ca, "/tmp/panel.out"); add_pid_named(sp, "cinnamon");
+    pid_t sp = spawn("/usr/bin/cinnamon", ca, "/tmp/wm.out"); add_pid_named(sp, "cinnamon");
+    printf("SPAWN cinnamon=%d t=%ld\n", (int)sp, now_ms() - g_t0); fflush(stdout);
+    { int wc = wait_class(d, "cinnamon", 60); printf("DESK_STAGE cinnamon=%d t=%ld\n", wc, now_ms() - g_t0); fflush(stdout); }
     char *na[] = { "/usr/bin/nemo", "/", NULL };
     sp = spawn("/usr/bin/nemo", na, "/tmp/desktop.out"); add_pid_named(sp, "nemo");
     printf("SPAWN cinnamon-components t=%ld\n", now_ms() - g_t0); fflush(stdout);
