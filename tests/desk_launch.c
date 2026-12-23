@@ -202,14 +202,21 @@ int main(void) {
   } else if (strcmp(sess, "qtile") == 0) {
     /* Qtile is a Python window manager: start it directly with a minimal
      * config that draws a bar (the assertion that the session is up). */
-    mkdir("/root/.config", 0700); mkdir("/root/.config/qtile", 0700);
-    { int f = open("/root/.config/qtile/config.py", O_WRONLY | O_CREAT | O_TRUNC, 0666);
-      if (f >= 0) { const char *cfg = "from libqtile import bar, layout\nfrom libqtile.config import Screen\nfrom libqtile import qtile\nscreens = [Screen(top=bar.Bar([], 24))]\n"; if (write(f, cfg, strlen(cfg)) < 0) {} close(f); } }
+    /* XDG_CONFIG_HOME is /tmp/xfcfg (set above): write the minimal config
+     * there and pass it with -c so qtile does not copy/use its default config
+     * (which pulls in widgets that need extra deps). */
+    mkdir("/tmp/xfcfg/qtile", 0700);
+    { int f = open("/tmp/xfcfg/qtile/config.py", O_WRONLY | O_CREAT | O_TRUNC, 0666);
+      if (f >= 0) { const char *cfg = "from libqtile import bar, layout\nfrom libqtile.config import Screen\nscreens = [Screen(top=bar.Bar([], 24))]\nkeys = []\nmouse = []\nlayouts = [layout.Tile()]\nfloating_layout = layout.Floating()\nwmname = \"qtile\"\n"; if (write(f, cfg, strlen(cfg)) < 0) {} close(f); } }
     /* /usr/bin/qtile is a python script wrapper. Run it through python3 via
      * runpy with sys.argv set explicitly (running the script by path can
-     * corrupt argv under the zone ABI). */
-    char *sa[] = { "/usr/bin/python3", "-c",
-      "import sys, runpy; sys.argv=[\"/usr/bin/qtile\",\"start\"]; runpy.run_path(\"/usr/bin/qtile\", run_name=\"__main__\")", NULL };
+     * corrupt argv under the zone ABI). The minimal config is passed with -c
+     * (XDG_CONFIG_HOME points at /tmp/xfcfg, so ~/.config is not qtile's). */
+    const char *qpy =
+      "import sys, runpy\n"
+      "sys.argv = ['/usr/bin/qtile', 'start', '-p', '/tmp/qtile.log', '-c', '/tmp/xfcfg/qtile/config.py']\n"
+      "runpy.run_path('/usr/bin/qtile', run_name='__main__')\n";
+    char *sa[] = { "/usr/bin/python3", "-u", "-c", (char *)qpy, NULL };
     pid_t sp = spawn("/usr/bin/python3", sa, "/tmp/wm.out"); add_pid_named(sp, "qtile");
     printf("SPAWN qtile=%d t=%ld\n", (int)sp, now_ms() - g_t0); fflush(stdout);
     { int wc = wait_class(d, "qtile", 8); printf("DESK_STAGE qtile=%d t=%ld\n", wc, now_ms() - g_t0); fflush(stdout); }
@@ -231,8 +238,8 @@ int main(void) {
   if (d) XCloseDisplay(d);
   { int f = open("/tmp/xfce_ready", O_WRONLY | O_CREAT | O_TRUNC, 0666); if (f >= 0) { if (write(f, "1\n", 2) < 0) {} close(f); } }
   printf("DESK_LAUNCH_STARTED n=%d t=%ld\n", g_npids, now_ms() - g_t0); fflush(stdout);
-  const char *logs[] = { "/tmp/dbus.log", "/tmp/xfconfd.log", "/tmp/wm.out", "/tmp/panel.out", "/tmp/desktop.out", "/tmp/thunar.out", "/tmp/terminal.out" };
-  long log_off[7] = {0,0,0,0,0,0,0};
+  const char *logs[] = { "/tmp/dbus.log", "/tmp/xfconfd.log", "/tmp/wm.out", "/tmp/panel.out", "/tmp/desktop.out", "/tmp/thunar.out", "/tmp/terminal.out", "/tmp/qtile.log" };
+  long log_off[9] = {0,0,0,0,0,0,0,0,0};
   int tick = 0;
   for (;;) {
     int st = 0;
@@ -255,7 +262,7 @@ int main(void) {
       printf("DESK_ALIVE");
       for (int i = 0; i < g_npids; i++) { if (g_pids[i] <= 0) continue; printf(" %s=%d", g_names[i], kill(g_pids[i], 0) == 0 ? 1 : 0); }
       printf("\n");
-      for (int li = 0; li < 7; li++) {
+      for (int li = 0; li < 9; li++) {
         int lf = open(logs[li], O_RDONLY);
         if (lf < 0) continue;
         off_t sz = lseek(lf, 0, SEEK_END);
