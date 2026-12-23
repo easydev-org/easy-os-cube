@@ -53,7 +53,9 @@ static pid_t run(char *const argv[]) {
       int f = open("/tmp/wm.out", O_WRONLY|O_CREAT|O_TRUNC, 0666);
       if (f >= 0) { dup2(f, 1); dup2(f, 2); close(f); }
     }
-    if (strstr(argv[0], "/python3")) {
+    if (strstr(argv[0], "/python3") || getenv("WAYLAND_LAUNCHER")) {
+      /* Wayland compositors (gnome-shell, qtile) can spam the serial console;
+       * their stdout/stderr goes to $XLAUNCH_COMP_LOG (default /tmp/comp.out). */
       const char *cl = getenv("XLAUNCH_COMP_LOG");
       int f = open(cl && cl[0] ? cl : "/tmp/comp.out", O_WRONLY|O_CREAT|O_TRUNC, 0666);
       if (f >= 0) { dup2(f, 1); dup2(f, 2); close(f); }
@@ -125,6 +127,24 @@ int main(int argc, char **argv) {
     /* Create the runtime dir BEFORE starting the compositor (sway binds its
      * Wayland socket there at startup). */
     if (getenv("WAYLAND_SETUID")) { setgid(1000); setuid(1000); }
+    /* Start a private session bus in wayland mode when DBUS_SESSION_BUS_ADDRESS
+     * is set but no bus is running (gnome-shell/mutter need one). */
+    {
+      const char *ba = getenv("DBUS_SESSION_BUS_ADDRESS");
+      if (ba && strstr(ba, "unix:path=")) {
+        const char *p = strstr(ba, "unix:path=") + 10;
+        char bpath[128]; int n = 0;
+        while (p[n] && p[n] != (char)44 && n < 120) { bpath[n] = p[n]; n++; }
+        bpath[n] = 0;
+        if (access("/usr/bin/dbus-daemon", X_OK) == 0 && access(bpath, F_OK) != 0) {
+          char addr[160]; snprintf(addr, sizeof addr, "--address=unix:path=%s", bpath);
+          char *db[] = { "/usr/bin/dbus-daemon", "--session", addr, "--nofork", "--nopidfile", NULL };
+          pid_t dp = run(db);
+          (void)dp;
+          msleep(300);
+        }
+      }
+    }
     const char *rt = getenv("XDG_RUNTIME_DIR");
     if (!rt || !rt[0]) { rt = "/tmp/wayland-run"; setenv("XDG_RUNTIME_DIR", rt, 1); }
     mkdir(rt, 0700);
@@ -401,7 +421,7 @@ int main(int argc, char **argv) {
         if (df >= 0) { char b[512]; ssize_t n; printf("XLAUNCH_DEMOOUT_BEGIN\n"); while ((n = read(df, b, sizeof b)) > 0) { if (write(1, b, n) < 0) break; } close(df); printf("\nXLAUNCH_DEMOOUT_END\n"); }
       }
       if (getenv("XLAUNCH_ECHO_LOGS")) {
-        const char *lfs[] = { "/tmp/panel.out", "/tmp/desktop.out", "/tmp/thunar.out", "/tmp/terminal.out", "/tmp/wm.out", "/tmp/xfconfd.log", "/tmp/comp.out", NULL };
+        const char *lfs[] = { "/tmp/panel.out", "/tmp/desktop.out", "/tmp/thunar.out", "/tmp/terminal.out", "/tmp/wm.out", "/tmp/xfconfd.log", "/tmp/comp.out", "/root/.e-log.log", NULL };
         for (int li = 0; lfs[li]; li++) {
           int lf = open(lfs[li], O_RDONLY);
           if (lf < 0) continue;
@@ -427,7 +447,7 @@ int main(int argc, char **argv) {
       if (df >= 0) { char b[4096]; ssize_t n; printf("XLAUNCH_DEMOOUT_BEGIN\n"); while ((n = read(df, b, sizeof b)) > 0) { if (write(1, b, n) < 0) break; } close(df); printf("\nXLAUNCH_DEMOOUT_END\n"); }
     }
     if (getenv("XLAUNCH_ECHO_LOGS")) {
-      const char *lfs[] = { "/tmp/panel.out", "/tmp/desktop.out", "/tmp/thunar.out", "/tmp/terminal.out", "/tmp/wm.out", "/tmp/xfconfd.log", "/tmp/comp.out", NULL };
+      const char *lfs[] = { "/tmp/panel.out", "/tmp/desktop.out", "/tmp/thunar.out", "/tmp/terminal.out", "/tmp/wm.out", "/tmp/xfconfd.log", "/tmp/comp.out", "/root/.e-log.log", NULL };
       for (int li = 0; lfs[li]; li++) {
         int lf = open(lfs[li], O_RDONLY);
         if (lf < 0) continue;

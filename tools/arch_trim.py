@@ -168,6 +168,68 @@ DESKTOPS.update({
                        "libwlroots-0.20.so", "libpixman-1.so.0", "libepoxy.so.0"],
         "session": "cinnamon-wayland",
     },
+    "mangowm": {
+        "bins": ["usr/bin/mango", "usr/bin/foot", "usr/bin/swaybg", "usr/bin/Xwayland",
+                 "usr/bin/dbus-daemon", "usr/bin/dbus-run-session", "usr/bin/dbus-launch",
+                 "usr/bin/bash", "usr/bin/env", "usr/bin/true"],
+        "data": ["etc/fonts", "etc/xdg", "etc/dbus-1", "etc/passwd", "etc/group", "etc/machine-id",
+                 "etc/os-release", "etc/nsswitch.conf", "etc/ld.so.conf", "etc/ld.so.conf.d",
+                 "usr/share/wayland-sessions", "usr/share/applications", "usr/share/icons/Adwaita",
+                 "usr/share/icons/hicolor", "usr/share/fonts", "usr/share/themes/Default",
+                 "usr/share/mime", "usr/share/glib-2.0/schemas", "usr/share/dbus-1",
+                 "usr/share/X11/xkb", "usr/share/X11/locale", "usr/share/xkeyboard-config-2",
+                 "usr/lib/locale", "usr/lib/gio/modules", "usr/share/zoneinfo/UTC",
+                 "usr/share/mango"],
+        "etc": ["etc/mango"],
+        "extra_libs": ["libwlroots-0.20.so"],
+        "session": "mangowm",
+    },
+    "hyprland": {
+        "bins": ["usr/bin/Hyprland", "usr/bin/start-hyprland", "usr/bin/foot", "usr/bin/swaybg",
+                 "usr/bin/Xwayland",
+                 "usr/bin/dbus-daemon", "usr/bin/dbus-run-session", "usr/bin/dbus-launch",
+                 "usr/bin/bash", "usr/bin/env", "usr/bin/true"],
+        "data": ["etc/fonts", "etc/xdg", "etc/dbus-1", "etc/passwd", "etc/group", "etc/machine-id",
+                 "etc/os-release", "etc/nsswitch.conf", "etc/ld.so.conf", "etc/ld.so.conf.d",
+                 "usr/share/wayland-sessions", "usr/share/applications", "usr/share/icons/Adwaita",
+                 "usr/share/icons/hicolor", "usr/share/fonts", "usr/share/themes/Default",
+                 "usr/share/mime", "usr/share/glib-2.0/schemas", "usr/share/dbus-1",
+                 "usr/share/X11/xkb", "usr/share/X11/locale", "usr/share/xkeyboard-config-2",
+                 "usr/lib/locale", "usr/lib/gio/modules", "usr/share/zoneinfo/UTC",
+                 "usr/share/hypr", "usr/share/hyprland", "usr/lib/hyprland"],
+        "etc": ["etc/hypr", "etc/xdg/hypr"],
+        "extra_libs": ["libaquamarine.so.15", "libhyprutils.so.13", "libhyprcursor.so.0",
+                       "libhyprgraphics.so.6", "libGLESv2.so.2", "libEGL.so.1"],
+        "session": "hyprland",
+    },
+    "gnome": {
+        "bins": ["usr/bin/gnome-shell", "usr/bin/gnome-session", "usr/bin/mutter",
+                 "usr/bin/gnome-terminal", "usr/bin/foot", "usr/bin/nautilus",
+                 "usr/bin/cjs", "usr/lib/gvfsd", "usr/bin/pkill",
+                 "usr/bin/dbus-daemon", "usr/bin/dbus-run-session", "usr/bin/dbus-launch",
+                 "usr/bin/bash", "usr/bin/env", "usr/bin/true",
+                 "usr/bin/Xwayland", "usr/bin/xkbcomp"],
+        "data": ["etc/fonts", "etc/xdg", "etc/dbus-1", "etc/passwd", "etc/group", "etc/machine-id",
+                 "etc/os-release", "etc/nsswitch.conf", "etc/ld.so.conf", "etc/ld.so.conf.d",
+                 "usr/share/wayland-sessions", "usr/share/applications", "usr/share/icons/Adwaita",
+                 "usr/share/icons/hicolor", "usr/share/fonts", "usr/share/themes",
+                 "usr/share/mime", "usr/share/glib-2.0/schemas", "usr/share/dbus-1",
+                 "usr/share/X11/xkb", "usr/share/X11/locale", "usr/share/xkeyboard-config-2",
+                 "usr/lib/locale", "usr/lib/gio/modules", "usr/share/zoneinfo/UTC",
+                 "usr/share/gnome-shell", "usr/share/gnome-session", "usr/lib/gnome-shell",
+                 "usr/lib/girepository-1.0", "usr/lib/mutter-51",
+                 "usr/lib/cjs/girepository-1.0", "usr/lib/gjs/girepository-1.0",
+                 "usr/lib/gvfs", "usr/share/xml/iso-codes", "usr/share/gnome-shell",
+                 "usr/lib/gweather-locations", "usr/libexec"],
+        "plugins": "usr/lib/gnome-shell",
+        "extra_libs": ["libmutter-51.so.0", "libshell-51.so", "libst-51.so", "libgvc.so",
+                       "libEGL.so.1", "libEGL_mesa.so.0", "libGLESv2.so.2", "libgbm.so.1",
+                       "libdrm.so.2", "libwayland-client.so.0", "libwayland-server.so.0",
+                       "libwayland-egl.so.1", "libxkbcommon.so.0", "libinput.so.10",
+                       "libudev.so.1", "libpixman-1.so.0", "libepoxy.so.0",
+                       "libfuse3.so.4", "libaccountsservice.so.1", "libibus-1.0.so.5"],
+        "session": "gnome",
+    },
     "wayfire": {
         "bins": ["usr/bin/wayfire", "usr/bin/wayfire-plugin", "usr/bin/foot", "usr/bin/swaybg",
                  "usr/bin/dbus-daemon", "usr/bin/dbus-run-session", "usr/bin/dbus-launch",
@@ -289,7 +351,8 @@ DESKTOPS.update({
                  "usr/share/mime", "usr/share/glib-2.0/schemas", "usr/share/dbus-1",
                  "usr/share/X11/xkb", "usr/share/X11/locale", "usr/share/xkeyboard-config-2",
                  "usr/lib/locale", "usr/lib/gio/modules", "usr/share/zoneinfo/UTC",
-                 "usr/share/enlightenment", "usr/share/terminology", "usr/lib/enlightenment"],
+                 "usr/share/enlightenment", "usr/share/terminology", "usr/lib/enlightenment",
+                 "usr/lib/evas", "usr/lib/ecore_evas", "usr/lib/edje", "usr/lib/elementary"],
         "etc": ["etc/enlightenment", "etc/xdg/enlightenment"],
         "session": "enlightenment",
     },
@@ -486,7 +549,16 @@ if cfg.get("plugins"):
 # Mesa software rasterizer: dri/swrast_dri.so is dlopen()ed by libEGL/libGLX_mesa
 # and links libgallium-*.so + libLLVM; copy them and let the closure below pull
 # in their dependencies.
-if cfg.get("session") in ("cinnamon", "cinnamon-wayland"):
+if cfg.get("session") in ("cinnamon", "cinnamon-wayland", "hyprland", "mangowm", "gnome", "phosh", "plasma-bigscreen", "plasma", "plasma-mobile", "niri"):
+    # GLVND EGL vendor JSON (needed for EGL_MESA_platform_surfaceless)
+    glvnd_src = os.path.join(src, "usr/share/glvnd")
+    if os.path.isdir(glvnd_src):
+        for root, dirs, files in os.walk(glvnd_src):
+            rel = os.path.relpath(root, src)
+            outd = os.path.join(dst, rel)
+            os.makedirs(outd, exist_ok=True)
+            for n in files:
+                shutil.copy2(os.path.join(root, n), os.path.join(outd, n))
     dri_src = os.path.join(src, "usr/lib/dri")
     dri_dst = os.path.join(dst, "usr/lib/dri")
     if os.path.isdir(dri_src):
@@ -500,6 +572,30 @@ if cfg.get("session") in ("cinnamon", "cinnamon-wayland"):
     for n in os.listdir(os.path.join(src, "usr/lib")):
         if n.startswith("libgallium-") and n.endswith(".so"):
             libs.add("/usr/lib/" + n)
+    for n in ("libEGL_mesa.so.0", "libGLX_mesa.so.0", "libgbm.so.1", "libglapi.so.0"):
+        if os.path.exists(os.path.join(src, "usr/lib", n)):
+            libs.add("/usr/lib/" + n)
+    # Every GIR typelib names the shared library it wraps; GJS fails to use a
+    # namespace when that library is absent ("Unsupported type void, deriving
+    # from fundamental void"). Add all of them from the source tree.
+    for troot in ("usr/lib/girepository-1.0", "usr/lib/gjs/girepository-1.0",
+                  "usr/lib/cjs/girepository-1.0", "usr/lib/gnome-shell/girepository-1.0",
+                  "usr/lib/mutter-51", "usr/lib/cinnamon", "usr/lib/muffin"):
+        td = os.path.join(src, troot)
+        if not os.path.isdir(td):
+            continue
+        for fn in os.listdir(td):
+            if not fn.endswith(".typelib"):
+                continue
+            try:
+                data = open(os.path.join(td, fn), "rb").read()
+            except OSError:
+                continue
+            for m in re.finditer(rb"lib[A-Za-z0-9_+.-]+\.so(?:\.[0-9]+)*", data):
+                nm = m.group(0).decode()
+                for cand in (os.path.join(src, "usr/lib", nm),):
+                    if os.path.exists(cand) and ("/usr/lib/" + nm) not in libs:
+                        libs.add("/usr/lib/" + nm)
     gbm_src = os.path.join(src, "usr/lib/gbm")
     if os.path.isdir(gbm_src):
         gbm_dst = os.path.join(dst, "usr/lib/gbm")

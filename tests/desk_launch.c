@@ -261,8 +261,8 @@ int main(void) {
   if (d) XCloseDisplay(d);
   { int f = open("/tmp/xfce_ready", O_WRONLY | O_CREAT | O_TRUNC, 0666); if (f >= 0) { if (write(f, "1\n", 2) < 0) {} close(f); } }
   printf("DESK_LAUNCH_STARTED n=%d t=%ld\n", g_npids, now_ms() - g_t0); fflush(stdout);
-  const char *logs[] = { "/tmp/dbus.log", "/tmp/xfconfd.log", "/tmp/wm.out", "/tmp/panel.out", "/tmp/desktop.out", "/tmp/thunar.out", "/tmp/terminal.out", "/tmp/qtile.log" };
-  long log_off[9] = {0,0,0,0,0,0,0,0,0};
+  const char *logs[] = { "/tmp/dbus.log", "/tmp/xfconfd.log", "/tmp/wm.out", "/tmp/panel.out", "/tmp/desktop.out", "/tmp/thunar.out", "/tmp/terminal.out", "/tmp/qtile.log", "/root/.e-log.log" };
+  long log_off[10] = {0,0,0,0,0,0,0,0,0,0};
   int tick = 0;
   for (;;) {
     int st = 0;
@@ -285,7 +285,7 @@ int main(void) {
       printf("DESK_ALIVE");
       for (int i = 0; i < g_npids; i++) { if (g_pids[i] <= 0) continue; printf(" %s=%d", g_names[i], kill(g_pids[i], 0) == 0 ? 1 : 0); }
       printf("\n");
-      for (int li = 0; li < 9; li++) {
+      for (int li = 0; li < 10; li++) {
         int lf = open(logs[li], O_RDONLY);
         if (lf < 0) continue;
         off_t sz = lseek(lf, 0, SEEK_END);
