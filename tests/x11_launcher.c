@@ -53,6 +53,11 @@ static pid_t run(char *const argv[]) {
       int f = open("/tmp/wm.out", O_WRONLY|O_CREAT|O_TRUNC, 0666);
       if (f >= 0) { dup2(f, 1); dup2(f, 2); close(f); }
     }
+    if (strstr(argv[0], "/python3")) {
+      const char *cl = getenv("XLAUNCH_COMP_LOG");
+      int f = open(cl && cl[0] ? cl : "/tmp/comp.out", O_WRONLY|O_CREAT|O_TRUNC, 0666);
+      if (f >= 0) { dup2(f, 1); dup2(f, 2); close(f); }
+    }
     if (strstr(argv[0], "tint2")) {
       /* Panel chatter would flood the serial console (no flow control). */
       int f = open("/tmp/panel.out", O_WRONLY|O_CREAT|O_TRUNC, 0666);
@@ -94,7 +99,21 @@ int main(int argc, char **argv) {
     printf("XLAUNCH_START\n");
     const char *comp = getenv("WAYLAND_COMPOSITOR");
     char *comp_argv[8]; int cn = 0;
-    comp_argv[cn++] = (char *)(comp && comp[0] ? comp : "/usr/bin/sway");
+    /* A compositor whose path is a Python script (e.g. the qtile-wayland
+     * wrapper) must be run through python3: script-path execs are not handled
+     * correctly under the zone ABI. */
+    static char qwl_code[512];
+    if (comp && strstr(comp, "qtile-wayland")) {
+      /* Run the Python wrapper through `python3 -c runpy` (script-path execs
+       * enter the REPL under the zone ABI). */
+      snprintf(qwl_code, sizeof qwl_code,
+               "import runpy; runpy.run_path(\"%s\", run_name=\"__main__\")", comp);
+      comp_argv[cn++] = (char *)"/usr/bin/python3";
+      comp_argv[cn++] = (char *)"-c";
+      comp_argv[cn++] = qwl_code;
+    } else {
+      comp_argv[cn++] = (char *)(comp && comp[0] ? comp : "/usr/bin/sway");
+    }
     const char *ca = getenv("WAYLAND_COMPOSITOR_ARGS");
     if (ca && ca[0]) {
       static char cargs[256];
@@ -134,7 +153,13 @@ int main(int argc, char **argv) {
       }
       if (sock[0]) break;
       int st = 0;
-      if (waitpid(wp, &st, WNOHANG) == wp) { printf("XLAUNCH_COMP_EXITED st=%d\n", st); return 2; }
+      if (waitpid(wp, &st, WNOHANG) == wp) {
+        printf("XLAUNCH_COMP_EXITED st=%d\n", st);
+        const char *cl = getenv("XLAUNCH_COMP_LOG");
+        int cf = open(cl && cl[0] ? cl : "/tmp/comp.out", O_RDONLY);
+        if (cf >= 0) { char b[2000]; ssize_t n = read(cf, b, sizeof b - 1); close(cf); if (n > 0) { b[n] = 0; printf("XLAUNCH_COMP_OUT %s\n", b); } }
+        return 2;
+      }
       msleep(100);
     }
     if (!sock[0]) { printf("XLAUNCH_NO_WAYLAND_SOCKET\n"); return 2; }
@@ -376,7 +401,7 @@ int main(int argc, char **argv) {
         if (df >= 0) { char b[512]; ssize_t n; printf("XLAUNCH_DEMOOUT_BEGIN\n"); while ((n = read(df, b, sizeof b)) > 0) { if (write(1, b, n) < 0) break; } close(df); printf("\nXLAUNCH_DEMOOUT_END\n"); }
       }
       if (getenv("XLAUNCH_ECHO_LOGS")) {
-        const char *lfs[] = { "/tmp/panel.out", "/tmp/desktop.out", "/tmp/thunar.out", "/tmp/terminal.out", "/tmp/wm.out", "/tmp/xfconfd.log", NULL };
+        const char *lfs[] = { "/tmp/panel.out", "/tmp/desktop.out", "/tmp/thunar.out", "/tmp/terminal.out", "/tmp/wm.out", "/tmp/xfconfd.log", "/tmp/comp.out", NULL };
         for (int li = 0; lfs[li]; li++) {
           int lf = open(lfs[li], O_RDONLY);
           if (lf < 0) continue;
@@ -402,7 +427,7 @@ int main(int argc, char **argv) {
       if (df >= 0) { char b[4096]; ssize_t n; printf("XLAUNCH_DEMOOUT_BEGIN\n"); while ((n = read(df, b, sizeof b)) > 0) { if (write(1, b, n) < 0) break; } close(df); printf("\nXLAUNCH_DEMOOUT_END\n"); }
     }
     if (getenv("XLAUNCH_ECHO_LOGS")) {
-      const char *lfs[] = { "/tmp/panel.out", "/tmp/desktop.out", "/tmp/thunar.out", "/tmp/terminal.out", "/tmp/wm.out", "/tmp/xfconfd.log", NULL };
+      const char *lfs[] = { "/tmp/panel.out", "/tmp/desktop.out", "/tmp/thunar.out", "/tmp/terminal.out", "/tmp/wm.out", "/tmp/xfconfd.log", "/tmp/comp.out", NULL };
       for (int li = 0; lfs[li]; li++) {
         int lf = open(lfs[li], O_RDONLY);
         if (lf < 0) continue;

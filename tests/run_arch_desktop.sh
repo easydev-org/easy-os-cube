@@ -119,7 +119,7 @@ cp "$OUT/rootfs/tmp/desk_check" "$OUT/rootfs/tmp/xfce_check"
 gcc -O2 -o "$OUT/rootfs/tmp/wlscreencopy" "$S/tests/wlscreencopy.c" "$OUT/xdg-shell-protocol.c" "$OUT/wlr-screencopy-protocol.c" -I"$OUT" -lwayland-client
 chmod 755 "$OUT/rootfs/tmp/wlscreencopy"
 chmod 755 "$OUT/rootfs/tmp/x11_launcher" "$OUT/rootfs/tmp/desk_launch" "$OUT/rootfs/tmp/desk_check" "$OUT/rootfs/tmp/xfce_launch" "$OUT/rootfs/tmp/xfce_check"
-printf "/tmp/x11_launcher\0/tmp/xfce_check\0" > "$OUT/rootfs/etc/cube/cmd"
+if [ -n "${ARCH_CMD:-}" ]; then printf "%b" "$ARCH_CMD" > "$OUT/rootfs/etc/cube/cmd"; else printf "/tmp/x11_launcher\0/tmp/xfce_check\0" > "$OUT/rootfs/etc/cube/cmd"; fi
 printf "/\n" > "$OUT/rootfs/etc/cube/workdir"
 python3 "$S/tools/cubepack.py" "$OUT/rootfs" "$OUT/rootfs.img" | tail -1
 

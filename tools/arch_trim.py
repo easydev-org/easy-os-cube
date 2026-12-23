@@ -164,7 +164,7 @@ DESKTOPS.update({
     "qtile-wayland": {
         "bins": ["usr/bin/qtile", "usr/bin/python3", "usr/bin/foot",
                  "usr/bin/dbus-daemon", "usr/bin/dbus-run-session", "usr/bin/dbus-launch",
-                 "usr/bin/bash", "usr/bin/env", "usr/bin/true"],
+                 "usr/bin/bash", "usr/bin/env", "usr/bin/true", "usr/bin/Xwayland"],
         "data": ["etc/fonts", "etc/xdg", "etc/dbus-1", "etc/passwd", "etc/group", "etc/machine-id",
                  "etc/os-release", "etc/nsswitch.conf", "etc/ld.so.conf", "etc/ld.so.conf.d",
                  "usr/share/wayland-sessions", "usr/share/applications", "usr/share/icons/Adwaita",
@@ -178,7 +178,16 @@ DESKTOPS.update({
                        "libgobject-2.0.so.0", "libglib-2.0.so.0", "libcairo.so.2",
                        "libffi.so.8", "libgdk_pixbuf-2.0.so.0", "libfontconfig.so.1",
                        "libfreetype.so.6", "libharfbuzz.so.0", "libxcb.so.1", "libX11.so.6",
-                       "libX11-xcb.so.1", "libxcb-render.so.0", "libxcb-shm.so.0"],
+                       "libX11-xcb.so.1", "libxcb-render.so.0", "libxcb-shm.so.0",
+                       "libxcb-xfixes.so.0", "libxcb-randr.so.0", "libxcb-xkb.so.1",
+                       "libxkbcommon.so.0", "libxkbcommon-x11.so.0", "libwlroots-0.20.so",
+                       "libpixman-1.so.0", "libwayland-client.so.0", "libwayland-server.so.0",
+                       "libwayland-cursor.so.0", "libwayland-egl.so.1", "libinput.so.10",
+                       "libxkbregistry.so.0", "libudev.so.1",
+                       "libXfont2.so.2", "libxcvt.so.0", "libxshmfence.so.1", "libepoxy.so.0",
+                       "libei.so.1", "liboeffis.so.1", "libdecor-0.so.0", "libnettle.so.9",
+                       "libtirpc.so.3", "libXau.so.6", "libdrm.so.2", "libgbm.so.1",
+                       "libGL.so.1", "libGLX.so.0", "libGLdispatch.so.0", "libEGL.so.1"],
         "session": "qtile-wayland",
     },
     "xfce-wayland": {
@@ -621,6 +630,39 @@ for ln in ["sbin/ldconfig", "usr/sbin/ldconfig"]:
             os.symlink("../bin/ldconfig", lp)
         else:
             os.symlink("usr/bin/ldconfig", lp)
+
+# qtile-wayland compositor wrapper: /usr/bin/qtile is a python script (and
+# script-path execs have argv handling quirks under the zone ABI), so wrap it
+# as a python3 runpy launcher that writes the minimal config and selects the
+# wayland backend.
+if cfg["session"] == "qtile-wayland":
+    wd = os.path.join(dst, "usr/libexec")
+    os.makedirs(wd, exist_ok=True)
+    wrapper = os.path.join(wd, "qtile-wayland")
+    open(wrapper, "w").write(
+        "#!/usr/bin/python3\n"
+        "import os, sys, runpy\n"
+        "os.environ.setdefault('XDG_RUNTIME_DIR', '/tmp/wlrun')\n"
+        "os.environ.setdefault('WLR_BACKENDS', 'headless')\n"
+        "os.environ.setdefault('WLR_RENDERER', 'pixman')\n"
+        "os.environ.setdefault('WLR_LIBINPUT_NO_DEVICES', '1')\n"
+        "os.environ.setdefault('WLR_HEADLESS_OUTPUTS', '1')\n"
+        "os.makedirs('/tmp/wlrun', exist_ok=True)\n"
+        "os.makedirs('/tmp/xfcfg/qtile', exist_ok=True)\n"
+        "open('/tmp/xfcfg/qtile/config.py', 'w').write(\n"
+        "    'from libqtile import bar, layout\\n'\n"
+        "    'from libqtile.config import Screen\\n'\n"
+        "    'screens = [Screen(top=bar.Bar([], 24))]\\n'\n"
+        "    'keys = []\\nmouse = []\\n'\n"
+        "    'layouts = [layout.Tile()]\\n'\n"
+        "    'floating_layout = layout.Floating()\\n'\n"
+        "    'wmname = \\'qtile\\'\\n')\n"
+        "sys.argv = ['/usr/bin/qtile', 'start', '-b', 'wayland', '-p', '/tmp/qtile.log',\n"
+        "            '-c', '/tmp/xfcfg/qtile/config.py']\n"
+        "runpy.run_path('/usr/bin/qtile', run_name='__main__')\n")
+    os.chmod(wrapper, 0o755)
+    # the launcher (x11_launcher) is a C binary: allow the wayland compositor
+    # wrapper to be a script by running it via python3 explicitly.
 
 # /bin/sh -> bash (the Xorg xkbcomp/evdev helpers and session scripts use sh)
 shp = os.path.join(dst, "usr/bin/sh")
