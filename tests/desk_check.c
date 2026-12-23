@@ -89,7 +89,7 @@ int main(void) {
      * the shell creates a "muffin guard window", and nemo is the file manager. */
     need[0]="_NET_SUPPORTING_WM_CHECK"; need[1]="nemo"; nneed = 2;
   }
-  else if (strcmp(sess, "flashback") == 0) { need[0]="gnome-panel"; need[1]="Metacity"; nneed = 2; }
+  else if (strcmp(sess, "flashback") == 0) { need[0]="Gnome-panel"; need[1]="_NET_SUPPORTING_WM_CHECK"; nneed = 2; }
   else if (strcmp(sess, "enlightenment") == 0) { need[0]="Enlightenment"; nneed = 1; }
   else { need[0]="Xfwm4"; nneed = 1; }
   int got[5] = {0,0,0,0,0};
@@ -106,18 +106,25 @@ int main(void) {
      * property _NET_SUPPORTING_WM_CHECK pointing to a window whose
      * _NET_WM_NAME names the WM ("qtile", "Muffin"). Treat that as the
      * component. */
-    if (strcmp(sess, "qtile") == 0 || strcmp(sess, "cinnamon") == 0) {
+    if (strcmp(sess, "qtile") == 0 || strcmp(sess, "cinnamon") == 0 || strcmp(sess, "flashback") == 0) {
       Atom a = XInternAtom(d, "_NET_SUPPORTING_WM_CHECK", False);
       Atom t; int fmt; unsigned long n = 0, after; unsigned char *data = NULL;
-      got[0] = 0;
+      /* The WM check proves the requirement at `wm_idx`: index 0 for qtile and
+       * cinnamon (the WM is the component), index 1 for flashback (Gnome-panel
+       * is the window requirement, the WM is the second one). Do not clear the
+       * window-derived got[] entries here. */
+      int wm_idx = strcmp(sess, "flashback") == 0 ? 1 : 0;
+      got[wm_idx] = 0;
       if (XGetWindowProperty(d, root, a, 0, 1, False, XA_WINDOW, &t, &fmt, &n, &after, &data) == Success && data && n == 1 && fmt == 32) {
         Window chk = *(Window *)data;
         Atom an = XInternAtom(d, "_NET_WM_NAME", False);
         unsigned char *nd = NULL; unsigned long nn = 0;
         if (XGetWindowProperty(d, chk, an, 0, 64, False, AnyPropertyType, &t, &fmt, &nn, &after, &nd) == Success && nd && nn > 0) {
-          /* qtile names itself "qtile"; muffin reports "Mutter (Muffin)". */
-          if (strcmp(sess, "qtile") == 0) { if (strncasecmp((char *)nd, "qtile", 5) == 0) got[0] = 1; }
-          else if (strstr((char *)nd, "Muffin") || strstr((char *)nd, "Mutter")) got[0] = 1;
+          /* qtile names itself "qtile"; muffin reports "Mutter (Muffin)";
+           * metacity reports "Metacity". */
+          if (strcmp(sess, "qtile") == 0) { if (strncasecmp((char *)nd, "qtile", 5) == 0) got[wm_idx] = 1; }
+          else if (strcmp(sess, "flashback") == 0) { if (strncasecmp((char *)nd, "Metacity", 8) == 0) got[wm_idx] = 1; }
+          else if (strstr((char *)nd, "Muffin") || strstr((char *)nd, "Mutter")) got[wm_idx] = 1;
         }
         if (nd) XFree(nd);
       }
