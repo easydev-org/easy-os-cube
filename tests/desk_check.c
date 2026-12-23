@@ -110,7 +110,7 @@ int main(void) {
         for (int li = 0; lfs[li]; li++) {
           int lf = open(lfs[li], O_RDONLY);
           if (lf < 0) continue;
-          char b[512]; ssize_t n = read(lf, b, sizeof b - 1); close(lf);
+          char b[1600]; ssize_t n = read(lf, b, sizeof b - 1); close(lf);
           if (n > 0) { b[n] = 0; printf("DESK_LOG %s: %.300s\n", lfs[li], b); }
         }
       }

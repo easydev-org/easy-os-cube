@@ -19,6 +19,7 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <fcntl.h>
+#include <errno.h>
 #include <signal.h>
 #include <time.h>
 #include <X11/Xlib.h>
@@ -204,7 +205,7 @@ int main(void) {
     char *sa[] = { "/usr/bin/python3", "/usr/bin/qtile", "start", NULL };
     pid_t sp = spawn("/usr/bin/python3", sa, "/tmp/wm.out"); add_pid_named(sp, "qtile");
     printf("SPAWN qtile=%d t=%ld\n", (int)sp, now_ms() - g_t0); fflush(stdout);
-    { int wc = wait_class(d, "qtile", 60); printf("DESK_STAGE qtile=%d t=%ld\n", wc, now_ms() - g_t0); fflush(stdout); }
+    { int wc = wait_class(d, "qtile", 8); printf("DESK_STAGE qtile=%d t=%ld\n", wc, now_ms() - g_t0); fflush(stdout); }
   } else if (strcmp(sess, "cinnamon") == 0) {
     /* Cinnamon components directly: muffin (WM) + cinnamon (panel/desktop) +
      * nemo (file manager). */
@@ -229,11 +230,17 @@ int main(void) {
   for (;;) {
     int st = 0;
     pid_t p = waitpid(-1, &st, WNOHANG);
-    if (p < 0 && errno != ECHILD) { }
     if (p > 0) {
       const char *nm = "?";
       for (int i = 0; i < g_npids; i++) if (g_pids[i] == p) { nm = g_names[i]; g_pids[i] = -1; break; }
       printf("CHILD_EXIT name=%s pid=%d st=%d\n", nm, (int)p, st); fflush(stdout);
+      if (strcmp(nm, "qtile") == 0) {
+        int f = open("/tmp/wm.out", O_RDONLY);
+        if (f >= 0) {
+          char b[2048]; ssize_t n = read(f, b, sizeof b); close(f);
+          printf("QTILE_LOG_BEGIN\n"); if (n > 0) { ssize_t w2 = write(1, b, (size_t)n); (void)w2; } printf("\nQTILE_LOG_END\n"); fflush(stdout);
+        }
+      }
     }
     /* keep the launcher (and thus the session) alive even if every child
      * exited: the zone launcher kills this process group when it stops. */
@@ -247,7 +254,7 @@ int main(void) {
         off_t sz = lseek(lf, 0, SEEK_END);
         if (sz > log_off[li]) {
           lseek(lf, log_off[li], SEEK_SET);
-          char b[400]; ssize_t n = read(lf, b, sizeof b - 1);
+          char b[1600]; ssize_t n = read(lf, b, sizeof b - 1);
           if (n > 0) {
             b[n] = 0;
             for (ssize_t k = 0; k < n; k++) if (b[k] == '\n') b[k] = ' ';

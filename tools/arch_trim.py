@@ -205,6 +205,72 @@ DESKTOPS.update({
         "session": "xfce-wayland",
     },
 })
+DESKTOPS.update({
+    "flashback": {
+        "bins": ["usr/lib/Xorg", "usr/bin/gnome-session", "usr/bin/gnome-flashback", "usr/bin/metacity",
+                 "usr/bin/gnome-panel", "usr/bin/nautilus", "usr/bin/gnome-terminal",
+                 "usr/bin/dbus-daemon", "usr/bin/dbus-run-session", "usr/bin/dbus-launch",
+                 "usr/bin/xkbcomp", "usr/bin/bash", "usr/bin/env", "usr/bin/true"],
+        "data": ["etc/fonts", "etc/xdg", "etc/dbus-1", "etc/passwd", "etc/group", "etc/machine-id",
+                 "etc/os-release", "etc/nsswitch.conf", "etc/ld.so.conf", "etc/ld.so.conf.d",
+                 "usr/share/xsessions", "usr/share/applications", "usr/share/icons/Adwaita",
+                 "usr/share/icons/hicolor", "usr/share/fonts", "usr/share/themes",
+                 "usr/share/mime", "usr/share/glib-2.0/schemas", "usr/share/dbus-1",
+                 "usr/share/X11/xkb", "usr/share/X11/locale", "usr/share/xkeyboard-config-2",
+                 "usr/lib/locale", "usr/lib/gio/modules", "usr/share/zoneinfo/UTC",
+                 "usr/share/gnome-panel", "usr/share/gnome-flashback", "usr/share/nautilus",
+                 "usr/share/metacity", "usr/share/gnome-shell", "usr/share/gnome-session"],
+        "etc": ["etc/xdg/gnome-flashback", "etc/xdg/metacity"],
+        "session": "flashback",
+    },
+    "enlightenment": {
+        "bins": ["usr/lib/Xorg", "usr/bin/enlightenment", "usr/bin/enlightenment_start",
+                 "usr/bin/terminology", "usr/bin/dbus-daemon", "usr/bin/dbus-run-session",
+                 "usr/bin/dbus-launch", "usr/bin/xkbcomp", "usr/bin/bash", "usr/bin/env", "usr/bin/true"],
+        "data": ["etc/fonts", "etc/xdg", "etc/dbus-1", "etc/passwd", "etc/group", "etc/machine-id",
+                 "etc/os-release", "etc/nsswitch.conf", "etc/ld.so.conf", "etc/ld.so.conf.d",
+                 "usr/share/xsessions", "usr/share/applications", "usr/share/icons/Adwaita",
+                 "usr/share/icons/hicolor", "usr/share/fonts", "usr/share/themes",
+                 "usr/share/mime", "usr/share/glib-2.0/schemas", "usr/share/dbus-1",
+                 "usr/share/X11/xkb", "usr/share/X11/locale", "usr/share/xkeyboard-config-2",
+                 "usr/lib/locale", "usr/lib/gio/modules", "usr/share/zoneinfo/UTC",
+                 "usr/share/enlightenment", "usr/share/terminology", "usr/lib/enlightenment"],
+        "etc": ["etc/enlightenment", "etc/xdg/enlightenment"],
+        "session": "enlightenment",
+    },
+    "budgie": {
+        "bins": ["usr/bin/budgie-desktop", "usr/bin/budgie-panel", "usr/bin/budgie-session",
+                 "usr/bin/startbudgielabwc", "usr/bin/labwc", "usr/bin/swaybg", "usr/bin/foot",
+                 "usr/bin/Xwayland", "usr/bin/dbus-daemon", "usr/bin/dbus-run-session",
+                 "usr/bin/dbus-launch", "usr/bin/bash", "usr/bin/env", "usr/bin/true"],
+        "data": ["etc/fonts", "etc/xdg", "etc/dbus-1", "etc/passwd", "etc/group", "etc/machine-id",
+                 "etc/os-release", "etc/nsswitch.conf", "etc/ld.so.conf", "etc/ld.so.conf.d",
+                 "usr/share/wayland-sessions", "usr/share/applications", "usr/share/icons/Adwaita",
+                 "usr/share/icons/hicolor", "usr/share/fonts", "usr/share/themes",
+                 "usr/share/mime", "usr/share/glib-2.0/schemas", "usr/share/dbus-1",
+                 "usr/share/X11/xkb", "usr/share/X11/locale", "usr/share/xkeyboard-config-2",
+                 "usr/lib/locale", "usr/lib/gio/modules", "usr/share/zoneinfo/UTC",
+                 "usr/share/budgie-desktop", "usr/share/budgie-session", "usr/share/labwc"],
+        "etc": ["etc/xdg/labwc", "etc/xdg/budgie"],
+        "session": "budgie",
+    },
+    "lxqt-wayland": {
+        "bins": ["usr/bin/startlxqtwayland", "usr/bin/labwc", "usr/bin/lxqt-panel", "usr/bin/lxqt-session",
+                 "usr/bin/pcmanfm-qt", "usr/bin/qterminal", "usr/bin/foot", "usr/bin/swaybg",
+                 "usr/bin/Xwayland", "usr/bin/dbus-daemon", "usr/bin/dbus-run-session",
+                 "usr/bin/dbus-launch", "usr/bin/bash", "usr/bin/env", "usr/bin/true"],
+        "data": ["etc/fonts", "etc/xdg", "etc/dbus-1", "etc/passwd", "etc/group", "etc/machine-id",
+                 "etc/os-release", "etc/nsswitch.conf", "etc/ld.so.conf", "etc/ld.so.conf.d",
+                 "usr/share/wayland-sessions", "usr/share/applications", "usr/share/icons/Adwaita",
+                 "usr/share/icons/hicolor", "usr/share/fonts", "usr/share/themes",
+                 "usr/share/mime", "usr/share/glib-2.0/schemas", "usr/share/dbus-1",
+                 "usr/share/X11/xkb", "usr/share/X11/locale", "usr/share/xkeyboard-config-2",
+                 "usr/lib/locale", "usr/lib/gio/modules", "usr/share/zoneinfo/UTC",
+                 "usr/share/lxqt", "usr/share/labwc"],
+        "etc": ["etc/xdg/labwc", "etc/xdg/lxqt"],
+        "session": "lxqt-wayland",
+    },
+})
 DEFAULT = {
     "bins": ["usr/lib/Xorg", "usr/bin/dbus-daemon", "usr/bin/dbus-run-session", "usr/bin/dbus-launch",
              "usr/bin/xkbcomp", "usr/bin/bash", "usr/bin/env", "usr/bin/true"],
@@ -536,10 +602,58 @@ if os.path.isdir(libdir):
             if not os.path.lexists(bp):
                 os.symlink(n, bp)
 
+# ldconfig + ld.so.cache: Python's ctypes.util.find_library (and cffi's
+# dlopen-by-soname fallback) consult the ld.so cache / ldconfig; without them
+# they fail to resolve libraries that are present.
+if os.path.exists(os.path.join(src, "etc/ld.so.cache")):
+    shutil.copy2(os.path.join(src, "etc/ld.so.cache"), os.path.join(dst, "etc/ld.so.cache"))
+for ldbin in ["usr/bin/ldconfig", "usr/sbin/ldconfig"]:
+    if os.path.exists(os.path.join(src, ldbin)):
+        out = os.path.join(dst, "usr/bin/ldconfig")
+        os.makedirs(os.path.dirname(out), exist_ok=True)
+        shutil.copy2(os.path.join(src, ldbin), out)
+        break
+for ln in ["sbin/ldconfig", "usr/sbin/ldconfig"]:
+    lp = os.path.join(dst, ln)
+    if not os.path.lexists(lp):
+        os.makedirs(os.path.dirname(lp), exist_ok=True)
+        if ln.startswith("usr/"):
+            os.symlink("../bin/ldconfig", lp)
+        else:
+            os.symlink("usr/bin/ldconfig", lp)
+
 # /bin/sh -> bash (the Xorg xkbcomp/evdev helpers and session scripts use sh)
 shp = os.path.join(dst, "usr/bin/sh")
 if not os.path.lexists(shp) and os.path.exists(os.path.join(dst, "usr/bin/bash")):
     os.symlink("bash", shp)
+
+# libqtile resolves its dynamic libraries through a build-time generated
+# _build_config.py (the distro leaves it empty, falling back to
+# ctypes.util.find_library() which shells out to ldconfig — that fails under
+# the zone ABI). Hard-code the absolute .so paths, as distros with it set do.
+if cfg["session"] in ("qtile", "qtile-wayland"):
+    libs_dir = os.path.join(dst, "usr/lib")
+    def _find(prefix):
+        for n in sorted(os.listdir(libs_dir)):
+            if n.startswith(prefix + ".so."):
+                return "/usr/lib/" + n
+        return "/usr/lib/" + prefix + ".so"
+    def _find_opt(prefix):
+        for n in sorted(os.listdir(libs_dir)):
+            if n.startswith(prefix + ".so."):
+                return "/usr/lib/" + n
+        return None
+    bc = os.path.join(dst, "usr/lib/python3.14/site-packages/libqtile/_build_config.py")
+    if os.path.isdir(os.path.dirname(bc)):
+        open(bc, "w").write(
+            "# generated for easy-os-cube zone rootfs\n"
+            "GOBJECT_PATH = %r\n"
+            "PANGO_PATH = %r\n"
+            "PANGOCAIRO_PATH = %r\n"
+            "XCBCURSOR_PATH = %r\n"
+            "FONTCONFIG_PATH = %r\n" % (
+                _find("libgobject-2.0"), _find("libpango-1.0"), _find("libpangocairo-1.0"),
+                _find_opt("libxcb-cursor"), _find("libfontconfig")))
 
 # zone runtime helpers are added by the test (x11_launcher, xfce_launch/xfce_check)
 os.makedirs(os.path.join(dst, "etc/cube"), exist_ok=True)
