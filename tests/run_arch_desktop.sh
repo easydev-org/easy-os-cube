@@ -118,6 +118,24 @@ cp "$OUT/rootfs/tmp/desk_check" "$OUT/rootfs/tmp/xfce_check"
 # output into /dev/fb0 (keep mode).
 gcc -O2 -o "$OUT/rootfs/tmp/wlscreencopy" "$S/tests/wlscreencopy.c" "$OUT/xdg-shell-protocol.c" "$OUT/wlr-screencopy-protocol.c" -I"$OUT" -lwayland-client
 chmod 755 "$OUT/rootfs/tmp/wlscreencopy"
+# KWin-based sessions (Plasma) do not implement wlr-screencopy; a small D-Bus
+# ScreenShot2 client captures the compositor output into /dev/fb0 instead.
+if [ -f "$S/tests/kwin_capture.c" ]; then
+  _dbusinc=""
+  for _dbc in "$ARCH_ROOTFS" /tmp/archplasma /tmp/archdeepin; do
+    if [ -f "$_dbc/usr/include/dbus-1.0/dbus/dbus.h" ] && [ -f "$_dbc/usr/lib/dbus-1.0/include/dbus/dbus-arch-deps.h" ]; then
+      _dbusinc="-I$_dbc/usr/include/dbus-1.0 -I$_dbc/usr/lib/dbus-1.0/include"; break
+    fi
+  done
+  _dbuslib=""
+  for _c in /tmp/archplasma/usr/lib/libdbus-1.so.3 "$ARCH_ROOTFS/usr/lib/libdbus-1.so.3" /tmp/archdeepin/usr/lib/libdbus-1.so.3; do
+    [ -f "$_c" ] && { _dbuslib="$_c"; break; }
+  done
+  if [ -n "$_dbusinc" ] && [ -n "$_dbuslib" ]; then
+    gcc -O2 -o "$OUT/rootfs/tmp/kwin_capture" "$S/tests/kwin_capture.c" $_dbusinc "$_dbuslib" -Wl,--dynamic-linker=/lib64/ld-linux-x86-64.so.2 2>/dev/null || true
+    chmod 755 "$OUT/rootfs/tmp/kwin_capture" 2>/dev/null || true
+  fi
+fi
 chmod 755 "$OUT/rootfs/tmp/x11_launcher" "$OUT/rootfs/tmp/desk_launch" "$OUT/rootfs/tmp/desk_check" "$OUT/rootfs/tmp/xfce_launch" "$OUT/rootfs/tmp/xfce_check"
 if [ -n "${ARCH_CMD:-}" ]; then printf "%b" "$ARCH_CMD" > "$OUT/rootfs/etc/cube/cmd"; else printf "/tmp/x11_launcher\0/tmp/xfce_check\0" > "$OUT/rootfs/etc/cube/cmd"; fi
 printf "/\n" > "$OUT/rootfs/etc/cube/workdir"
@@ -137,7 +155,7 @@ _sess = _os.environ.get("ARCH_SESSION", "x11")
 if _sess == "wayland":
     _comp = _os.environ.get("ARCH_COMPOSITOR", "/usr/bin/sway")
     _cargs = _os.environ.get("ARCH_COMPOSITOR_ARGS", "--unsupported-gpu")
-    src = src.replace('b"X11_WM=/tmp/xfce_launch"', 'b"WAYLAND_LAUNCHER=1", b"XDG_RUNTIME_DIR=/tmp/wlrun", b"WLR_BACKENDS=headless", b"WLR_RENDERER=pixman", b"WLR_LIBINPUT_NO_DEVICES=1", b"WLR_HEADLESS_OUTPUTS=1", b"DBUS_SESSION_BUS_ADDRESS=unix:path=/tmp/wl-bus"')
+    src = src.replace('b"X11_WM=/tmp/xfce_launch"', 'b"WAYLAND_LAUNCHER=1", b"XDG_RUNTIME_DIR=/tmp/wlrun", b"WLR_BACKENDS=headless", b"WLR_RENDERER=pixman", b"WLR_LIBINPUT_NO_DEVICES=1", b"WLR_HEADLESS_OUTPUTS=1", b"DBUS_SESSION_BUS_ADDRESS=unix:path=/tmp/wl-bus", b"LIBGL_ALWAYS_SOFTWARE=1", b"MESA_LOADER_DRIVER_OVERRIDE=swrast", b"EGL_PLATFORM=surfaceless", b"KWIN_COMPOSE=O2"')
     if _os.environ.get("ARCH_SETUID"):
         src = src.replace('b"WAYLAND_LAUNCHER=1", b"XDG_RUNTIME_DIR=/tmp/wlrun"', 'b"WAYLAND_LAUNCHER=1", b"WAYLAND_SETUID=1", b"XDG_RUNTIME_DIR=/tmp/wlrun"')
     src = src.replace('b"X11_WM_ARGS="', 'b"WAYLAND_COMPOSITOR=%s"' % _comp)

@@ -45,7 +45,7 @@ static int log_has(const char *needle, int *size_out) {
 static pid_t run(char *const argv[]) {
   pid_t p = fork();
   if (p == 0) {
-    if (strstr(argv[0], "x11demo") || strstr(argv[0], "x11multi") || strstr(argv[0], "wlscreencopy") || strstr(argv[0], "xfce_check")) {
+    if (strstr(argv[0], "x11demo") || strstr(argv[0], "x11multi") || strstr(argv[0], "wlscreencopy") || strstr(argv[0], "kwin_capture") || strstr(argv[0], "xfce_check")) {
       int f = open("/tmp/demo.out", O_WRONLY|O_CREAT|O_TRUNC, 0666);
       if (f >= 0) { dup2(f, 1); dup2(f, 2); close(f); }
     }

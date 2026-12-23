@@ -256,6 +256,15 @@ int main(int argc, char **argv) {
   wl_surface_commit(st.surface);
   for (int i = 0; i < 20; i++) { dispatch_timeout(st.display, 50); }
   printf("WL_BUFFER_COMMITTED\n");
+  if ((!st.screencopy || !st.output) && keep_mode) {
+    /* Compositor has no wlr-screencopy (KWin/Plasma): spawn the D-Bus
+     * ScreenShot2 capture helper (blits to /dev/fb0) and keep our painted
+     * window alive as the visible desktop content. */
+    printf("WL_KEEP_READY out=%dx%d fb=%dx%d bg=%06x fg=%06x\n", W, H, st.keep_fb_w, st.keep_fb_h, st.bg & 0xffffff, st.fg & 0xffffff);
+    pid_t kp = fork();
+    if (kp == 0) { execl("/tmp/kwin_capture", "kwin_capture", (char *)NULL); _exit(127); }
+    for (;;) { dispatch_timeout(st.display, 200); }
+  }
   if (!st.screencopy || !st.output) { printf("WL_NO_SCREENCOPY\n"); return 1; }
   if (keep_mode) {
     /* Persistent Wayland desktop zone: continuously capture the compositor's
