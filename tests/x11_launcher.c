@@ -53,9 +53,11 @@ static pid_t run(char *const argv[]) {
       int f = open("/tmp/wm.out", O_WRONLY|O_CREAT|O_TRUNC, 0666);
       if (f >= 0) { dup2(f, 1); dup2(f, 2); close(f); }
     }
-    if (strstr(argv[0], "/python3") || getenv("WAYLAND_LAUNCHER")) {
+    if (strstr(argv[0], "/python3") ||
+        (getenv("WAYLAND_LAUNCHER") && !strstr(argv[0], "wlscreencopy") && !strstr(argv[0], "kwin_capture"))) {
       /* Wayland compositors (gnome-shell, qtile) can spam the serial console;
-       * their stdout/stderr goes to $XLAUNCH_COMP_LOG (default /tmp/comp.out). */
+       * their stdout/stderr goes to $XLAUNCH_COMP_LOG (default /tmp/comp.out).
+       * Wayland clients keep their own /tmp/demo.out redirection above. */
       const char *cl = getenv("XLAUNCH_COMP_LOG");
       int f = open(cl && cl[0] ? cl : "/tmp/comp.out", O_WRONLY|O_CREAT|O_TRUNC, 0666);
       if (f >= 0) { dup2(f, 1); dup2(f, 2); close(f); }
