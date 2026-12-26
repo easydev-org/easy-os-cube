@@ -140,24 +140,10 @@ int main(int argc, char **argv) {
         bpath[n] = 0;
         if (access("/usr/bin/dbus-daemon", X_OK) == 0 && access(bpath, F_OK) != 0) {
           char addr[160]; snprintf(addr, sizeof addr, "--address=unix:path=%s", bpath);
-          /* Under a loaded host the guest can be 10-50x slower than real
-           * time; dbus-daemon defaults auth_timeout to 30 s and drops the
-           * connection mid-handshake. Raise the limit. */
-          FILE *sbf = fopen("/tmp/wlbus.conf", "w");
-          if (sbf) {
-            fprintf(sbf, "<busconfig><type>session</type><listen>unix:path=%s</listen>"
-                    "<auth>EXTERNAL</auth>"
-                    "<policy context=\"default\"><allow user=\"*\"/><allow own=\"*\"/>"
-                    "<allow send_destination=\"*\" eavesdrop=\"true\"/>"
-                    "<allow eavesdrop=\"true\"/></policy>"
-                    "<limit name=\"auth_timeout\">600000</limit>"
-                    "</busconfig>\n", bpath);
-            fclose(sbf);
-            char *db[] = { "/usr/bin/dbus-daemon", "--config-file=/tmp/wlbus.conf", "--nofork", "--nopidfile", NULL };
-            pid_t dp = run(db);
-            (void)dp;
-            msleep(300);
-          }
+          char *db[] = { "/usr/bin/dbus-daemon", "--session", addr, "--nofork", "--nopidfile", NULL };
+          pid_t dp = run(db);
+          (void)dp;
+          msleep(300);
         }
         /* Optional permissive org.gnome.SessionManager stub on the session
          * bus (gnome-shell's gnomeSession.js blocks on RegisterClient for
