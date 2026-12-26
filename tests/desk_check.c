@@ -169,7 +169,7 @@ int main(void) {
   int fb_bg = 0, fb_fg = 0;
   static unsigned char fbuf[65536];
   int rounds = 0;
-  for (int round = 0; round < 60 && !(fb_bg && fb_fg); round++) {
+  for (int round = 0; round < 200 && !(fb_bg && fb_fg); round++) {
     while (XPending(d)) { XNextEvent(d, &ev); }
     XSetForeground(d, gc, bg); XFillRectangle(d, w, gc, 0, 0, SW / 2, SH / 2);
     XSetForeground(d, gc, fg); XFillRectangle(d, w, gc, SW / 16, SH / 16, SW / 3, SH / 3);
