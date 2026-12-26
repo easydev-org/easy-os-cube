@@ -210,6 +210,27 @@ int main(void) {
     sp = spawn("/usr/bin/gnome-panel", pa, "/tmp/panel.out"); add_pid_named(sp, "gnome-panel");
     printf("SPAWN flashback-components t=%ld\n", now_ms() - g_t0); fflush(stdout);
   } else if (strcmp(sess, "enlightenment") == 0) {
+    /* Enlightenment's E_Sys module connects to the system bus. There is no
+     * system bus in the zone, so start a private permissive one and point
+     * DBUS_SYSTEM_BUS_ADDRESS at it. */
+    FILE *bf = fopen("/tmp/sysbus.conf", "w");
+    if (bf) {
+      fputs("<busconfig><type>system</type>"
+            "<listen>unix:path=/tmp/xf-sysbus</listen>"
+            "<auth>EXTERNAL</auth>"
+            "<policy context=\"default\">"
+            "<allow user=\"*\"/><allow own=\"*\"/>"
+            "<allow send_destination=\"*\" eavesdrop=\"true\"/>"
+            "<allow eavesdrop=\"true\"/>"
+            "</policy></busconfig>\n", bf);
+      fclose(bf);
+      char *sb[] = { "/usr/bin/dbus-daemon", "--config-file=/tmp/sysbus.conf", "--nofork", "--nopidfile", NULL };
+      pid_t sp = spawn("/usr/bin/dbus-daemon", sb, "/tmp/sysbus.log");
+      add_pid_named(sp, "dbus-sys");
+      setenv("DBUS_SYSTEM_BUS_ADDRESS", "unix:path=/tmp/xf-sysbus", 1);
+      printf("SPAWN dbus-sys=%d t=%ld\n", (int)sp, now_ms() - g_t0); fflush(stdout);
+      msleep(300);
+    }
     /* enlightenment refuses to run directly: use the enlightenment_start
      * launcher which sets up paths/env and execs the real binary. */
     char *ea[] = { "/usr/bin/enlightenment_start", NULL };
