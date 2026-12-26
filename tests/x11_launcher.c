@@ -45,7 +45,7 @@ static int log_has(const char *needle, int *size_out) {
 static pid_t run(char *const argv[]) {
   pid_t p = fork();
   if (p == 0) {
-    if (strstr(argv[0], "x11demo") || strstr(argv[0], "x11multi") || strstr(argv[0], "wlscreencopy") || strstr(argv[0], "kwin_capture") || strstr(argv[0], "xfce_check")) {
+    if (strstr(argv[0], "x11demo") || strstr(argv[0], "x11multi") || strstr(argv[0], "wlscreencopy") || strstr(argv[0], "kwin_capture") || strstr(argv[0], "gnome_capture") || strstr(argv[0], "xfce_check")) {
       int f = open("/tmp/demo.out", O_WRONLY|O_CREAT|O_TRUNC, 0666);
       if (f >= 0) { dup2(f, 1); dup2(f, 2); close(f); }
     }
@@ -270,6 +270,20 @@ int main(int argc, char **argv) {
       int demo_off = 0;
       for (;;) {
         int kst = 0;
+        if (!ready_printed) {
+          int df = open("/tmp/demo.out", O_RDONLY);
+          if (df >= 0) {
+            char db[4096]; ssize_t dn = pread(df, db, sizeof db - 1, 0); close(df);
+            if (dn > 0) {
+              db[dn] = 0;
+              if (strstr(db, "KEEP_READY")) {
+                printf("XLAUNCH_KEEP_READY z=%s\n", getenv("ZONE_ID") ? getenv("ZONE_ID") : "?");
+                fflush(stdout);
+                ready_printed = 1;
+              }
+            }
+          }
+        }
         if (getenv("XLAUNCH_ECHO_DEMO")) {
           int df = open("/tmp/demo.out", O_RDONLY);
           if (df >= 0) {
