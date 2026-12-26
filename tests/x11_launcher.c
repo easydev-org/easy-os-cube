@@ -147,6 +147,28 @@ int main(int argc, char **argv) {
         }
       }
     }
+    /* Wayland compositors that talk to logind/system D-Bus (gnome-shell,
+     * kwin) need a system bus. Start a private permissive one when the
+     * compositor asks for it (XLAUNCH_SYSTEM_BUS=1). */
+    if (getenv("XLAUNCH_SYSTEM_BUS") && access("/usr/bin/dbus-daemon", X_OK) == 0) {
+      FILE *bf = fopen("/tmp/sysbus.conf", "w");
+      if (bf) {
+        fputs("<busconfig><type>system</type>"
+              "<listen>unix:path=/tmp/xf-sysbus</listen>"
+              "<auth>EXTERNAL</auth>"
+              "<policy context=\"default\">"
+              "<allow user=\"*\"/><allow own=\"*\"/>"
+              "<allow send_destination=\"*\" eavesdrop=\"true\"/>"
+              "<allow eavesdrop=\"true\"/>"
+              "</policy></busconfig>\n", bf);
+        fclose(bf);
+        char *sb[] = { "/usr/bin/dbus-daemon", "--config-file=/tmp/sysbus.conf", "--nofork", "--nopidfile", NULL };
+        pid_t sp = run(sb);
+        (void)sp;
+        setenv("DBUS_SYSTEM_BUS_ADDRESS", "unix:path=/tmp/xf-sysbus", 1);
+        msleep(300);
+      }
+    }
     const char *rt = getenv("XDG_RUNTIME_DIR");
     if (!rt || !rt[0]) { rt = "/tmp/wayland-run"; setenv("XDG_RUNTIME_DIR", rt, 1); }
     mkdir(rt, 0700);
@@ -215,16 +237,25 @@ int main(int argc, char **argv) {
       /* Persistent Wayland desktop zone: keep compositor + screencopy client
        * alive for the host scanout switcher. */
       int ready_printed = 0;
+      int comp_off = 0;
       for (;;) {
         int kst = 0;
-        if (!ready_printed) {
-          int df = open("/tmp/demo.out", O_RDONLY);
-          if (df >= 0) {
-            char db[1024]; ssize_t dn = read(df, db, sizeof db - 1); close(df);
-            if (dn > 0) { db[dn] = 0; if (strstr(db, "KEEP_READY")) {
-              printf("XLAUNCH_KEEP_READY z=%s\n", getenv("ZONE_ID") ? getenv("ZONE_ID") : "?");
-              ready_printed = 1;
-            } }
+        if (getenv("XLAUNCH_ECHO_COMP")) {
+          const char *cl = getenv("XLAUNCH_COMP_LOG");
+          int cf = open(cl && cl[0] ? cl : "/tmp/comp.out", O_RDONLY);
+          if (cf >= 0) {
+            char cb[2048]; ssize_t cn = pread(cf, cb, sizeof cb - 1, comp_off); close(cf);
+            if (cn > 0) {
+              int st = 0, nl = 0;
+              for (int i = 0; i < (int)cn; i++) {
+                if (cb[i] == '\n') {
+                  int l = i - st + 1; if (l > 1000) l = 1000;
+                  printf("XLAUNCH_COMP[%s] %.*s", getenv("ZONE_ID") ? getenv("ZONE_ID") : "?", l, cb + st);
+                  st = i + 1; nl = st;
+                }
+              }
+              comp_off += nl;
+            }
           }
         }
         if (waitpid(cp, &kst, WNOHANG) == cp) {
@@ -526,6 +557,27 @@ int main(int argc, char **argv) {
       if (wmp > 0 && waitpid(wmp, &st0, WNOHANG) == wmp) {
         printf("XLAUNCH_KEEP_WM_EXIT z=%s st=%d\n", getenv("ZONE_ID") ? getenv("ZONE_ID") : "?", st0);
         break;
+      }
+      /* Echo new compositor output lines in KEEP mode (debug aid). */
+      if (getenv("XLAUNCH_ECHO_COMP")) {
+        static int comp_off = 0;
+        int cf = open("/tmp/comp.out", O_RDONLY);
+        if (cf >= 0) {
+          char cb[2048]; ssize_t cn = pread(cf, cb, sizeof cb - 1, comp_off); close(cf);
+          if (cn > 0) {
+            comp_off += (int)cn;
+            while (cn > 0 && cb[cn-1] != '\n') cn--;
+            int st = 0;
+            for (int i = 0; i < (int)cn; i++) {
+              if (cb[i] == '\n') {
+                int l = i - st + 1; if (l > 1000) l = 1000;
+                printf("XLAUNCH_COMP[%s] %.*s", getenv("ZONE_ID") ? getenv("ZONE_ID") : "?", l, cb + st);
+                st = i + 1;
+              }
+            }
+            comp_off -= ((int)cn - st);
+          }
+        }
       }
       if (getenv("XLAUNCH_ECHO_WM") && ++loop_n % 20 == 0) {
         int wf = open("/tmp/wm.out", O_RDONLY);
