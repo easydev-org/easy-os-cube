@@ -100,7 +100,7 @@ int main(int argc, char **argv) {
   if (getenv("WAYLAND_LAUNCHER")) {
     /* Wayland compositor mode: the launcher just runs the compositor (sway or
      * labwc) and the Wayland client; no Xorg, no WM. */
-    printf("XLAUNCH_START\n");
+    printf("XLAUNCH_START\n"); fflush(stdout);
     const char *comp = getenv("WAYLAND_COMPOSITOR");
     char *comp_argv[32]; int cn = 0;
     /* A compositor whose path is a Python script (e.g. the qtile-wayland
@@ -140,10 +140,24 @@ int main(int argc, char **argv) {
         bpath[n] = 0;
         if (access("/usr/bin/dbus-daemon", X_OK) == 0 && access(bpath, F_OK) != 0) {
           char addr[160]; snprintf(addr, sizeof addr, "--address=unix:path=%s", bpath);
-          char *db[] = { "/usr/bin/dbus-daemon", "--session", addr, "--nofork", "--nopidfile", NULL };
-          pid_t dp = run(db);
-          (void)dp;
-          msleep(300);
+          /* Under a loaded host the guest can be 10-50x slower than real
+           * time; dbus-daemon defaults auth_timeout to 30 s and drops the
+           * connection mid-handshake. Raise the limit. */
+          FILE *sbf = fopen("/tmp/wlbus.conf", "w");
+          if (sbf) {
+            fprintf(sbf, "<busconfig><type>session</type><listen>unix:path=%s</listen>"
+                    "<auth>EXTERNAL</auth>"
+                    "<policy context=\"default\"><allow user=\"*\"/><allow own=\"*\"/>"
+                    "<allow send_destination=\"*\" eavesdrop=\"true\"/>"
+                    "<allow eavesdrop=\"true\"/></policy>"
+                    "<limit name=\"auth_timeout\">600000</limit>"
+                    "</busconfig>\n", bpath);
+            fclose(sbf);
+            char *db[] = { "/usr/bin/dbus-daemon", "--config-file=/tmp/wlbus.conf", "--nofork", "--nopidfile", NULL };
+            pid_t dp = run(db);
+            (void)dp;
+            msleep(300);
+          }
         }
         /* Optional permissive org.gnome.SessionManager stub on the session
          * bus (gnome-shell's gnomeSession.js blocks on RegisterClient for
@@ -172,7 +186,9 @@ int main(int argc, char **argv) {
               "<allow user=\"*\"/><allow own=\"*\"/>"
               "<allow send_destination=\"*\" eavesdrop=\"true\"/>"
               "<allow eavesdrop=\"true\"/>"
-              "</policy></busconfig>\n", bf);
+              "</policy>"
+              "<limit name=\"auth_timeout\">600000</limit>"
+              "</busconfig>\n", bf);
         fclose(bf);
         char *sb[] = { "/usr/bin/dbus-daemon", "--config-file=/tmp/sysbus.conf", "--nofork", "--nopidfile", NULL };
         pid_t sp = run(sb);
@@ -207,7 +223,7 @@ int main(int argc, char **argv) {
     mkdir("/tmp/.X11-unix", 0777);
     chmod("/tmp/.X11-unix", 01777);
     pid_t wp = run(comp_argv);
-    printf("XLAUNCH_COMP_PID=%d\n", (int)wp);
+    printf("XLAUNCH_COMP_PID=%d\n", (int)wp); fflush(stdout);
     /* Wait for the compositor socket ($XDG_RUNTIME_DIR/wayland-*). */
     char sock[256] = {0};
     /* 5-zone concurrent cold start is slow (other zones share the CPU), so wait
@@ -225,6 +241,31 @@ int main(int argc, char **argv) {
         closedir(dd);
       }
       if (sock[0]) break;
+      if (getenv("XLAUNCH_ECHO_COMP") && (i % 20) == 0) {
+        static int coff = 0;
+        const char *cl = getenv("XLAUNCH_COMP_LOG");
+        int cf = open(cl && cl[0] ? cl : "/tmp/comp.out", O_RDONLY);
+
+        if (cf >= 0) {
+          char cb[2048]; ssize_t cn = pread(cf, cb, sizeof cb - 1, coff); close(cf);
+          if (cn > 0) {
+            int st2 = 0, nl = 0;
+            for (int k = 0; k < (int)cn; k++) {
+              if (cb[k] == '\n') {
+                int l = k - st2 + 1; if (l > 1000) l = 1000;
+                printf("XLAUNCH_COMP[%s] %.*s", getenv("ZONE_ID") ? getenv("ZONE_ID") : "?", l, cb + st2);
+                st2 = k + 1; nl = st2;
+              }
+            }
+            if (nl == 0) {
+              int l = (int)cn; if (l > 1000) l = 1000;
+              printf("XLAUNCH_COMPRAW[%s] %.*s\n", getenv("ZONE_ID") ? getenv("ZONE_ID") : "?", l, cb);
+              coff += cn;
+            } else coff += nl;
+            fflush(stdout);
+          }
+        }
+      }
       int st = 0;
       if (waitpid(wp, &st, WNOHANG) == wp) {
         printf("XLAUNCH_COMP_EXITED st=%d\n", st);
