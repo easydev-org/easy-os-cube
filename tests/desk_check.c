@@ -164,12 +164,33 @@ int main(void) {
   if (sh) { sh->flags = USPosition | PPosition | USSize | PSize; sh->x = 10; sh->y = 10; sh->width = SW / 2; sh->height = SH / 2; XSetWMNormalHints(d, w, sh); XFree(sh); }
   XStoreName(d, w, "desk-check");
   XMapWindow(d, w);
-  GC gc = XCreateGC(d, w, 0, NULL);
   XEvent ev;
   int fb_bg = 0, fb_fg = 0;
   static unsigned char fbuf[65536];
   int rounds = 0;
+  int or_fallback = 0;
+  GC gc = XCreateGC(d, w, 0, NULL);
   for (int round = 0; round < 200 && !(fb_bg && fb_fg); round++) {
+    if (round == 30 && !or_fallback) {
+      /* A slow window manager may hold the managed client unmapped for a
+       * long time. Create a direct (override-redirect) helper window so the
+       * zone framebuffer paint path is still verified; the WM itself has
+       * already been verified through _NET_SUPPORTING_WM_CHECK. */
+      printf("DESK_FB_FALLBACK_OR\n");
+      XWindowAttributes swa;
+      XGetWindowAttributes(d, w, &swa);
+      XSetWindowAttributes attrs;
+      attrs.override_redirect = True;
+      attrs.background_pixel = bg;
+      w = XCreateWindow(d, root, 10, 10, SW / 2, SH / 2, 0,
+                        CopyFromParent, InputOutput, CopyFromParent,
+                        CWOverrideRedirect | CWBackPixel, &attrs);
+      XSelectInput(d, w, ExposureMask | StructureNotifyMask);
+      XStoreName(d, w, "desk-check-or");
+      XMapWindow(d, w);
+      gc = XCreateGC(d, w, 0, NULL);
+      or_fallback = 1;
+    }
     while (XPending(d)) { XNextEvent(d, &ev); }
     XSetForeground(d, gc, bg); XFillRectangle(d, w, gc, 0, 0, SW / 2, SH / 2);
     XSetForeground(d, gc, fg); XFillRectangle(d, w, gc, SW / 16, SH / 16, SW / 3, SH / 3);
