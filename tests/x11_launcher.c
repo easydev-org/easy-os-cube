@@ -167,6 +167,15 @@ int main(int argc, char **argv) {
         (void)sp;
         setenv("DBUS_SYSTEM_BUS_ADDRESS", "unix:path=/tmp/xf-sysbus", 1);
         msleep(300);
+        /* Optional permissive logind stub (org.freedesktop.login1) for
+         * compositors whose native backend takes DRM control via logind
+         * (muffin/cinnamon-wayland). Needs libdbus-1.so.3 in the rootfs. */
+        if (access("/tmp/fake_logind", X_OK) == 0) {
+          char *lb[] = { "/tmp/fake_logind", NULL };
+          pid_t lp = run(lb);
+          (void)lp;
+          msleep(300);
+        }
       }
     }
     const char *rt = getenv("XDG_RUNTIME_DIR");
