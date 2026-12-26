@@ -54,7 +54,7 @@ static pid_t run(char *const argv[]) {
       if (f >= 0) { dup2(f, 1); dup2(f, 2); close(f); }
     }
     if (strstr(argv[0], "/python3") ||
-        (getenv("WAYLAND_LAUNCHER") && !strstr(argv[0], "wlscreencopy") && !strstr(argv[0], "kwin_capture"))) {
+        (getenv("WAYLAND_LAUNCHER") && !strstr(argv[0], "wlscreencopy") && !strstr(argv[0], "kwin_capture") && !strstr(argv[0], "gnome_capture"))) {
       /* Wayland compositors (gnome-shell, qtile) can spam the serial console;
        * their stdout/stderr goes to $XLAUNCH_COMP_LOG (default /tmp/comp.out).
        * Wayland clients keep their own /tmp/demo.out redirection above. */
@@ -247,8 +247,26 @@ int main(int argc, char **argv) {
        * alive for the host scanout switcher. */
       int ready_printed = 0;
       int comp_off = 0;
+      int demo_off = 0;
       for (;;) {
         int kst = 0;
+        if (getenv("XLAUNCH_ECHO_DEMO")) {
+          int df = open("/tmp/demo.out", O_RDONLY);
+          if (df >= 0) {
+            char db[2048]; ssize_t dn = pread(df, db, sizeof db - 1, demo_off); close(df);
+            if (dn > 0) {
+              int st = 0, nl = 0;
+              for (int i = 0; i < (int)dn; i++) {
+                if (db[i] == '\n') {
+                  int l = i - st + 1; if (l > 1000) l = 1000;
+                  printf("XLAUNCH_DEMO[%s] %.*s", getenv("ZONE_ID") ? getenv("ZONE_ID") : "?", l, db + st);
+                  st = i + 1; nl = st;
+                }
+              }
+              demo_off += nl;
+            }
+          }
+        }
         if (getenv("XLAUNCH_ECHO_COMP")) {
           const char *cl = getenv("XLAUNCH_COMP_LOG");
           int cf = open(cl && cl[0] ? cl : "/tmp/comp.out", O_RDONLY);

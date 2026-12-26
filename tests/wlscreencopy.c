@@ -261,8 +261,9 @@ int main(int argc, char **argv) {
      * ScreenShot2 capture helper (blits to /dev/fb0) and keep our painted
      * window alive as the visible desktop content. */
     printf("WL_KEEP_READY out=%dx%d fb=%dx%d bg=%06x fg=%06x\n", W, H, st.keep_fb_w, st.keep_fb_h, st.bg & 0xffffff, st.fg & 0xffffff);
+    const char *cap = access("/tmp/gnome_capture", X_OK) == 0 ? "/tmp/gnome_capture" : "/tmp/kwin_capture";
     pid_t kp = fork();
-    if (kp == 0) { execl("/tmp/kwin_capture", "kwin_capture", (char *)NULL); _exit(127); }
+    if (kp == 0) { execl(cap, cap, (char *)NULL); _exit(127); }
     for (;;) { dispatch_timeout(st.display, 200); }
   }
   if (!st.screencopy || !st.output) { printf("WL_NO_SCREENCOPY\n"); return 1; }
