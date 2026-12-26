@@ -261,6 +261,35 @@ DESKTOPS.update({
                        "libupower-glib.so.3"],
         "session": "phosh",
     },
+    "deepin": {
+        "bins": ["usr/bin/kwin_x11", "usr/bin/kwin_wayland", "usr/bin/dde-session",
+                 "usr/bin/dde-shell", "usr/bin/dde-desktop", "usr/bin/dde-dock",
+                 "usr/bin/dde-file-manager", "usr/bin/dde-control-center",
+                 "usr/lib/Xorg", "usr/bin/xkbcomp",
+                 "usr/bin/dbus-daemon", "usr/bin/dbus-run-session", "usr/bin/dbus-launch",
+                 "usr/bin/bash", "usr/bin/env", "usr/bin/true"],
+        "data": ["etc/fonts", "etc/xdg", "etc/dbus-1", "etc/passwd", "etc/group", "etc/machine-id",
+                 "etc/os-release", "etc/nsswitch.conf", "etc/ld.so.conf", "etc/ld.so.conf.d",
+                 "usr/share/xsessions", "usr/share/wayland-sessions", "usr/share/applications",
+                 "usr/share/icons/Adwaita", "usr/share/icons/hicolor", "usr/share/fonts",
+                 "usr/share/themes", "usr/share/mime", "usr/share/glib-2.0/schemas",
+                 "usr/share/dbus-1", "usr/share/X11/xkb", "usr/share/X11/locale",
+                 "usr/share/xkeyboard-config-2", "usr/lib/locale", "usr/lib/gio/modules",
+                 "usr/share/zoneinfo/UTC", "usr/share/dde", "usr/share/deepin",
+                 "usr/lib/dde-dock", "usr/lib/dde-shell", "usr/lib/dde-session-ctl",
+                 "usr/lib/dde-application-manager", "usr/lib/dde-file-manager",
+                 "usr/lib/dde-control-center", "usr/lib/dde-grand-search-daemon",
+                 "usr/lib/dde-widgets", "usr/share/treeland", "usr/lib/treeland",
+                 "usr/lib/qt6", "usr/lib/qt6/plugins", "usr/lib/treeland/plugins"],
+        "extra_libs": ["libEGL.so.1", "libEGL_mesa.so.0", "libGLESv2.so.2", "libgbm.so.1",
+                       "libdrm.so.2", "libwayland-client.so.0", "libwayland-server.so.0",
+                       "libwayland-egl.so.1", "libxkbcommon.so.0", "libinput.so.10",
+                       "libudev.so.1", "libpixman-1.so.0", "libepoxy.so.0",
+                       "libdde-wlroots.so.0", "libtreeland.so.0",
+                       "libQt6Core.so.6", "libQt6Gui.so.6", "libQt6Widgets.so.6",
+                       "libQt6Quick.so.6", "libQt6Qml.so.6", "libQt6WaylandClient.so.6"],
+        "session": "deepin",
+    },
     "plasma-mobile": {
         "bins": ["usr/bin/kwin_wayland", "usr/bin/kwin_wayland_wrapper", "usr/bin/plasmashell",
                  "usr/bin/startplasma-wayland", "usr/bin/startplasmamobile",
@@ -660,6 +689,25 @@ for vp in cfg["bins"]:
         os.symlink(os.readlink(sp), dp)
     libs |= ldd_libs("/" + os.path.relpath(real, src))
 
+# dconf-service is activated by D-Bus (ca.desrt.dconf) and lives at
+# usr/lib/dconf-service on Arch; without it every GTK/GIO app blocks on the
+# dconf activation timeout.
+for _dc in ["usr/lib/dconf-service", "usr/libexec/dconf-service"]:
+    _r = resolve(_dc)
+    if _r:
+        copy_file(_r)
+        libs |= ldd_libs("/" + os.path.relpath(_r, src))
+
+# gvfsd/gvfsd-fuse link libgvfscommon/libgvfsdaemon from usr/lib/gvfs;
+# glibc does not search that subdir, so place copies in usr/lib.
+for _gv in ["usr/lib/gvfs/libgvfscommon.so", "usr/lib/gvfs/libgvfsdaemon.so"]:
+    _r = resolve(_gv)
+    if _r:
+        copy_file(_r)
+        _out = os.path.join(dst, "usr/lib", os.path.basename(_gv))
+        if not os.path.exists(_out):
+            shutil.copy2(_r, _out)
+
 # desktop plugins (all .so in plugin dir)
 if cfg.get("plugins"):
     sp = os.path.join(src, cfg["plugins"])
@@ -813,7 +861,9 @@ for vp in cfg.get("etc", []):
 
 # gdk-pixbuf 2.42 with built-in PNG/JPEG decoders (the Arch 2.44 routes PNG
 # through glycin, whose async-io worker threads fail under the zone ABI).
-gpk = os.environ.get("GPK242", "/tmp/gpk242/usr/lib/x86_64-linux-gnu")
+gpk = os.environ.get("GPK242", "/disks/work/uxa/gpk242/usr/lib/x86_64-linux-gnu")
+if not os.path.isdir(gpk) and os.path.isdir("/tmp/gpk242/usr/lib/x86_64-linux-gnu"):
+    gpk = "/tmp/gpk242/usr/lib/x86_64-linux-gnu"
 if os.path.isdir(gpk):
     os.makedirs(os.path.join(dst, "usr/lib/gdk-pixbuf-2.0/2.10.0/loaders"), exist_ok=True)
     for n in os.listdir(gpk):
