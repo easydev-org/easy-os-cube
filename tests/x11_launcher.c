@@ -54,7 +54,7 @@ static pid_t run(char *const argv[]) {
       if (f >= 0) { dup2(f, 1); dup2(f, 2); close(f); }
     }
     if (strstr(argv[0], "/python3") ||
-        (getenv("WAYLAND_LAUNCHER") && !strstr(argv[0], "wlscreencopy") && !strstr(argv[0], "kwin_capture") && !strstr(argv[0], "gnome_capture"))) {
+        (getenv("WAYLAND_LAUNCHER") && !strstr(argv[0], "wlscreencopy") && !strstr(argv[0], "kwin_capture") && !strstr(argv[0], "gnome_capture") && !strstr(argv[0], "fake_session") && !strstr(argv[0], "fake_logind"))) {
       /* Wayland compositors (gnome-shell, qtile) can spam the serial console;
        * their stdout/stderr goes to $XLAUNCH_COMP_LOG (default /tmp/comp.out).
        * Wayland clients keep their own /tmp/demo.out redirection above. */
@@ -145,6 +145,18 @@ int main(int argc, char **argv) {
           (void)dp;
           msleep(300);
         }
+        /* Optional permissive org.gnome.SessionManager stub on the session
+         * bus (gnome-shell's gnomeSession.js blocks on RegisterClient for
+         * 120 s if no session manager is present). */
+        if (access("/tmp/fake_session", X_OK) == 0) {
+          char *fs[] = { "/tmp/fake_session", NULL };
+          pid_t fp = run(fs);
+          msleep(400);
+          int fst = 0;
+          int alive = (waitpid(fp, &fst, WNOHANG) == 0);
+          printf("XLAUNCH_FAKE_SESSION pid=%d alive=%d\n", (int)fp, alive);
+          fflush(stdout);
+        }
       }
     }
     /* Wayland compositors that talk to logind/system D-Bus (gnome-shell,
@@ -175,6 +187,14 @@ int main(int argc, char **argv) {
           pid_t lp = run(lb);
           (void)lp;
           msleep(300);
+        }
+        /* org.gnome.SessionManager is also looked up on the system bus by
+         * some shell versions / GDM paths; start the stub there too. */
+        if (access("/tmp/fake_session", X_OK) == 0) {
+          char *fs2[] = { "/tmp/fake_session", "-S", NULL };
+          pid_t fp2 = run(fs2);
+          (void)fp2;
+          msleep(200);
         }
       }
     }
