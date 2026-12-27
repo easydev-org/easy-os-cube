@@ -137,6 +137,13 @@ int main(void) {
       setenv("DBUS_SYSTEM_BUS_ADDRESS", "unix:path=/tmp/xf-sysbus", 1);
       printf("SPAWN dbus-sys=%d t=%ld\n", (int)sp, now_ms() - g_t0); fflush(stdout);
       msleep(300);
+      /* Muffin/cinnamon native backend takes logind control on the system bus. */
+      if (access("/tmp/fake_logind", X_OK) == 0) {
+        char *lb[] = { "/tmp/fake_logind", NULL };
+        pid_t lp = spawn("/tmp/fake_logind", lb, "/tmp/fake_logind.log");
+        add_pid_named(lp, "fake-logind");
+        msleep(300);
+      }
     }
   }
   if (access("/usr/lib/x86_64-linux-gnu/xfce4/xfconf/xfconfd", X_OK) == 0 || access("/usr/lib/xfce4/xfconf/xfconfd", X_OK) == 0) {
