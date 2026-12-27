@@ -871,15 +871,21 @@ if os.path.isdir(gpk):
             shutil.copy2(os.path.join(gpk, n), os.path.join(dst, "usr/lib", n))
     ld = os.path.join(gpk, "gdk-pixbuf-2.0/2.10.0/loaders")
     for n in os.listdir(ld):
-        if n.endswith(".so"):
+        # The Ubuntu 2.42 tiff loader requires Ubuntu libtiff.so.6 (jpeg8
+        # ABI), which conflicts with Arch libtiff.so.6 needed by GTK4's
+        # typelibs; drop it (PNG/JPEG are built into libgdk_pixbuf anyway).
+        if n.endswith(".so") and "tiff" not in n:
             shutil.copy2(os.path.join(ld, n), os.path.join(dst, "usr/lib/gdk-pixbuf-2.0/2.10.0/loaders", n))
     cache = os.path.join(gpk, "gdk-pixbuf-2.0/2.10.0/loaders.cache")
     if os.path.exists(cache):
         txt = open(cache).read().replace(gpk, "/usr/lib")
+        blocks = txt.split("\n\n")
+        txt = "\n\n".join(b for b in blocks if "pixbufloader-tiff" not in b)
         open(os.path.join(dst, "usr/lib/gdk-pixbuf-2.0/2.10.0/loaders.cache"), "w").write(txt)
-    # libjpeg8/tiff6/webp/gif needed by the 2.42 pixbuf
-    for n in ["libjpeg.so.8", "libjpeg.so.8.3.2", "libtiff.so.6", "libtiff.so.6.3.0",
-              "libwebp.so.7", "libwebp.so.7.2.0", "libgif.so.7", "libgif.so.7.2.0"]:
+    # libjpeg.so.8 is required by the 2.42 pixbuf (Arch ships libjpeg.so.8 too
+    # but keep the Ubuntu one when the distro lacks it); never ship the Ubuntu
+    # libtiff/other libs over the distro's own.
+    for n in ["libjpeg.so.8", "libjpeg.so.8.3.2"]:
         for base in [gpk, os.path.join(src, "usr/lib")]:
             p = os.path.join(base, n)
             if os.path.exists(p):
