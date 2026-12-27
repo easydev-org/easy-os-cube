@@ -129,6 +129,13 @@ int main(int argc, char **argv) {
     /* Create the runtime dir BEFORE starting the compositor (sway binds its
      * Wayland socket there at startup). */
     if (getenv("WAYLAND_SETUID")) { setgid(1000); setuid(1000); }
+    /* Create XDG_RUNTIME_DIR before any service is started: dbus-daemon needs
+     * it for its transient service directory, and dconf clients need it for
+     * the user database shm file (without it dconf commits time out). */
+    {
+      const char *rt0 = getenv("XDG_RUNTIME_DIR");
+      if (rt0 && rt0[0]) { mkdir(rt0, 0700); chmod(rt0, 0700); }
+    }
     /* Start a private session bus in wayland mode when DBUS_SESSION_BUS_ADDRESS
      * is set but no bus is running (gnome-shell/mutter need one). */
     {
