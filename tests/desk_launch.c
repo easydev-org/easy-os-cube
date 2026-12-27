@@ -276,7 +276,9 @@ int main(void) {
     /* Cinnamon 6.x is both the window manager and the desktop shell (it embeds
      * libmuffin); a separate muffin process would fight it for the WM selection
      * and crash when replaced. Start cinnamon --replace plus nemo (file manager). */
-    char *ca[] = { "/usr/bin/cinnamon", "--replace", NULL };
+    /* On the X11 launcher path force the X11 backend; the native (Wayland)
+     * backend needs DRM devices which the zone has no access to. */
+    char *ca[] = { "/usr/bin/cinnamon", "--x11", "--replace", NULL };
     pid_t sp = spawn("/usr/bin/cinnamon", ca, "/tmp/wm.out"); add_pid_named(sp, "cinnamon");
     printf("SPAWN cinnamon=%d t=%ld\n", (int)sp, now_ms() - g_t0); fflush(stdout);
     { int wc = wait_class(d, "cinnamon", 60); printf("DESK_STAGE cinnamon=%d t=%ld\n", wc, now_ms() - g_t0); fflush(stdout); }
