@@ -495,6 +495,7 @@ DESKTOPS.update({
     },
     "enlightenment": {
         "bins": ["usr/lib/Xorg", "usr/bin/enlightenment", "usr/bin/enlightenment_start",
+                 "usr/bin/efreetd",
                  "usr/bin/terminology", "usr/bin/dbus-daemon", "usr/bin/dbus-run-session",
                  "usr/bin/dbus-launch", "usr/bin/xkbcomp", "usr/bin/bash", "usr/bin/env", "usr/bin/true"],
         "data": ["etc/fonts", "etc/xdg", "etc/dbus-1", "etc/passwd", "etc/group", "etc/machine-id",
@@ -506,7 +507,8 @@ DESKTOPS.update({
                  "usr/lib/locale", "usr/lib/gio/modules", "usr/share/zoneinfo/UTC",
                  "usr/share/enlightenment", "usr/share/terminology", "usr/share/elementary",
                  "usr/lib/enlightenment",
-                 "usr/lib/evas", "usr/lib/ecore_evas", "usr/lib/edje", "usr/lib/elementary"],
+                 "usr/lib/evas", "usr/lib/ecore_evas", "usr/lib/edje", "usr/lib/elementary",
+                 "usr/lib/efreet"],
         "etc": ["etc/enlightenment", "etc/xdg/enlightenment"],
         "session": "enlightenment",
     },
