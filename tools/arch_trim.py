@@ -510,6 +510,7 @@ DESKTOPS.update({
                  "usr/lib/evas", "usr/lib/ecore_evas", "usr/lib/edje", "usr/lib/elementary",
                  "usr/lib/efreet"],
         "etc": ["etc/enlightenment", "etc/xdg/enlightenment"],
+        "extra_libs": ["libbluetooth.so.3"],
         "session": "enlightenment",
     },
     "budgie": {
