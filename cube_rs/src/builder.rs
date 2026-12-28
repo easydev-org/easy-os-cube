@@ -398,13 +398,13 @@ fn copy_from_context(dst: &mut Tree, ctx: &Tree, src: &[u8], target: &[u8]) -> u
     n
 }
 
-/// Run one RUN command through the zone spawner (`IF_CUBE_SPAWN`): the
+/// Run one RUN command through init's dynamic spawn (`IF_INIT_CTL`): the
 /// builder holds no loader of its own (seL4: only init owns child address
 /// spaces), so `RUN` is an explicit request to the spawner with the current
 /// tree snapshot and the command. Returns false when no spawner is granted.
 fn run_step(tree: &mut Tree, cmd: &[u8], _upper_slot: usize) -> bool {
     if !crate::spawn::enabled() {
-        console(b"[builder] RUN needs IF_CUBE_SPAWN (issue #10)\n");
+        console(b"[builder] RUN needs IF_INIT_CTL (issue #10)\n");
         return false;
     }
     let img = match registry::pack_tree_vec(tree) { Some(i) => i, None => { console(b"[builder] pack fail\n"); return false; } };

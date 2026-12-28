@@ -8,11 +8,11 @@
 //!     heap memory provided by `easy-alloc`;
 //!   * network: registry pull and TLS use coreland's `netstack` (`IF_NET_REQ`)
 //!     and `virtio-rng` (`IF_RNG`) through Frame transfers;
-//!   * spawning containers / native services / VMs is delegated to the
-//!     zone spawner interface (`IF_CUBE_SPAWN`, kind 23) because under the
-//!     seL4 ABI only `init` may build child address spaces (coreland issue
-//!     #10). When no spawner is granted the runtime returns ENOSYS instead of
-//!     re-implementing a loader.
+//!   * spawning containers / replicas is delegated to coreland `init`
+//!     (`IF_INIT_CTL` OP_SPAWN/OP_WAIT/OP_KILL, issue #10) because under the
+//!     seL4 ABI only `init` may build child address spaces. Without the
+//!     control endpoint the runtime returns ENOSYS instead of re-implementing
+//!     a loader.
 //!
 //! Session protocol (`easy_svc::session`, `provides = [ IF_CUBE_CTL ]`):
 //!   SOP_VER            0x102 -> 1
@@ -58,8 +58,6 @@ mod service;
 getrandom::register_custom_getrandom!(crate::tls::fill_random);
 
 pub use service::IF_CUBE_CTL;
-/// Interface kind of the zone spawner (init/zone manager; coreland issue #10).
-pub const IF_CUBE_SPAWN: u16 = 23;
 
 
 
@@ -459,7 +457,7 @@ fn orch_stop() -> u64 {
 fn main() -> ! {
     // Grant order is declared in service.rs (see manifest `requires`):
     //   0 OwnEndpoint, 1 OwnReply, 2 IF_NET_REQ (netstack), 3 IF_RNG,
-    //   4 IF_TIMER, 5 IF_CUBE_SPAWN, 6 IF_MEMMGR, 7 untyped(20).
+    //   4 IF_TIMER, 5 IF_INIT_CTL, 6 IF_MEMMGR, 7 untyped(20).
     let mut ep = 0u64;
     let mut rep = 0u64;
     let mut net_ep = 0u64;
