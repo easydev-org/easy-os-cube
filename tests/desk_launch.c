@@ -124,6 +124,7 @@ int main(void) {
     if (bf) {
       fputs("<busconfig><type>system</type>"
             "<listen>unix:path=/tmp/xf-sysbus</listen>"
+            "<servicedir>/tmp/dbus-services</servicedir>"
             "<auth>EXTERNAL</auth>"
             "<policy context=\"default\">"
             "<allow user=\"*\"/><allow own=\"*\"/>"
@@ -219,11 +220,30 @@ int main(void) {
   } else if (strcmp(sess, "enlightenment") == 0) {
     /* Enlightenment's E_Sys module connects to the system bus. There is no
      * system bus in the zone, so start a private permissive one and point
-     * DBUS_SYSTEM_BUS_ADDRESS at it. */
+     * DBUS_SYSTEM_BUS_ADDRESS at it.  Provide .service files for the UDisks
+     * stub BEFORE dbus-daemon starts: StartServiceByName looks up servicedir
+     * before checking whether the name is already owned. */
+    mkdir("/tmp/dbus-services", 0755);
+    {
+      const char *svcs[2][2] = {
+        { "org.freedesktop.UDisks2.service", "org.freedesktop.UDisks2" },
+        { "org.freedesktop.UDisks.service", "org.freedesktop.UDisks" },
+      };
+      for (int si = 0; si < 2; si++) {
+        char sp[128];
+        snprintf(sp, sizeof sp, "/tmp/dbus-services/%s", svcs[si][0]);
+        FILE *sf = fopen(sp, "w");
+        if (sf) {
+          fprintf(sf, "[D-BUS Service]\nName=%s\nExec=/tmp/fake_udisks2\n", svcs[si][1]);
+          fclose(sf);
+        }
+      }
+    }
     FILE *bf = fopen("/tmp/sysbus.conf", "w");
     if (bf) {
       fputs("<busconfig><type>system</type>"
             "<listen>unix:path=/tmp/xf-sysbus</listen>"
+            "<servicedir>/tmp/dbus-services</servicedir>"
             "<auth>EXTERNAL</auth>"
             "<policy context=\"default\">"
             "<allow user=\"*\"/><allow own=\"*\"/>"
@@ -237,6 +257,15 @@ int main(void) {
       setenv("DBUS_SYSTEM_BUS_ADDRESS", "unix:path=/tmp/xf-sysbus", 1);
       printf("SPAWN dbus-sys=%d t=%ld\n", (int)sp, now_ms() - g_t0); fflush(stdout);
       msleep(300);
+      /* Minimal org.freedesktop.UDisks2 stub: the trim rootfs has no udisksd,
+       * and enlightenment_fm's StartServiceByName callback aborts module init
+       * when activation fails (it parses the error body as a uint). */
+      if (access("/tmp/fake_udisks2", X_OK) == 0) {
+        char *ub[] = { "/tmp/fake_udisks2", NULL };
+        pid_t up = spawn("/tmp/fake_udisks2", ub, "/tmp/fake_udisks2.log");
+        add_pid_named(up, "fake-udisks2");
+        msleep(200);
+      }
     }
     /* enlightenment refuses to run directly: use the enlightenment_start
      * launcher which sets up paths/env and execs the real binary. */
@@ -291,7 +320,7 @@ int main(void) {
   if (d) XCloseDisplay(d);
   { int f = open("/tmp/xfce_ready", O_WRONLY | O_CREAT | O_TRUNC, 0666); if (f >= 0) { if (write(f, "1\n", 2) < 0) {} close(f); } }
   printf("DESK_LAUNCH_STARTED n=%d t=%ld\n", g_npids, now_ms() - g_t0); fflush(stdout);
-  const char *logs[] = { "/tmp/dbus.log", "/tmp/xfconfd.log", "/tmp/wm.out", "/tmp/panel.out", "/tmp/desktop.out", "/tmp/thunar.out", "/tmp/terminal.out", "/tmp/qtile.log", "/root/.e-log.log" };
+  const char *logs[] = { "/tmp/dbus.log", "/tmp/xfconfd.log", "/tmp/wm.out", "/tmp/panel.out", "/tmp/desktop.out", "/tmp/thunar.out", "/tmp/terminal.out", "/tmp/qtile.log", "/root/.e-log.log", "/tmp/fake_udisks2.log" };
   long log_off[10] = {0,0,0,0,0,0,0,0,0,0};
   int tick = 0;
   for (;;) {
