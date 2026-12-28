@@ -1,9 +1,14 @@
 [workspace]
 resolver = "2"
-members = ["imagefs_rs", "cube_rs", "cubectl", "rngd", "desktop_rs"]
+members = ["cube_rs", "cubectl", "desktop_rs"]
 
 [workspace.dependencies]
-easyrt = { git = "https://github.com/easydev-org/easy-os-easyrt.git", branch = "main" }
+easyrt = { git = "https://github.com/easydev-org/easy-os-kernel.git", branch = "main", default-features = false }
+easy-svc = { git = "https://github.com/easydev-org/easy-os-coreland.git", branch = "main" }
+easy-alloc = { git = "https://github.com/easydev-org/easy-os-coreland.git", branch = "main" }
+fs-image = { git = "https://github.com/easydev-org/easy-os-coreland.git", branch = "main" }
+vfsd = { git = "https://github.com/easydev-org/easy-os-coreland.git", branch = "main" }
+displayd = { git = "https://github.com/easydev-org/easy-os-coreland.git", branch = "main" }
 miniz_oxide = { git = "https://github.com/Frommi/miniz_oxide.git", tag = "0.8.9", default-features = false, features = ["with-alloc"] }
 
 [profile.release]

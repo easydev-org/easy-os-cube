@@ -7,17 +7,7 @@ edition = "2021"
 name = "zonecomp"
 path = "src/bin/zonecomp.rs"
 
-[[bin]]
-name = "displaymux"
-path = "src/bin/displaymux.rs"
-
 [dependencies]
 easyrt = { workspace = true }
-
-[[bin]]
-name = "displaysrv"
-path = "src/bin/displaysrv.rs"
-
-[[bin]]
-name = "gpud"
-path = "src/bin/gpud.rs"
+easy-svc = { workspace = true }
+displayd = { workspace = true }
