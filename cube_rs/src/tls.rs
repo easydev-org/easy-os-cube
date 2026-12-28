@@ -12,8 +12,9 @@
 // plaintext before the TLS handshake.
 
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicUsize, Ordering};
 use easyrt as e;
+use crate::net::{Tcp, rng_fill};
+use crate::time;
 
 pub struct Resp {
     pub status: u64,
@@ -31,9 +32,9 @@ static mut BOOT_UNIX: u64 = 0;
 /// page into a static. Must be called at the very start of `main()`.
 pub fn capture_startup_env() {
     let mut val = 0u64;
-    for i in 0..e::startup_env_count() {
+    for i in 0..16 {
         let mut tmp = [0u8; 64];
-        let n = e::startup_env(i, &mut tmp);
+        let n = easy_svc::startup::env(i, &mut tmp);
         let v = &tmp[..n];
         if let Some(rest) = v.strip_prefix(b"CUBE_BOOT_UNIX=") {
             let mut b = 0u64;
@@ -53,7 +54,7 @@ fn unix_now() -> u64 {
         .unwrap_or(DEFAULT_UNIX);
     let booted = unsafe { BOOT_UNIX };
     if booted > 1_500_000_000 { base = booted; }
-    base.saturating_add(e::clock_ns() / 1_000_000_000)
+    base.saturating_add(time::now_ns() / 1_000_000_000)
 }
 
 #[derive(Debug)]
@@ -125,52 +126,23 @@ fn build_config(roots: &[Vec<u8>]) -> Option<alloc::sync::Arc<rustls::ClientConf
     Some(alloc::sync::Arc::new(cfg))
 }
 
-fn write_all_tcp(req: u64, rep: u64, buf: &mut e::SharedBuffer, data: &[u8]) -> bool {
-    let mut off = 0usize;
-    let mut stalls = 0u32;
-    while off < data.len() {
-        let n = core::cmp::min(data.len() - off, buf.len());
-        buf.as_mut_slice()[..n].copy_from_slice(&data[off..off + n]);
-        let w = e::tcp_write(req, rep, buf, n) as usize;
-        if w == 0 {
-            stalls += 1;
-            if stalls > 200000 { return false; }
-            e::yield_now();
-        } else {
-            off += w;
-            stalls = 0;
-        }
+static mut TLS_TCP: Option<Tcp> = None;
+static mut TLS_RNG_EP: u64 = 0;
+
+/// Configure the mechanism endpoints used by the TLS transport: netstack
+/// (`IF_NET_REQ`) for TCP and `virtio-rng` (`IF_RNG`) for randomness.
+pub fn init(net_ep: u64, rng_ep: u64) {
+    unsafe {
+        TLS_RNG_EP = rng_ep;
+        TLS_TCP = Tcp::open(net_ep);
     }
-    true
 }
 
-fn tcp_connect(req: u64, rep: u64, ip: u32, port: u16) -> bool {
-    let mut spec = [0u8; 40];
-    let pre = b"connect:";
-    spec[..pre.len()].copy_from_slice(pre);
-    let mut sl = pre.len();
-    let oct = ip.to_le_bytes();
-    for i in 0..4 {
-        if i > 0 { spec[sl] = b'.'; sl += 1; }
-        let mut v = oct[i];
-        let mut d = [0u8; 3]; let mut n = 0usize;
-        if v == 0 { d[0] = b'0'; n = 1; }
-        while v > 0 { d[n] = b'0' + v % 10; n += 1; v /= 10; }
-        for k in (0..n).rev() { spec[sl] = d[k]; sl += 1; }
-    }
-    spec[sl] = b':'; sl += 1;
-    let mut pd = [0u8; 6]; let mut pn = 0usize; let mut pv = port;
-    if pv == 0 { pd[0] = b'0'; pn = 1; }
-    while pv > 0 { pd[pn] = b'0' + (pv % 10) as u8; pn += 1; pv /= 10; }
-    for k in (0..pn).rev() { spec[sl] = pd[k]; sl += 1; }
-    if !e::tcp_open(req, rep, &spec[..sl]) { return false; }
-    let mut tries = 0u64;
-    while !e::tcp_connected(req, rep) {
-        e::sleep(2); tries += 1;
-        if tries > 2000 { e::tcp_close(req, rep); return false; }
-    }
-    true
+pub fn tls_tcp() -> Option<&'static mut Tcp> {
+    unsafe { TLS_TCP.as_mut() }
 }
+
+fn sleep_ms(ms: u32) { time::sleep_ms(ms); }
 
 /// Parse a header value (case-insensitive) from a header list.
 pub fn header<'a>(headers: &'a [(Vec<u8>, Vec<u8>)], name: &[u8]) -> Option<&'a [u8]> {
@@ -319,18 +291,16 @@ fn response_done(plain: &[u8], eof: bool) -> Option<usize> {
 pub fn https_request(
     ip: u32, port: u16, proxy: Option<(u32, u16)>, sni: &[u8], req: &[u8], max_resp: usize,
 ) -> Option<Resp> {
-    let t0 = e::clock_ns();
+    let t0 = time::now_ns();
     let res = https_request_inner(ip, port, proxy, sni, req, max_resp);
-    let dt = (e::clock_ns() - t0) / 1_000_000;
+    let dt = (time::now_ns().saturating_sub(t0)) / 1_000_000;
     e::console_write(b"[tls] "); e::console_write(if res.is_some() { b"ok " } else { b"FAIL " }); e::console_write(alloc::format!("{}ms req={} bytes\n", dt, req.len()).as_bytes());
     res
 }
 fn https_request_inner(
     ip: u32, port: u16, proxy: Option<(u32, u16)>, sni: &[u8], req: &[u8], max_resp: usize,
 ) -> Option<Resp> {
-    let req_ep = e::endpoint_named(b"tcp-req-send")?;
-    let rep_ep = e::endpoint_named(b"tcp-rep-recv")?;
-    let mut buf = e::SharedBuffer::create(64 * 1024)?;
+    let tcp = tls_tcp()?;
     let roots = load_roots(crate::registry::gunzip_pub);
     if roots.is_empty() { e::console_write(b"[tls] no roots\n"); return None; }
     let cfg = build_config(&roots)?;
@@ -338,10 +308,10 @@ fn https_request_inner(
 
     // 1) TCP connect (direct or via HTTP CONNECT proxy).
     let (t_ip, t_port) = proxy.unwrap_or((ip, port));
-    if !tcp_connect(req_ep, rep_ep, t_ip, t_port) {
-        e::console_write(b"[tls] tcp connect fail\n");
-        return None;
-    }
+    let h = match tcp.connect(t_ip, t_port, &mut sleep_ms) {
+        Some(h) => h,
+        None => { e::console_write(b"[tls] tcp connect fail\n"); return None; }
+    };
     if proxy.is_some() {
         let mut c = Vec::new();
         c.extend_from_slice(b"CONNECT ");
@@ -349,31 +319,32 @@ fn https_request_inner(
         c.extend_from_slice(b":443 HTTP/1.1\r\nHost: ");
         c.extend_from_slice(sni);
         c.extend_from_slice(b":443\r\n\r\n");
-        if !write_all_tcp(req_ep, rep_ep, &mut buf, &c) { e::tcp_close(req_ep, rep_ep); return None; }
+        if !tcp.write_all(h, &c, &mut sleep_ms) { tcp.close(h); return None; }
         let mut hdr: Vec<u8> = Vec::new();
         let mut idle = 0u64;
         while find_hdr_end(&hdr).is_none() {
-            let r = e::tcp_read(req_ep, rep_ep, &buf, buf.len()) as usize;
+            let mut tmp = [0u8; 4096];
+            let r = tcp.read(h, &mut tmp);
             if r == 0 {
                 idle += 1;
-                if idle > 400000 { e::tcp_close(req_ep, rep_ep); return None; }
-                e::yield_now();
+                if idle > 400000 { tcp.close(h); return None; }
+                time::yield_now();
                 continue;
             }
             idle = 0;
-            if hdr.len() > 8192 { e::tcp_close(req_ep, rep_ep); return None; }
-            hdr.extend_from_slice(&buf.as_slice()[..r]);
+            if hdr.len() > 8192 { tcp.close(h); return None; }
+            hdr.extend_from_slice(&tmp[..r]);
         }
         let he = find_hdr_end(&hdr)?;
         if !hdr[..he].starts_with(b"HTTP/1.1 200") && !hdr[..he].starts_with(b"HTTP/1.0 200") {
             e::console_write(b"[tls] connect proxy refused\n");
-            e::tcp_close(req_ep, rep_ep);
+            tcp.close(h);
             return None;
         }
     }
 
     let mut conn = match rustls::client::UnbufferedClientConnection::new(cfg, name) {
-        Ok(c) => c, Err(_) => { e::tcp_close(req_ep, rep_ep); return None; }
+        Ok(c) => c, Err(_) => { tcp.close(h); return None; }
     };
     let mut inbuf: Vec<u8> = Vec::new();
     let mut plain: Vec<u8> = Vec::new();
@@ -442,7 +413,7 @@ fn https_request_inner(
         if discard > 0 { let d = core::cmp::min(discard, buf_in.len()); buf_in.drain(..d); }
         inbuf = buf_in;
         if !out.is_empty() {
-            if !write_all_tcp(req_ep, rep_ep, &mut buf, &out) { closed = true; }
+            if !tcp.write_all(h, &out, &mut sleep_ms) { closed = true; }
         }
         if closed { eof = true; break; }
         if got_plain {
@@ -462,19 +433,20 @@ fn https_request_inner(
         }
         got_plain = false;
         if need_read {
-            let r = e::tcp_read(req_ep, rep_ep, &buf, buf.len()) as usize;
+            let mut tmp = [0u8; 16384];
+            let r = tcp.read(h, &mut tmp);
             if r == 0 {
                 idle += 1;
                 if idle > 400000 { break; }
-                e::yield_now();
+                time::yield_now();
             } else {
                 idle = 0;
                 if inbuf.len() + r > (4 << 20) { break; }
-                inbuf.extend_from_slice(&buf.as_slice()[..r]);
+                inbuf.extend_from_slice(&tmp[..r]);
             }
         }
     }
-    e::tcp_close(req_ep, rep_ep);
+    tcp.close(h);
     let he = find_hdr_end(&plain)?;
     let (status, headers) = parse_head(&plain[..he - 4])?;
     let mut body = plain[he..].to_vec();
@@ -500,33 +472,18 @@ fn https_request_inner(
 #[no_mangle]
 pub extern "C" fn __stack_chk_fail() -> ! {
     e::console_write(b"[tls] stack check fail\n");
-    loop { e::yield_now(); }
+    loop { time::yield_now(); }
 }
 
-/// RDRAND-based entropy for the custom getrandom provider.
-/// Request `dest.len()` bytes from the ring-3 virtio-rng service (`rngd`) via
-/// the named endpoints granted by init. Returns true on success.
-fn rngd_fill(dest: &mut [u8]) -> bool {
-    let req_ep = match e::endpoint_named(b"rng-req-send") { Some(v) => v, None => return false };
-    let rep_ep = match e::endpoint_named(b"rng-rep-recv") { Some(v) => v, None => return false };
-    let n = core::cmp::min(dest.len(), 4096);
-    if n == 0 { return true; }
-    let mut buf = match e::SharedBuffer::create(n) { Some(b) => b, None => return false };
-    let mut off = 0usize;
-    while off < dest.len() {
-        let n = core::cmp::min(dest.len() - off, n);
-        e::send_cap(req_ep, n as u64, buf.cap_slot());
-        let got = e::recv(rep_ep) as usize;
-        if got == 0 || got > n { return false; }
-        dest[off..off + got].copy_from_slice(&buf.as_slice()[..got]);
-        off += got;
-    }
-    true
+/// Entropy for the custom getrandom provider: coreland's `virtio-rng`
+/// server (`IF_RNG`) when granted; otherwise RDRAND.
+fn rng_service_fill(dest: &mut [u8]) -> bool {
+    rng_fill(unsafe { TLS_RNG_EP }, dest)
 }
 
 pub fn fill_random(dest: &mut [u8]) -> Result<(), getrandom::Error> {
     static mut RNG_SRC: u8 = 0;
-    if rngd_fill(dest) {
+    if rng_service_fill(dest) {
         unsafe { if RNG_SRC == 0 { RNG_SRC = 1; e::console_write(b"[tls] rng: virtio-rng\n"); } }
         return Ok(());
     }
@@ -545,7 +502,7 @@ pub fn fill_random(dest: &mut [u8]) -> Result<(), getrandom::Error> {
                 if good != 0 { break; }
                 tries += 1;
                 if tries > 64 {
-                    v = e::clock_ns().wrapping_mul(0x9e3779b97f4a7c15) | 1;
+                    v = time::now_ns().wrapping_mul(0x9e3779b97f4a7c15) | 1;
                     break;
                 }
 
@@ -553,12 +510,11 @@ pub fn fill_random(dest: &mut [u8]) -> Result<(), getrandom::Error> {
             val = v;
         }
         #[cfg(not(target_arch = "x86_64"))]
-        { val = e::clock_ns().wrapping_mul(0x9e3779b97f4a7c15); }
+        { val = time::now_ns().wrapping_mul(0x9e3779b97f4a7c15); }
         let bytes = val.to_le_bytes();
         let n = core::cmp::min(8, dest.len() - i);
         dest[i..i + n].copy_from_slice(&bytes[..n]);
         i += n;
     }
-    let _ = AtomicUsize::new(0).load(Ordering::Relaxed);
     Ok(())
 }

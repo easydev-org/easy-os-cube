@@ -33,10 +33,8 @@ LIB="$EASYRT/target/$TGT/debug/libeasyrt.rlib"
 [ -f "$LIB" ] || { echo "no easyrt lib"; exit 1; }
 
 echo "[2/5] building imagefs_rs + linuxserver"
-# imagefs
-mkdir -p "$OUT/imgfs"; cp "$S/imagefs_rs/src/main.rs" "$OUT/imgfs/main.rs"
-rustc --edition 2021 --target $TGT -O -C panic=abort -C link-arg=-nostdlib -C link-arg=-static -C link-arg=-no-pie -C linker=cc \
-  --extern easyrt="$LIB" -o "$OUT/imagefs" "$OUT/imgfs/main.rs" 2>&1 | grep -E "^error" -A6 | head -20 || true
+# imagefs_rs is retired: use coreland fs-image
+cp /disks/work/easy-os-coreland/target/x86_64-unknown-none/release/fs-image "$OUT/imagefs" 2>/dev/null || true
 [ -x "$OUT/imagefs" ] || { echo "imagefs build failed"; exit 1; }
 # linuxserver without embedded rootfs (uses /etc/cube/cmd)
 mkdir -p "$OUT/lsrv/src" "$OUT/lsrv/.cargo"

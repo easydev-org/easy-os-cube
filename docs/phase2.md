@@ -41,9 +41,9 @@ terminal endpoints granted by its launcher/zone manager.
   `cube_rs` therefore snapshots the startup env (`CUBE_BOOT_UNIX`) into a static
   at the very start of `main()` (`tls::capture_startup_env`).
 * Randomness: `getrandom` custom provider (`tls::fill_random`). It first asks
-  the ring-3 **virtio-rng service** (`rngd/`, virtio-mmio device id 4) over the
+  the ring-3 **virtio-rng service** (`virtio-rng` (coreland), virtio-mmio device id 4) over the
   named endpoints `rng-req-send` / `rng-rep-recv` (client sends `len` with a
-  SharedBuffer cap, rngd fills it from the device via its `rng-queue` DMA page
+  SharedBuffer cap, virtio-rng fills it from the device via its `rng-queue` DMA page
   and replies `len`), logging `[tls] rng: virtio-rng`; if the device/service
   is absent it falls back to `RDRAND` (`[tls] rng: rdrand fallback`).
 * Time: the guest has no RTC, so `GuestTime` uses the boot-time wall clock
@@ -118,9 +118,9 @@ CUBE_PULL_REQ=$'https://docker.m.daocloud.io:443\n@REPO@:latest\n' \
 bash tests/run_phase2_registry.sh
 ```
 
-## Service (`rngd/`)
+## Service (`virtio-rng` (coreland))
 
-`rngd` is a ring-3 virtio-rng driver + entropy service in the workspace (no
+`virtio-rng` (coreland) is a ring-3 virtio-rng driver + entropy service in the workspace (no
 kernel changes). The launcher finds the virtio-mmio device with device id 4,
 grants `rng-device` (MMIO) and `rng-queue` (SharedPage: split virtqueue +
 DMA scratch) plus the `rng-req-recv` / `rng-rep-send` endpoints, and grants

@@ -9,7 +9,7 @@
 
 - 每个 zone 拥有私有 framebuffer SharedPages（`fb-zone-<letter>[.N]`），
   同时是 zone compositor 的 framebuffer、guest `/dev/fb0`（零拷贝）和
-  gpud virtio-gpu resource backing；host 只有一个 scanout，通过 `SET_SCANOUT`
+  virtio-gpu server virtio-gpu resource backing；host 只有一个 scanout，通过 `SET_SCANOUT`
   零拷贝切换。
 - zone 内运行**真实的 Linux 桌面**：X11（Xorg + fbdev + 真实 evdev 输入驱动）
   和 Wayland（sway / labwc），键鼠由外部 `input-page` 注入，不使用 XTEST。
@@ -55,7 +55,7 @@
 - [x] openbox 双 zone 并发会话测试：`tests/run_x11_openbox_zones.sh` →
   `X11_OBZ_PASS`（两 zone 各自 openbox：`WM_READY=1`、`WM_MANAGED=1
   ORIGIN=1,14`、输入隔离 KEY_A/KEY_B、`X11_DEMO_OK`、各自 framebuffer
-  颜色校验 a=绿/红 b=蓝/白、displaysrv scanout 切换）。
+  颜色校验 a=绿/红 b=蓝/白、displayd scanout 切换）。
 - [x] linuxserver：外层事件循环的 `has_epoll` 判定跳过已退出任务，并在轮询
   循环中检查 `all exited` 后跳出（避免已退出任务残留的 pending 状态导致
   服务器空转、launcher 退出后测试无法结束）。
@@ -166,7 +166,7 @@
   - [ ] `-smp 2` 双 zone 下内核 `user exception vector 6 (kernel) -> halt`
     仍是独立的内核 bug（与本次性能无关），双 zone 暂用 `-smp 1`。
 - [ ] 外部注入器支持更多事件（组合键、滚轮、多按键序列）。
-- [ ] displaysrv / zonecomp 集成：zone 桌面切换的流畅度与帧完整性。
+- [ ] displayd / zonecomp 集成：zone 桌面切换的流畅度与帧完整性。
 
 ## 6. 回归与文档
 

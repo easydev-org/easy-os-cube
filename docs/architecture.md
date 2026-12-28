@@ -27,7 +27,7 @@ capabilities + quota.
    └───────────────────────────────────────────┘
 ```
 
-`imagefs_rs` (read-only image fs server) and `linuxserver` stay separate
+`fs-image` (coreland) (read-only image fs server) and `linuxserver` stay separate
 processes: the data plane (rootfs bytes) and the ABI translation are distinct
 capability domains from the control plane.
 
@@ -52,7 +52,7 @@ For `native` and `linux`, the run configuration is written into the rootfs at
 
 * **Phase 0** — linuxserver pluggable VFS (lower = fs session / embedded, upper =
   in-memory overlay), startup configuration, base syscalls.
-* **Phase 1** — `imagefs_rs` (rootfs layer image over FsSession, read-only) +
+* **Phase 1** — `fs-image` (coreland) (rootfs layer image over FsSession, read-only) +
   container zone + local OCI import.
 * **Phase 2** — registry client (`cube_rs` registry interface): auth token,
   manifest list, manifests, config, layers, digest verification, gzip + tar

@@ -155,29 +155,10 @@ CEOF
 }
 # cube_rs uses build.rs embeds; for this test it needs imagefs/linuxserver too:
 # build those first, then cube_rs with them embedded (same as phase 1).
-mkdir -p "$OUT/w/imagefs/src"
-cp "$S/imagefs_rs/src/main.rs" "$OUT/w/imagefs/src/"
-( cd "$OUT/w/imagefs" && cat > Cargo.toml <<CEOF
-[package]
-name = "imagefs"
-version = "0.1.0"
-edition = "2021"
-[[bin]]
-name = "imagefs"
-path = "src/main.rs"
-[dependencies]
-easyrt = { path = "$EASYRT" }
-[profile.release]
-opt-level = 2
-CEOF
-mkdir -p .cargo && cp "$OUT/w/imagefs/Cargo.toml" /dev/null; cat > .cargo/config.toml <<'CEOF'
-[build]
-target = "x86_64-unknown-none"
-[target.x86_64-unknown-none]
-rustflags = ["-C","panic=abort","-C","relocation-model=pic","-C","opt-level=2","-C","debuginfo=0","-C","link-arg=-nostdlib","-C","link-arg=-static","-C","link-arg=-no-pie","-C","link-arg=--image-base=0x8000000000","-C","link-arg=--build-id=none"]
-CEOF
-cargo build --release --offline 2>&1 | grep -E "^error" -A6 | head -20 || true )
-[ -x "$OUT/w/imagefs/target/$TGT/release/imagefs" ] || { echo "imagefs build failed"; exit 1; }
+# imagefs_rs is retired: use coreland fs-image
+cp /disks/work/easy-os-coreland/target/x86_64-unknown-none/release/fs-image "$OUT/imagefs" 2>/dev/null || true
+[ -x "$OUT/imagefs" ] || { echo "imagefs build failed"; exit 1; }
+
 mkdir -p "$OUT/w/lsrv/src" "$OUT/w/lsrv/.cargo"
 cp "$LSRV_SRC/src/main.rs" "$LSRV_SRC/src/vfs.rs" "$LSRV_SRC/src/common.rs" "$LSRV_SRC/build.rs" "$OUT/w/lsrv/"
 mkdir -p "$OUT/w/lsrv/vdso" "$OUT/w/lsrv/fastlib"

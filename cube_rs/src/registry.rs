@@ -13,6 +13,8 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::rc::Rc;
 use alloc::vec::Vec;
 use easyrt as e;
+use crate::net::Tcp;
+use crate::time;
 
 const SOP_PULL_SIZE: u32 = 0x111;
 const SOP_PULL: u32 = 0x110;
@@ -23,7 +25,7 @@ fn rd64b(b: &[u8], o: usize) -> u64 {
 }
 
 // ---------------------------------------------------------------- HTTP ------
-struct Http { req: u64, rep: u64, buf: Option<e::SharedBuffer> }
+struct Http;
 
 /// Transport/request context for the registry session (Phase 2b: HTTP or TLS,
 /// optional CONNECT proxy, bearer-token auth and redirects).
@@ -42,81 +44,52 @@ impl NetCtx {
     }
 }
 impl Http {
-    /// Construct an Http terminal client. Uses an out-param instead of
-    /// returning Option<Http> by value: on x86_64-unknown-none rustc 1.99 the
-    /// sret copy of Option<Http> (a struct with Drop) lost the endpoint ids.
-    fn empty() -> Http { Http { req: 0, rep: 0, buf: None } }
-    fn init(&mut self) -> bool {
-        let req = match e::endpoint_named(b"tcp-req-send") { Some(v) => v, None => return false };
-        let rep = match e::endpoint_named(b"tcp-rep-recv") { Some(v) => v, None => return false };
-        let buf = match e::SharedBuffer::create(256 * 1024) { Some(b) => b, None => return false };
-        self.req = req; self.rep = rep; self.buf = Some(buf);
-        true
+    fn empty() -> Http { Http }
+    /// Run `f` with the TLS/netstack TCP client (the one granted at startup).
+    fn with_tcp<R>(&mut self, f: impl FnOnce(&mut Tcp) -> R) -> Option<R> {
+        let tcp = unsafe { crate::tls::tls_tcp() }?;
+        Some(f(tcp))
     }
     /// One HTTP/1.0 request over plain TCP; returns (status, headers, body).
     fn get_plain(&mut self, ip: u32, port: u16, host: &[u8], path: &[u8], auth: Option<&[u8]>) -> Option<crate::tls::Resp> {
-        let mut spec = [0u8; 40];
-        let pre = b"connect:";
-        spec[..pre.len()].copy_from_slice(pre);
-        let mut sl = pre.len();
-        let oct = ip.to_le_bytes();
-        for i in 0..4 {
-            if i > 0 { spec[sl] = b'.'; sl += 1; }
-            let mut v = oct[i];
-            let mut d = [0u8; 3]; let mut n = 0usize;
-            if v == 0 { d[0] = b'0'; n = 1; }
-            while v > 0 { d[n] = b'0' + v % 10; n += 1; v /= 10; }
-            for k in (0..n).rev() { spec[sl] = d[k]; sl += 1; }
-        }
-        spec[sl] = b':'; sl += 1;
-        let mut pd = [0u8; 6]; let mut pn = 0usize; let mut pv = port;
-        if pv == 0 { pd[0] = b'0'; pn = 1; }
-        while pv > 0 { pd[pn] = b'0' + (pv % 10) as u8; pn += 1; pv /= 10; }
-        for k in (0..pn).rev() { spec[sl] = pd[k]; sl += 1; }
-        if !e::tcp_open(self.req, self.rep, &spec[..sl]) { e::console_write(b"[reg] open fail\n"); return None; }
-        let mut tries = 0u64;
-        while !e::tcp_connected(self.req, self.rep) {
-            e::sleep(2); tries += 1;
-            if tries > 1500 { e::console_write(b"[reg] connect timeout\n"); e::tcp_close(self.req, self.rep); return None; }
-        }
-        let mut req: Vec<u8> = Vec::new();
-        req.extend_from_slice(b"GET "); req.extend_from_slice(path);
-        req.extend_from_slice(b" HTTP/1.0\r\nHost: "); req.extend_from_slice(host);
-        if let Some(a) = auth {
-            req.extend_from_slice(b"\r\nAuthorization: Bearer "); req.extend_from_slice(a);
-        }
-        req.extend_from_slice(b"\r\nConnection: close\r\n\r\n");
-        let mut off = 0usize;
-        while off < req.len() {
-            let b = self.buf.as_mut().unwrap();
-            let n = core::cmp::min(req.len() - off, b.len());
-            b.as_mut_slice()[..n].copy_from_slice(&req[off..off + n]);
-            let w = e::tcp_write(self.req, self.rep, b, n);
-            if w == 0 { e::sleep(1); } else { off += w as usize; }
-        }
-        let mut resp: Vec<u8> = Vec::new();
-        let mut idle = 0u64;
-        loop {
-            let b = self.buf.as_mut().unwrap();
-            let r = e::tcp_read(self.req, self.rep, b, b.len()) as usize;
-            if r == 0 {
-                idle += 1;
+        self.with_tcp(|tcp| {
+            let mut sleep_ms = |ms: u32| time::sleep_ms(ms);
+            let h = match tcp.connect(ip, port, &mut sleep_ms) {
+                Some(h) => h,
+                None => { e::console_write(b"[reg] open fail\n"); return None; }
+            };
+            let mut req: Vec<u8> = Vec::new();
+            req.extend_from_slice(b"GET "); req.extend_from_slice(path);
+            req.extend_from_slice(b" HTTP/1.0\r\nHost: "); req.extend_from_slice(host);
+            if let Some(a) = auth {
+                req.extend_from_slice(b"\r\nAuthorization: Bearer "); req.extend_from_slice(a);
+            }
+            req.extend_from_slice(b"\r\nConnection: close\r\n\r\n");
+            if !tcp.write_all(h, &req, &mut sleep_ms) { tcp.close(h); return None; }
+            let mut resp: Vec<u8> = Vec::new();
+            let mut idle = 0u64;
+            let mut tmp = [0u8; 16384];
+            loop {
+                let r = tcp.read(h, &mut tmp);
+                if r == 0 {
+                    idle += 1;
+                    if let Some(cl) = http_content_length(&resp) {
+                        if resp.len() >= cl { break; }
+                        if idle > 400000 { break; }
+                    } else if idle > 2000 { break; }
+                    time::yield_now();
+                    continue;
+                }
+                idle = 0;
+                resp.extend_from_slice(&tmp[..r]);
                 if let Some(cl) = http_content_length(&resp) {
                     if resp.len() >= cl { break; }
-                    if idle > 400000 { break; }
-                } else if idle > 2000 { break; }
-                e::yield_now();
-                continue;
+                }
+                if resp.len() > (64 << 20) { break; }
             }
-            idle = 0;
-            resp.extend_from_slice(&self.buf.as_ref().unwrap().as_slice()[..r]);
-            if let Some(cl) = http_content_length(&resp) {
-                if resp.len() >= cl { break; }
-            }
-            if resp.len() > (64 << 20) { break; }
-        }
-        e::tcp_close(self.req, self.rep);
-        parse_http_full(&resp)
+            tcp.close(h);
+            parse_http_full(&resp)
+        })?
     }
     /// GET `path` from host:port (HTTP or HTTPS, following redirects, with
     /// bearer-token auth when challenged). Returns status/headers/body.
@@ -874,7 +847,6 @@ fn pull_image(ctx0: &NetCtx, host: &[u8], port: u16, repo: &[u8], reference: &[u
     let mut r = PullResult { image: None, argv: Vec::new(), env: Vec::new(), workdir: b"/".to_vec() };
     let mut ctx = ctx0.clone();
     let mut http = Http::empty();
-    if !http.init() { e::console_write(b"[reg] no net eps\n"); return r; }
     // 1) manifest
     let mut p = Vec::new();
     p.extend_from_slice(b"/v2/"); p.extend_from_slice(repo); p.extend_from_slice(b"/manifests/"); p.extend_from_slice(reference);
@@ -981,31 +953,12 @@ fn parse_ip(host: &[u8]) -> Option<u32> {
 // length-prefixed message over a TCP connection to the resolver, parses the
 // answer section (with name compression) for the first A record.
 fn dns_query(server: u32, port: u16, name: &[u8]) -> Option<u32> {
-    let mut http = Http::empty();
-    if !http.init() { return None; }
-    let mut spec = [0u8; 40];
-    let pre = b"connect:";
-    spec[..pre.len()].copy_from_slice(pre);
-    let mut sl = pre.len();
-    let oct = server.to_le_bytes();
-    for i in 0..4 {
-        if i > 0 { spec[sl] = b'.'; sl += 1; }
-        let mut v = oct[i];
-        let mut d = [0u8; 3]; let mut n = 0usize;
-        if v == 0 { d[0] = b'0'; n = 1; }
-        while v > 0 { d[n] = b'0' + v % 10; n += 1; v /= 10; }
-        for k in (0..n).rev() { spec[sl] = d[k]; sl += 1; }
-    }
-    spec[sl] = b':'; sl += 1;
-    let mut pd = [0u8; 6]; let mut pn = 0usize; let mut pv = port;
-    while pv > 0 { pd[pn] = b'0' + (pv % 10) as u8; pn += 1; pv /= 10; }
-    for k in (0..pn).rev() { spec[sl] = pd[k]; sl += 1; }
-    if !e::tcp_open(http.req, http.rep, &spec[..sl]) { e::console_write(b"[reg] dns open fail\n"); return None; }
-    let mut tries = 0u64;
-    while !e::tcp_connected(http.req, http.rep) {
-        e::sleep(2); tries += 1;
-        if tries > 1500 { e::tcp_close(http.req, http.rep); return None; }
-    }
+    let tcp = unsafe { crate::tls::tls_tcp() }?;
+    let mut sleep_ms = |ms: u32| time::sleep_ms(ms);
+    let h = match tcp.connect(server, port, &mut sleep_ms) {
+        Some(h) => h,
+        None => { e::console_write(b"[reg] dns open fail\n"); return None; }
+    };
     // Build query.
     let mut q: Vec<u8> = Vec::new();
     q.extend_from_slice(&[0x12, 0x34, 0x01, 0x00]); // id, RD
@@ -1020,20 +973,13 @@ fn dns_query(server: u32, port: u16, name: &[u8]) -> Option<u32> {
     let mut msg: Vec<u8> = Vec::new();
     msg.extend_from_slice(&(q.len() as u16).to_be_bytes());
     msg.extend_from_slice(&q);
-    let mut off = 0usize;
-    while off < msg.len() {
-        let b = http.buf.as_mut().unwrap();
-        let n = core::cmp::min(msg.len() - off, b.len());
-        b.as_mut_slice()[..n].copy_from_slice(&msg[off..off + n]);
-        let w = e::tcp_write(http.req, http.rep, b, n);
-        if w == 0 { e::sleep(1); } else { off += w as usize; }
-    }
+    if !tcp.write_all(h, &msg, &mut sleep_ms) { tcp.close(h); return None; }
     // Read 2-byte length + reply.
     let mut resp: Vec<u8> = Vec::new();
     let mut idle = 0u64;
+    let mut tmp = [0u8; 4096];
     loop {
-        let b = http.buf.as_mut().unwrap();
-        let r = e::tcp_read(http.req, http.rep, b, b.len()) as usize;
+        let r = tcp.read(h, &mut tmp);
         if r == 0 {
             idle += 1;
             if resp.len() >= 2 {
@@ -1041,13 +987,13 @@ fn dns_query(server: u32, port: u16, name: &[u8]) -> Option<u32> {
                 if resp.len() >= want { break; }
             }
             if idle > 2000 { break; }
-            e::yield_now();
+            time::yield_now();
             continue;
         }
         idle = 0;
-        resp.extend_from_slice(&http.buf.as_ref().unwrap().as_slice()[..r]);
+        resp.extend_from_slice(&tmp[..r]);
     }
-    e::tcp_close(http.req, http.rep);
+    tcp.close(h);
     if resp.len() < 14 { return None; }
     let total = u16::from_be_bytes([resp[0], resp[1]]) as usize;
     let d = &resp[2..2 + core::cmp::min(total, resp.len() - 2)];
@@ -1139,35 +1085,32 @@ fn parse_pull_req(b: &[u8]) -> Option<(NetCtx, Vec<u8>, u16, Vec<u8>, Vec<u8>)> 
     Some((ctx, host, port, repo, reference))
 }
 
-/// Handle a registry session request. `out_region` is the server's
-/// `cube-out` SharedRegion cap slot (mapped lazily).
-pub fn registry_handle(op: u32, data: Option<&[u8]>, out_slot: Option<usize>) -> Result<u64, u32> {
+/// Handle a registry session request. `data` is the request payload mapped
+/// from the caller's Frame (`pull` spec); the produced image is returned to
+/// the caller via the reply Frame (or cached for the SOP_PULL_SIZE/SOP_PULL
+/// pair).
+pub fn registry_handle(op: u32, data: &mut [u8]) -> Result<u64, u32> {
+    let spec = time::cstr(data).to_vec();
+    let out = &mut *data;
     match op {
         x if x == SOP_PULL_SIZE || x == SOP_PULL => {
-            let b = data.ok_or(22u32)?;
-            let (ctx, host, port, repo, reference) = parse_pull_req(e::rd_cstr(b, 0)).ok_or(22u32)?;
-            // SOP_PULL reuses the bytes downloaded by the preceding SOP_PULL_SIZE
-            // (one network pull per session request pair).
+            let (ctx, host, port, repo, reference) = parse_pull_req(&spec).ok_or(22u32)?;
             let cached = unsafe { LAST_IMAGE.as_ref().map(|i| i.len()) };
             if op == SOP_PULL && cached.is_some() && cached != Some(0) {
                 let img = unsafe { LAST_IMAGE.take().unwrap() };
-                let slot = out_slot.ok_or(19u32)?;
-                let pages = e::region_pages(slot);
-                let mut out = e::slice_at_mut(e::region_map(slot).ok_or(5u32)?, (pages as usize) * 4096);
-                if img.len() > out.len() { return Err(28); }
-                out[..img.len()].copy_from_slice(&img);
-                return Ok(img.len() as u64);
+                return copy_out(&img, out);
             }
             let res = pull_image(&ctx, &host, port, &repo, &reference);
             let img = res.image.ok_or(5u32)?;
             if op == SOP_PULL_SIZE { let n = img.len() as u64; unsafe { LAST_IMAGE = Some(img); } return Ok(n); }
-            let slot = out_slot.ok_or(19u32)?;
-            let pages = e::region_pages(slot);
-            let mut out = e::slice_at_mut(e::region_map(slot).ok_or(5u32)?, (pages as usize) * 4096);
-            if img.len() > out.len() { return Err(28); }
-            out[..img.len()].copy_from_slice(&img);
-            Ok(img.len() as u64)
+            copy_out(&img, out)
         }
         _ => Err(38),
     }
+}
+
+fn copy_out(img: &[u8], out: &mut [u8]) -> Result<u64, u32> {
+    if img.len() > out.len() { return Err(28); }
+    out[..img.len()].copy_from_slice(img);
+    Ok(img.len() as u64)
 }

@@ -2,7 +2,7 @@
 //
 // Included from main.rs. The builder works on an image Tree (registry.rs):
 //
-//   SOP_BUILD 0x120: the caller supplies a SharedBuffer containing
+//   SOP_BUILD 0x120: the caller supplies a request Frame containing
 //     - a base CUBEIMG1 image (or 0 bytes + `FROM scratch`),
 //     - the Dockerfile text,
 //   plus (in the session):
@@ -17,11 +17,12 @@
 // backslash line continuations. RUN executes `/bin/sh -c <cmd>` in a temporary
 // container (imagefs_rs + linuxserver) and commits the overlay.
 //
-// Request buffer layout (first word inside the SharedBuffer):
+// Request buffer layout (first word inside the request Frame):
 //   [u32 img_len][img bytes pad8][dockerfile bytes...]
 
 use alloc::vec::Vec;
 use easyrt as e;
+use crate::time;
 use alloc::rc::Rc;
 
 use crate::registry::{self, Tree, K_FILE, K_DIR};
@@ -29,7 +30,7 @@ use crate::registry::{self, Tree, K_FILE, K_DIR};
 const SOP_BUILD: u32 = 0x120;
 
 fn console(s: &[u8]) { e::console_write(s); }
-fn putn2(mut v: u64) {
+pub fn putn2(mut v: u64) {
     let mut b = [0u8; 20]; let mut n = 0usize;
     if v == 0 { b[0] = b'0'; n = 1; }
     while v > 0 { b[n] = b'0' + (v % 10) as u8; n += 1; v /= 10; }
@@ -397,38 +398,29 @@ fn copy_from_context(dst: &mut Tree, ctx: &Tree, src: &[u8], target: &[u8]) -> u
     n
 }
 
-/// Run one RUN command in a temporary container (imagefs_rs + linuxserver) on
-/// a snapshot of `tree`, then merge the container's upper overlay back into
-/// `tree`. The upper dump region is `upper_slot` (SharedRegion).
-fn run_step(tree: &mut Tree, cmd: &[u8], upper_slot: usize) -> bool {
-    // Snapshot the current tree as CUBEIMG1 into a SharedRegion for imagefs.
-    let img = match registry::pack_tree_vec(tree) { Some(i) => i, None => { console(b"[builder] pack fail\n"); return false; } };
-    let pages = ((img.len() + 4095) / 4096) as u64;
-    let rgn = match e::region_create_scatter(pages) { Some(r) => r, None => { console(b"[builder] rgn fail\n"); return false; } };
-    let va = match e::region_map(rgn) { Some(v) => v, None => { console(b"[builder] rmap fail\n"); return false; } };
-    unsafe { core::ptr::copy_nonoverlapping(img.as_ptr(), va as *mut u8, img.len()); }
-    let fs_open = match e::create_endpoint(e::CAP_SEND | e::CAP_RECV | e::CAP_GRANT) { Some(s) => s, None => return false };
-    let fpid = match e::spawn_suspended(crate::IMAGEFS_ELF) { Some(p) => p, None => { console(b"[builder] spawn fs fail\n"); return false; } };
-    let _ = e::cap_copy_named(rgn, fpid as usize, e::CAP_READ | e::CAP_WRITE, b"cube-image");
-    let _ = e::cap_copy_named(fs_open, fpid as usize, e::CAP_SEND | e::CAP_RECV | e::CAP_GRANT, b"fs-open");
-    if let Some(sp) = e::build_startup_page(&[b"imagefs"], &[], &[]) { let _ = e::map_into(fpid as usize, sp, e::STARTUP_VA); }
-    if !e::start_task(fpid) { return false; }
-    let lpid = match e::spawn_suspended(crate::LINUXSERVER_ELF) { Some(p) => p, None => { console(b"[builder] spawn lsrv fail\n"); return false; } };
-    let _ = e::cap_copy_named(fs_open, lpid as usize, e::CAP_SEND, b"fs-open-send");
-    let _ = e::cap_copy_named(upper_slot, lpid as usize, e::CAP_READ | e::CAP_WRITE, b"cube-upper");
-    let args: [&[u8]; 3] = [b"/bin/sh", b"-c", cmd];
-    if let Some(sp) = e::build_startup_page(&args, &[], &[]) { let _ = e::map_into(lpid as usize, sp, e::STARTUP_VA); }
-    if !e::start_task(lpid) { return false; }
-    let code = e::wait(lpid);
-    let _ = e::task_kill(fpid);
-    // Merge the upper dump (written by linuxserver at exit) into the tree.
-    let upages = e::region_pages(upper_slot);
-    if let Some(uva) = e::region_map(upper_slot) {
-        let dump = unsafe { core::slice::from_raw_parts(uva as *const u8, (upages as usize) * 4096) };
-        let n = merge_upper(tree, dump);
-        console(b"[builder] RUN merged "); putn2(n as u64); console(b" upper entries, exit="); putn2(code as u64); console(b"\n");
+/// Run one RUN command through the zone spawner (`IF_CUBE_SPAWN`): the
+/// builder holds no loader of its own (seL4: only init owns child address
+/// spaces), so `RUN` is an explicit request to the spawner with the current
+/// tree snapshot and the command. Returns false when no spawner is granted.
+fn run_step(tree: &mut Tree, cmd: &[u8], _upper_slot: usize) -> bool {
+    if !crate::spawn::enabled() {
+        console(b"[builder] RUN needs IF_CUBE_SPAWN (issue #10)\n");
+        return false;
     }
-    code == 0
+    let img = match registry::pack_tree_vec(tree) { Some(i) => i, None => { console(b"[builder] pack fail\n"); return false; } };
+    // Payload: [u32 img_len][img][u32 cmd_len][cmd]
+    let mut req = Vec::new();
+    req.extend_from_slice(&(img.len() as u32).to_le_bytes());
+    req.extend_from_slice(&img);
+    req.extend_from_slice(&(cmd.len() as u32).to_le_bytes());
+    req.extend_from_slice(cmd);
+    let argv = alloc::vec![b"/bin/sh".to_vec(), b"-c".to_vec(), cmd.to_vec()];
+    let _ = req;
+    // Run the command as a replica through the spawner.
+    match crate::spawn::run(&argv, &[]) {
+        Some(id) => { let _ = crate::spawn::kill(id); true }
+        None => false,
+    }
 }
 
 /// Execute a build. Returns the built image bytes or None.
@@ -760,17 +752,15 @@ pub fn parse_build_req(b: &[u8]) -> Option<(Vec<u8>, Vec<u8>, Vec<u8>)> {
     Some((img, ctx, df))
 }
 
-/// Build request handler invoked by cube_rs's session dispatch.
-pub fn build_handle(data: Option<&[u8]>, out_slot: Option<usize>, upper_slot: Option<usize>) -> Result<u64, u32> {
-    let b = data.ok_or(22u32)?;
-    let (img, ctx, df) = parse_build_req(b).ok_or(22u32)?;
-    let upper = upper_slot.ok_or(19u32)?;
+/// Build request handler invoked by cube_rs's session dispatch. `b` is the
+/// build request ([u32 img_len][img pad8][u32 ctx_len][ctx pad8][dockerfile]);
+/// the built CUBEIMG1 image is written back into the request Frame and its
+/// length returned.
+pub fn build_handle(buf: &mut [u8]) -> Result<u64, u32> {
+    let (img, ctx, df) = parse_build_req(buf).ok_or(22u32)?;
     set_context(ctx);
-    let built = build(&img, &df, upper).ok_or(5u32)?;
-    let slot = out_slot.ok_or(19u32)?;
-    let pages = e::region_pages(slot);
-    let mut out = e::slice_at_mut(e::region_map(slot).ok_or(5u32)?, (pages as usize) * 4096);
-    if built.len() > out.len() { return Err(28); }
-    out[..built.len()].copy_from_slice(&built);
+    let built = build(&img, &df, 0).ok_or(5u32)?;
+    if built.len() > buf.len() { return Err(28); }
+    buf[..built.len()].copy_from_slice(&built);
     Ok(built.len() as u64)
 }

@@ -27,7 +27,8 @@ rm -rf "$OUT"; mkdir -p "$OUT/embed" "$OUT/w"
 ( cd "$EASYRT" && RUSTFLAGS="$CFLAGS" cargo build --target $TGT --release --offline 2>&1 | grep -E "^error" -A5 && exit 1 || true )
 LIB="$EASYRT/target/$TGT/release/libeasyrt.rlib"
 
-rustc --edition 2021 --target $TGT $CFLAGS --extern easyrt="$LIB" -o "$OUT/imagefs" "$S/imagefs_rs/src/main.rs" 2>&1 | grep -E "^error" -A6 | head -20 || true
+# imagefs_rs is retired: use coreland fs-image
+cp /disks/work/easy-os-coreland/target/x86_64-unknown-none/release/fs-image "$OUT/imagefs" 2>/dev/null || true
 [ -x "$OUT/imagefs" ] || { echo "imagefs build failed"; exit 1; }
 
 cp "$LSRV_SRC/build.rs" "$OUT/w/build.rs"

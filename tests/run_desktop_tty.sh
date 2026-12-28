@@ -60,7 +60,8 @@ echo "== building easyrt / imagefs / linuxserver / desktop services"
 LIB="$EASYRT/target/$TGT/release/libeasyrt.rlib"
 [ -f "$LIB" ] || LIB="$EASYRT/target/$TGT/debug/libeasyrt.rlib"
 [ -f "$LIB" ] || { echo "no easyrt rlib"; exit 1; }
-rustc --edition 2021 --target $TGT $CFLAGS --extern easyrt="$LIB" -o "$OUT/imagefs" "$S/imagefs_rs/src/main.rs" 2>&1 | grep -E "^error" -A6 | head -20 || true
+# imagefs_rs is retired: use coreland fs-image
+cp /disks/work/easy-os-coreland/target/x86_64-unknown-none/release/fs-image "$OUT/imagefs" 2>/dev/null || true
 [ -x "$OUT/imagefs" ] || { echo "imagefs build failed"; exit 1; }
 mkdir -p "$OUT/w/lsrv/src" "$OUT/w/lsrv/.cargo" "$OUT/w/lsrv/vdso" "$OUT/w/lsrv/fastlib"
 cp "$LSRV_SRC/src/main.rs" "$LSRV_SRC/src/vfs.rs" "$LSRV_SRC/src/common.rs" "$OUT/w/lsrv/src/"

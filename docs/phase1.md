@@ -5,9 +5,9 @@
 | piece | what it does |
 |---|---|
 | `tools/oci_import.py` | Registry v2 client (Docker Hub token + manifest list + manifest + config + layers, sha256 verified), OCI layer applier with whiteouts (`.wh.<name>`, `.wh..wh..opq`), symlinks, hardlinks, mode bits; converts the image config (Entrypoint/Cmd/Env/WorkingDir) into `/etc/cube/{cmd,env,workdir}`; packs the flattened rootfs into `CUBEIMG1`. Also supports `apply` (local tarballs) and `pack` (directory). |
-| `imagefs_rs` | Serves `CUBEIMG1` over `FsSession` (`SIZE/READ/STAT/SET_ROOT` + `READDIR 0x59` / `READLINK 0x5A`). Handles empty path / `/` as the image root; resolves symlinks inside the image, confined to the session root. |
+| `fs-image` (coreland) | Serves `CUBEIMG1` over `FsSession` (`SIZE/READ/STAT/SET_ROOT` + `READDIR 0x59` / `READLINK 0x5A`). Handles empty path / `/` as the image root; resolves symlinks inside the image, confined to the session root. |
 | `linuxserver` | Bare command names from OCI configs (`["sh"]`) are resolved via `PATH`; startup-page argv (more than the zone stub) takes precedence over `/etc/cube/cmd`; `LSRV_CMD` build override for `run <image> -- <argv>` tests; `dup2` restores console fds correctly (shell redirection `cmd > file` / `cat file`). |
-| `cube_rs` | Control-plane server, first interface = `runtime` session on `cube-ctl`: `SOP_VER (0x102)`, `SOP_RUN (0x101)`. `SOP_RUN` takes an argv bundle in a `SharedBuffer` (`[u32 argc]([u32 len][bytes])*`), spawns `imagefs_rs` (serving `cube-image`, a SharedRegion cap) + `linuxserver` (startup page argv + `fs-open-send`), waits for the container task, kills the fs server, replies the exit code (`u64::MAX`-family error word on failure). |
+| `cube_rs` | Control-plane server, first interface = `runtime` session on `cube-ctl`: `SOP_VER (0x102)`, `SOP_RUN (0x101)`. `SOP_RUN` takes an argv bundle in a `SharedBuffer` (`[u32 argc]([u32 len][bytes])*`), spawns `fs-image` (coreland) (serving `cube-image`, a SharedRegion cap) + `linuxserver` (startup page argv + `fs-open-send`), waits for the container task, kills the fs server, replies the exit code (`u64::MAX`-family error word on failure). |
 
 ## Test drivers
 
@@ -16,7 +16,7 @@
   `cube_rs`, opens a runtime session and calls `SOP_RUN`. Passes when the serial
   log contains `EXPECT` (default `CUBE_RUNTIME_OK`).
 * `tests/run_phase1_image.sh <image.img> <argv0> [args...]` — lower-level
-  driver (launcher spawns `imagefs_rs` + `linuxserver` directly) used to
+  driver (launcher spawns `fs-image` (coreland) + `linuxserver` directly) used to
   isolate VFS / guest issues from the control plane.
 
 ## Verified

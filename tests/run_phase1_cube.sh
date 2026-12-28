@@ -83,7 +83,8 @@ CEOF
 }
 
 echo "[1/4] building imagefs_rs + linuxserver"
-build_rs imagefs_rs/src/main.rs "$OUT/imagefs" imagefs LSRV_PROG=/bin/sh
+# imagefs_rs is retired: use coreland fs-image
+cp /disks/work/easy-os-coreland/target/x86_64-unknown-none/release/fs-image "$OUT/imagefs" 2>/dev/null || true
 build_rs "$LSRV_SRC/src/main.rs" "$OUT/linuxserver" linuxserver LSRV_PROG=/bin/sh LSRV_ARGV=/dev/null LSRV_FILES="" LSRV_DIRS=""
 [ -x "$OUT/imagefs" ] && [ -x "$OUT/linuxserver" ] || { echo "build failed"; exit 1; }
 

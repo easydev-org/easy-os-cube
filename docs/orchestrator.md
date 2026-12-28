@@ -17,7 +17,7 @@ template change).
 ## Behaviour
 
 * **O0 replicas** — `APPLY` with a desired count converges the workload to N
-  replicas by spawning `imagefs_rs` + `linuxserver` pairs (each replica is one
+  replicas by spawning `fs-image` (coreland) + `linuxserver` pairs (each replica is one
   container task). Scaling down stops the extra replicas immediately.
 * **O1 self-heal** — cube_rs's main loop polls sessions and, on every pass,
   reconciles each workload: a replica whose `linuxserver` task is no longer

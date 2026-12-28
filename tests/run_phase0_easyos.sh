@@ -29,7 +29,8 @@ LIB="$EASYRT/target/$TGT/release/libeasyrt.rlib"
 [ -f "$LIB" ] || LIB="$EASYRT/target/$TGT/debug/libeasyrt.rlib"
 
 echo "[2/4] building imagefs_rs + linuxserver ($TGT)"
-rustc --edition 2021 --target $TGT $CFLAGS --extern easyrt="$LIB" -o "$OUT/imagefs" "$S/imagefs_rs/src/main.rs" 2>&1 | grep -E "^error" -A6 | head -20 || true
+# imagefs_rs is retired: use coreland fs-image
+cp /disks/work/easy-os-coreland/target/x86_64-unknown-none/release/fs-image "$OUT/imagefs" 2>/dev/null || true
 [ -x "$OUT/imagefs" ] || { echo "imagefs build failed"; exit 1; }
 
 cp "$LSRV_SRC/build.rs" "$OUT/w/build.rs"

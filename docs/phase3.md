@@ -23,7 +23,7 @@ The session also holds two SharedRegion capabilities granted by the caller:
 
 `FROM` (base supplied by caller; multi-stage/registry pull is future work),
 `RUN` (executed as `/bin/sh -c <cmd>` in a temporary container zone:
-`imagefs_rs` over a snapshot of the tree + `linuxserver` with the run config so
+`fs-image` (coreland) over a snapshot of the tree + `linuxserver` with the run config so
 far — `WORKDIR` as cwd, `ENV` as environment), `COPY`/`ADD` (from the build
 context tree: files, directories recursively, symlinks, modes), `ENV` (both
 `K=V` and `K V` forms), `WORKDIR`, `CMD`/`ENTRYPOINT` (shell and JSON exec

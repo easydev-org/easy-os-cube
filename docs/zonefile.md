@@ -169,7 +169,7 @@ zonefile instead of a Dockerfile):
 OCI artifact
   ├─ runtime=native → write zone fragment (manifest v3) to the zone-cfg region,
   │                   start zonemgr/init from the image; no linuxserver
-  ├─ runtime=linux  → imagefs_rs (rootfs) + linuxserver (VFS lower = imagefs)
+  ├─ runtime=linux  → fs-image (rootfs) + linuxserver (VFS lower = imagefs)
   │                   INIT present  → PID 1 is INIT, services from zone.json
   │                   else          → ENTRYPOINT/CMD
   └─ runtime=vm     → vmm_rs + guest-RAM/disk regions from the boot layers
